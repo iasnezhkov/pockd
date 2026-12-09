@@ -34,6 +34,7 @@ const TWO_2048 = 1n << 2048n;
 const SHELL_V2_ID_STDOUT = 1;
 const SHELL_V2_ID_STDERR = 2;
 const SHELL_V2_ID_EXIT = 3;
+const DEFAULT_ADB_IO_TIMEOUT_MS = 15000;
 const V1_EXIT_RE = /\r?\n?__POCKD_EXIT_(\d+)__\r?\n?$/;
 
 const encoder = new TextEncoder();
@@ -328,6 +329,15 @@ export class IndexedDbCredentialStore {
       return Promise.resolve(null);
     }
     return new Promise((resolve) => {
+      let settled = false;
+      const finish = (db) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(db);
+        }
+      };
+      const timer = setTimeout(() => finish(null), 2000);
       try {
         const req = this.indexedDB.open(this.dbName, 1);
         req.onupgradeneeded = () => {
@@ -336,10 +346,11 @@ export class IndexedDbCredentialStore {
             db.createObjectStore(this.storeName);
           }
         };
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => resolve(null);
+        req.onsuccess = () => finish(req.result);
+        req.onerror = () => finish(null);
+        req.onblocked = () => finish(null);
       } catch {
-        resolve(null);
+        finish(null);
       }
     });
   }
@@ -458,6 +469,10 @@ export class WebUsbAdbTransport {
     await device.claimInterface(info.interfaceNumber);
     if (info.alternateSetting !== 0 && typeof device.selectAlternateInterface === 'function') {
       await device.selectAlternateInterface(info.interfaceNumber, info.alternateSetting);
+    }
+    if (typeof device.clearHalt === 'function') {
+      await device.clearHalt('in', info.epIn).catch(() => {});
+      await device.clearHalt('out', info.epOut).catch(() => {});
     }
     return new WebUsbAdbTransport(device, info);
   }
@@ -582,6 +597,8 @@ export class AdbClient {
     this.banner = '';
     this.mode = '';
     this.features = new Set();
+    this.shellV2Verified = false;
+    this.pendingRead = null;
     this.nextLocalId = 1;
     this.rxOverflow = new Uint8Array(0);
   }
@@ -595,8 +612,8 @@ export class AdbClient {
     if (!usb || typeof usb.requestDevice !== 'function') {
       throw new AdbError('WebUSB is not available in this browser', 'NO_WEBUSB');
     }
-    const keyJwk = await credentialStore.getOrCreateKey();
     const device = await usb.requestDevice({ filters: [...ADB_USB_FILTERS] });
+    const keyJwk = await credentialStore.getOrCreateKey();
     const transport = await WebUsbAdbTransport.open(device);
     return new AdbClient(transport, { keyJwk, onLog, label });
   }
@@ -620,7 +637,7 @@ export class AdbClient {
     }
   }
 
-  async readExact(length) {
+  async readExact(length, timeoutMs = 0) {
     if (length === 0) {
       return new Uint8Array(0);
     }
@@ -633,10 +650,45 @@ export class AdbClient {
       offset = take;
     }
     const packetSize = Math.max(64, this.transport.packetSize || 512);
+    const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : 0;
     while (offset < length) {
       const remaining = length - offset;
       const ask = Math.ceil(remaining / packetSize) * packetSize;
-      const chunk = await this.transport.read(ask);
+      let chunk;
+      if (!this.pendingRead) {
+        this.pendingRead = this.transport.read(ask);
+      }
+      if (deadline > 0) {
+        const left = deadline - Date.now();
+        if (left <= 0) {
+          throw new AdbError(`ADB USB read timed out after ${timeoutMs} ms`, 'ADB_TIMEOUT');
+        }
+        let timerId = null;
+        const timeoutPromise = new Promise((_, reject) => {
+          timerId = setTimeout(() => {
+            reject(new AdbError(`ADB USB read timed out after ${timeoutMs} ms`, 'ADB_TIMEOUT'));
+          }, left);
+        });
+        try {
+          chunk = await Promise.race([this.pendingRead, timeoutPromise]);
+          this.pendingRead = null;
+        } catch (err) {
+          if (err?.code !== 'ADB_TIMEOUT') {
+            this.pendingRead = null;
+          }
+          throw err;
+        } finally {
+          if (timerId !== null) {
+            clearTimeout(timerId);
+          }
+        }
+      } else {
+        try {
+          chunk = await this.pendingRead;
+        } finally {
+          this.pendingRead = null;
+        }
+      }
       if (chunk.byteLength === 0) {
         continue;
       }
@@ -650,8 +702,8 @@ export class AdbClient {
     return out;
   }
 
-  async readPacket() {
-    const headerBytes = await this.readExact(HEADER_BYTES);
+  async readPacket(timeoutMs = 0) {
+    const headerBytes = await this.readExact(HEADER_BYTES, timeoutMs);
     const header = decodeAdbHeader(headerBytes);
     if (header.dataLength > ADB_MAX_PAYLOAD) {
       throw new AdbError(
@@ -659,11 +711,11 @@ export class AdbClient {
         'BAD_PACKET_LENGTH',
       );
     }
-    const data = header.dataLength > 0 ? await this.readExact(header.dataLength) : new Uint8Array(0);
+    const data = header.dataLength > 0 ? await this.readExact(header.dataLength, timeoutMs) : new Uint8Array(0);
     return { ...header, data };
   }
 
-  async connect({ onWaitingForApproval = null } = {}) {
+  async connect({ onWaitingForApproval = null, timeoutMs = DEFAULT_ADB_IO_TIMEOUT_MS } = {}) {
     const hostBanner = encoder.encode('host::features=shell_v2,cmd,stat_v2\0');
     await this.sendPacket(A_CNXN, ADB_VERSION, ADB_MAX_PAYLOAD, hostBanner);
 
@@ -671,7 +723,8 @@ export class AdbClient {
     let sentPubKey = false;
 
     while (true) {
-      const pkt = await this.readPacket();
+      const readTimeout = sentPubKey ? Math.max(timeoutMs, 90000) : timeoutMs;
+      const pkt = await this.readPacket(readTimeout);
       if (pkt.command === A_CNXN) {
         this.maxPayload = Math.max(4096, Math.min(ADB_MAX_PAYLOAD, pkt.arg1 || 4096));
         const parsed = parseAdbBanner(decoder.decode(pkt.data));
@@ -713,7 +766,7 @@ export class AdbClient {
     }
   }
 
-  async openStream(service) {
+  async openStream(service, { timeoutMs = 0 } = {}) {
     const localId = this.nextLocalId;
     this.nextLocalId += 1;
     await this.sendPacket(A_OPEN, localId, 0, encoder.encode(`${service}\0`));
@@ -723,7 +776,7 @@ export class AdbClient {
     let closed = false;
 
     while (remoteId === 0) {
-      const pkt = await this.readPacket();
+      const pkt = await this.readPacket(timeoutMs);
       if (pkt.arg1 !== localId) {
         continue;
       }
@@ -755,7 +808,7 @@ export class AdbClient {
           const end = Math.min(pos + client.maxPayload, data.byteLength);
           await client.sendPacket(A_WRTE, localId, remoteId, data.subarray(pos, end));
           while (true) {
-            const pkt = await client.readPacket();
+            const pkt = await client.readPacket(timeoutMs);
             if (pkt.arg1 !== localId) {
               continue;
             }
@@ -775,7 +828,7 @@ export class AdbClient {
           pos = end;
         }
       },
-      async readChunk() {
+      async readChunk(chunkTimeoutMs = timeoutMs) {
         if (rxQueue.length > 0) {
           return rxQueue.shift();
         }
@@ -783,7 +836,7 @@ export class AdbClient {
           return null;
         }
         while (true) {
-          const pkt = await client.readPacket();
+          const pkt = await client.readPacket(chunkTimeoutMs);
           if (pkt.arg1 !== localId) {
             continue;
           }
@@ -815,16 +868,17 @@ export class AdbClient {
     };
   }
 
-  async execShellV2(command) {
-    const stream = await this.openStream(`shell,v2,raw:${command}`);
+  async execShellV2(command, { timeoutMs = 0 } = {}) {
+    const stream = await this.openStream(`shell,v2,raw:${command}`, { timeoutMs });
     const stdoutChunks = [];
     const stderrChunks = [];
     let exitCode = 0;
+    let sawExit = false;
     let carry = new Uint8Array(0);
 
     try {
-      while (true) {
-        const chunk = await stream.readChunk();
+      while (!sawExit) {
+        const chunk = await stream.readChunk(timeoutMs);
         if (chunk === null) {
           break;
         }
@@ -849,6 +903,7 @@ export class AdbClient {
             stderrChunks.push(body);
           } else if (id === SHELL_V2_ID_EXIT && body.byteLength >= 1) {
             exitCode = body[0];
+            sawExit = true;
           }
           pos += 5 + len;
         }
@@ -858,6 +913,7 @@ export class AdbClient {
       await stream.close();
     }
 
+    this.shellV2Verified = true;
     const stdout = decoder.decode(concatBytes(stdoutChunks));
     const stderr = decoder.decode(concatBytes(stderrChunks));
     return {
@@ -868,13 +924,13 @@ export class AdbClient {
     };
   }
 
-  async execShellV1(command) {
+  async execShellV1(command, { timeoutMs = 0 } = {}) {
     const wrapped = `{ ${command}; }; __pockd_rc=$?; printf '\\n__POCKD_EXIT_%d__\\n' "$__pockd_rc"`;
-    const stream = await this.openStream(`shell:${wrapped}`);
+    const stream = await this.openStream(`shell:${wrapped}`, { timeoutMs });
     const chunks = [];
     try {
       while (true) {
-        const chunk = await stream.readChunk();
+        const chunk = await stream.readChunk(timeoutMs);
         if (chunk === null) {
           break;
         }
@@ -897,11 +953,21 @@ export class AdbClient {
     };
   }
 
-  async execShell(command) {
+  async execShell(command, { timeoutMs = 30000 } = {}) {
     if (this.features.has('shell_v2')) {
-      return this.execShellV2(command);
+      try {
+        const effectiveTimeout = this.shellV2Verified ? timeoutMs : Math.min(timeoutMs || 15000, 6000);
+        return await this.execShellV2(command, { timeoutMs: effectiveTimeout });
+      } catch (err) {
+        if (!this.shellV2Verified && err?.code === 'ADB_TIMEOUT') {
+          this.log('[adb] shell_v2 timed out; falling back to shell v1');
+          this.features.delete('shell_v2');
+          return this.execShellV1(command, { timeoutMs });
+        }
+        throw err;
+      }
     }
-    return this.execShellV1(command);
+    return this.execShellV1(command, { timeoutMs });
   }
 
   async syncPushStream(remotePath, readableStream, {
@@ -1080,6 +1146,10 @@ export class AdbClient {
   }
 
   async close() {
+    if (this.pendingRead) {
+      this.pendingRead.catch(() => {});
+      this.pendingRead = null;
+    }
     await this.transport.close();
   }
 }

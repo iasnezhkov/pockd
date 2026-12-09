@@ -49,11 +49,17 @@ function makeShellV2Frame(id, payload) {
   return frame;
 }
 
-function createWireMockTransport(handler, { serial = 'POCKD123', packetSize = 512 } = {}) {
+function createWireMockTransport(handler, { serial = 'POCKD123', packetSize = 512, waitForRx = false } = {}) {
   const rxQueue = [];
+  const rxWaiters = [];
   let pendingHeader = null;
   const send = (cmd, arg0, arg1, payload) => {
-    rxQueue.push(packPacket(cmd, arg0, arg1, payload));
+    const pkt = packPacket(cmd, arg0, arg1, payload);
+    if (rxWaiters.length > 0) {
+      rxWaiters.shift()(pkt);
+    } else {
+      rxQueue.push(pkt);
+    }
   };
   return {
     serial,
@@ -79,6 +85,12 @@ function createWireMockTransport(handler, { serial = 'POCKD123', packetSize = 51
     },
     async read() {
       const next = rxQueue.shift();
+      if (next) {
+        return next;
+      }
+      if (waitForRx) {
+        return new Promise((resolve) => rxWaiters.push(resolve));
+      }
       assert.ok(next, 'Wire mock ADB rxQueue underflow');
       return next;
     },
@@ -327,4 +339,63 @@ test('parseAdbBanner, detectHostEnvironment, classifyUsbError, and reconnectAdbB
     (err) => err.code === 'RECONNECT_MANUAL',
   );
   assert.ok(polls >= 1);
+});
+
+test('AdbClient shell_v2 finishes on SHELL_V2_ID_EXIT without waiting for A_CLSE', async () => {
+  const dec = new TextDecoder();
+  const transport = createWireMockTransport((hdr, payload, send) => {
+    if (hdr.command === A_CNXN) {
+      send(A_CNXN, ADB_VERSION, 65536, 'device::ro.product.model=MindOne;features=shell_v2\0');
+      return;
+    }
+    if (hdr.command === A_OPEN) {
+      const svc = dec.decode(payload).replace(/\0+$/, '');
+      const localId = hdr.arg0;
+      const remoteId = 300 + localId;
+      send(A_OKAY, remoteId, localId);
+      if (svc === 'shell,v2,raw:id -u') {
+        const body = Buffer.concat([
+          makeShellV2Frame(1, '0\n'),
+          makeShellV2Frame(3, Uint8Array.of(0)),
+        ]);
+        send(A_WRTE, remoteId, localId, body);
+      }
+    }
+  });
+  const client = new AdbClient(transport);
+  await client.connect();
+  const res = await client.execShell('id -u', { timeoutMs: 500 });
+  assert.equal(res.stdout, '0\n');
+  assert.equal(res.exitCode, 0);
+});
+
+test('AdbClient falls back to shell v1 when first shell_v2 command times out', async () => {
+  const dec = new TextDecoder();
+  const opened = [];
+  const transport = createWireMockTransport((hdr, payload, send) => {
+    if (hdr.command === A_CNXN) {
+      send(A_CNXN, ADB_VERSION, 65536, 'device::ro.product.model=MindOne;features=shell_v2\0');
+      return;
+    }
+    if (hdr.command === A_OPEN) {
+      const svc = dec.decode(payload).replace(/\0+$/, '');
+      opened.push(svc);
+      const localId = hdr.arg0;
+      const remoteId = 400 + localId;
+      send(A_OKAY, remoteId, localId);
+      if (svc.startsWith('shell:')) {
+        send(A_WRTE, remoteId, localId, '0\n__POCKD_EXIT_0__\n');
+        send(A_CLSE, remoteId, localId);
+      }
+    }
+  }, { waitForRx: true });
+  const client = new AdbClient(transport);
+  await client.connect();
+  const res = await client.execShell('id -u', { timeoutMs: 60 });
+  assert.equal(res.stdout, '0');
+  assert.equal(res.exitCode, 0);
+  assert.equal(client.features.has('shell_v2'), false);
+  assert.equal(opened.length, 2);
+  assert.ok(opened[0].startsWith('shell,v2,raw:'));
+  assert.ok(opened[1].startsWith('shell:'));
 });

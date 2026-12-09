@@ -95,7 +95,10 @@ function trimmedUid(res) {
 }
 
 export async function runPreflight(adb, { onLog = null } = {}) {
-  const propRes = await adb.execShell(buildPreflightCommand());
+  if (onLog) {
+    onLog('[preflight] querying device ABI and Android build props...');
+  }
+  const propRes = await adb.execShell(buildPreflightCommand(), { timeoutMs: 15000 });
   const props = parsePreflightProps(propRes.stdout ?? propRes.output);
   if (!props.isArm64) {
     throw new InstallerError(
@@ -103,7 +106,10 @@ export async function runPreflight(adb, { onLog = null } = {}) {
       'UNSUPPORTED_ABI',
     );
   }
-  const dfRes = await adb.execShell(buildDataSpaceCommand());
+  if (onLog) {
+    onLog('[preflight] checking /data free space...');
+  }
+  const dfRes = await adb.execShell(buildDataSpaceCommand(), { timeoutMs: 15000 });
   const dataSpace = parseDfKilobytes(dfRes.stdout ?? dfRes.output);
   if (onLog) {
     onLog(
@@ -143,15 +149,21 @@ export async function detectRootStrategy(adb, {
 
   if (preferredMethod === 'auto' || preferredMethod === 'su') {
     log('[root] probing su -c (Magisk / KernelSU / APatch) before adb root to avoid USB reset...');
-    const suDashC = await adb.execShell("su -c 'id -u'");
-    if (trimmedUid(suDashC) === '0') {
-      log('[root] root ready via su -c (no USB disconnect)');
-      return { mode: 'su-dash-c', reconnected: false, adb };
-    }
-    const suZero = await adb.execShell('su 0 id -u');
-    if (trimmedUid(suZero) === '0') {
-      log('[root] root ready via su 0 (no USB disconnect)');
-      return { mode: 'su-zero', reconnected: false, adb };
+    const suPathRes = await adb.execShell('command -v su 2>/dev/null || true', { timeoutMs: 5000 }).catch(() => null);
+    const suPath = String(suPathRes?.stdout ?? suPathRes?.output ?? '').trim();
+    if (suPath === '/debug_ramdisk/su') {
+      log('[root] skipping /debug_ramdisk/su stub (known to block on userdebug builds)');
+    } else {
+      const suDashC = await adb.execShell("su -c 'id -u'", { timeoutMs: 5000 }).catch(() => null);
+      if (suDashC && trimmedUid(suDashC) === '0') {
+        log('[root] root ready via su -c (no USB disconnect)');
+        return { mode: 'su-dash-c', reconnected: false, adb };
+      }
+      const suZero = await adb.execShell('su 0 id -u', { timeoutMs: 5000 }).catch(() => null);
+      if (suZero && trimmedUid(suZero) === '0') {
+        log('[root] root ready via su 0 (no USB disconnect)');
+        return { mode: 'su-zero', reconnected: false, adb };
+      }
     }
   }
 

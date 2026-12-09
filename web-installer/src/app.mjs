@@ -433,11 +433,13 @@ async function disconnectCurrentAdb() {
 }
 
 async function inspectConnectedDevice(client) {
+  setStatus('connect-status', 'Reading device ABI and /data free space…');
   updateStep('preflight', 'running', 'Reading device ABI and /data free space');
   const preflight = await runPreflight(client, { onLog: appendLog });
   state.preflight = preflight;
   updateStep('preflight', 'done', `${preflight.props.model || preflight.props.device} (${preflight.props.abi})`);
 
+  setStatus('connect-status', 'Probing root access (su / adb root)…');
   updateStep('root', 'running', 'Probing su -c / su 0 / adb root');
   const preferredMethod = el('select-root-method').value;
   const rootRes = await detectRootStrategy(client, {
@@ -457,6 +459,7 @@ async function inspectConnectedDevice(client) {
   state.needsManualReconnect = false;
   updateStep('root', 'done', `Ready (${rootRes.mode})`);
 
+  setStatus('connect-status', 'Checking installed pockd app, daemon, and rootfs…');
   state.deviceProbe = await probeDeviceRootState(state.adb, state.rootMode);
   if (state.deviceProbe.hasRootfsImage) {
     el('select-rootfs-mode').value = 'keep';
@@ -505,6 +508,7 @@ async function handleConnect() {
       credentialStore,
       onLog: appendLog,
     });
+    setStatus('connect-status', 'Running ADB handshake with device…');
     await client.connect({
       onWaitingForApproval() {
         el('auth-callout').classList.remove('hidden');
