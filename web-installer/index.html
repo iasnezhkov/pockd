@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>pockd — WebUSB Android Installer</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <main class="page" id="pockd-installer-root" data-catalog-url="https://dl.nonbiri.dev/pockd/releases.json" data-manifest-url="https://dl.nonbiri.dev/pockd/manifest.json">
+    <header class="hero">
+      <div class="hero-top">
+        <span class="badge badge-brand">pockd · WebUSB Installer</span>
+        <span class="badge badge-muted" id="env-badge">Checking browser…</span>
+        <span class="badge badge-muted" id="step-count-badge">0 / 10 steps</span>
+      </div>
+      <h1>Install pockd from your browser</h1>
+      <p class="subtitle">
+        Zero-host-install WebUSB ADB installer for native arm64 Linux containers on rooted Android.
+        Supports both <code>su -c</code> (Magisk / KernelSU / APatch) and <code>adb root</code> (userdebug ROMs), streams verified rootfs images without loading them into RAM, and never calls <code>am start</code> so OLED screens stay asleep.
+      </p>
+    </header>
+
+    <section id="env-banners" class="stack" aria-live="polite"></section>
+
+    <div class="workspace">
+      <div class="main-col">
+        <section class="card" id="card-connect">
+          <div class="card-head">
+            <div>
+              <span class="card-kicker">Stage 1 · USB &amp; Root</span>
+              <h2>Connect Android device</h2>
+            </div>
+            <span class="pill pill-pending" id="connect-pill">Disconnected</span>
+          </div>
+
+          <p class="muted">
+            Plug in your arm64 Android device with <strong>USB debugging</strong> enabled. Stop any host <code>adb</code> server first (<code>adb kill-server</code>) so Chrome can claim the ADB USB interface.
+          </p>
+
+          <div class="field-row">
+            <label class="field" for="select-root-method">
+              <span class="field-label">Root acquisition strategy</span>
+              <select id="select-root-method">
+                <option value="auto" selected>Auto — probe su -c / su 0 first, then adb root</option>
+                <option value="su">su only (Magisk / KernelSU / APatch — no USB reset)</option>
+                <option value="adb-root">adb root only (LineageOS / userdebug builds)</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="actions">
+            <button type="button" class="btn btn-primary" id="btn-connect">Connect USB Device</button>
+            <button type="button" class="btn btn-warn hidden" id="btn-reconnect">Reconnect USB (resume after adb root)</button>
+            <button type="button" class="btn btn-ghost hidden" id="btn-disconnect">Disconnect</button>
+          </div>
+
+          <div id="usb-help-callout" class="callout callout-warn hidden" aria-live="polite"></div>
+          <div id="auth-callout" class="callout callout-info hidden" aria-live="polite">
+            <strong>Action on phone:</strong> Unlock your device and tap <strong>Allow</strong> on the <em>"Allow USB debugging?"</em> prompt. If using Magisk or KernelSU, also grant Superuser access to <code>Shell</code> when prompted.
+          </div>
+
+          <div id="device-meta" class="meta-grid hidden"></div>
+          <div id="connect-status" class="status-line muted">No device connected yet.</div>
+        </section>
+
+        <section class="card" id="card-artifacts">
+          <div class="card-head">
+            <div>
+              <span class="card-kicker">Stage 2 · Release &amp; Container</span>
+              <h2>Choose distro &amp; release files</h2>
+            </div>
+            <span class="pill pill-pending" id="artifacts-pill">Not configured</span>
+          </div>
+
+          <div class="subpanel">
+            <div class="subpanel-head">
+              <h3>Release version</h3>
+              <span class="mono-tag" id="manifest-version-tag">loading…</span>
+            </div>
+            <label class="field" for="select-release-version">
+              <span class="field-label">Published release (auto-loaded from dl.nonbiri.dev)</span>
+              <select id="select-release-version">
+                <option value="">Checking releases…</option>
+              </select>
+            </label>
+            <div id="manifest-status" class="status-line muted">
+              Checking published releases…
+            </div>
+          </div>
+
+          <div class="config-grid">
+            <label class="field" for="select-rootfs-mode">
+              <span class="field-label">Rootfs action</span>
+              <select id="select-rootfs-mode">
+                <option value="keep" selected>Keep existing /data/misc/pockd/rootfs.img (or Host PTY fallback)</option>
+                <option value="install">Install / replace ext4 rootfs image</option>
+                <option value="host-pty">Host PTY only (leave existing rootfs untouched)</option>
+              </select>
+            </label>
+
+            <label class="field" for="select-distro">
+              <span class="field-label">Distro</span>
+              <select id="select-distro">
+                <option value="debian" selected>Debian 13 (trixie)</option>
+                <option value="alpine">Alpine 3.22</option>
+              </select>
+            </label>
+          </div>
+
+          <div id="existing-rootfs-callout" class="callout callout-ok hidden"></div>
+          <div id="space-callout" class="callout hidden"></div>
+
+          <details class="optional-box">
+            <summary>Use local files or custom manifest URL (offline install)</summary>
+            <div class="subpanel">
+              <div class="subpanel-head">
+                <h3>Custom manifest URL</h3>
+              </div>
+              <div class="input-action-row">
+                <input type="url" id="input-manifest-url" value="https://dl.nonbiri.dev/pockd/manifest.json" spellcheck="false" aria-label="Release manifest URL">
+                <button type="button" class="btn" id="btn-load-manifest">Load manifest</button>
+              </div>
+            </div>
+
+            <div class="subpanel">
+              <div class="subpanel-head">
+                <h3>Local release files (offline drop)</h3>
+                <button type="button" class="btn btn-ghost btn-sm hidden" id="btn-clear-files">Clear files</button>
+              </div>
+              <div id="drop-zone" class="drop-zone" tabindex="0" role="button" aria-label="Drop release files or click to select">
+                <p class="drop-title">Drop APK, <code>pockd-arm64</code>, optional <code>.img</code> / <code>.img.gz</code> / <code>.img.zst</code> rootfs, and optional <code>SHA256SUMS</code> here</p>
+                <p class="muted">Zero network required. Download release assets from <a href="https://github.com/iasnezhkov/pockd/releases/latest">GitHub Releases</a> or build locally; local files override manifest assets and verify against <code>SHA256SUMS</code> when provided.</p>
+                <div class="actions">
+                  <label class="btn" for="input-local-files">Select local files</label>
+                  <input id="input-local-files" type="file" multiple hidden>
+                </div>
+              </div>
+              <div id="local-files-table" class="file-list hidden"></div>
+            </div>
+          </details>
+
+          <details class="optional-box">
+            <summary>Advanced installation options</summary>
+            <div class="advanced-grid">
+              <label class="check-row">
+                <input type="checkbox" id="chk-skip-app">
+                <span>Skip APK installation (keep currently installed <code>dev.nonbiri.pockd</code>)</span>
+              </label>
+              <label class="check-row">
+                <input type="checkbox" id="chk-skip-daemon">
+                <span>Skip daemon push &amp; restart (verify control socket and re-pair only)</span>
+              </label>
+              <label class="check-row">
+                <input type="checkbox" id="chk-no-restart">
+                <span>Leave an already running <code>pockd</code> and its token untouched</span>
+              </label>
+              <label class="field field-compact" for="input-port">
+                <span class="field-label">Loopback control port</span>
+                <input type="number" id="input-port" value="47351" min="1" max="65535">
+              </label>
+            </div>
+          </details>
+        </section>
+
+        <section class="card" id="card-install">
+          <div class="card-head">
+            <div>
+              <span class="card-kicker">Stage 3 · Install &amp; Verify</span>
+              <h2>Deploy, verify &amp; pair</h2>
+            </div>
+            <span class="pill pill-pending" id="install-pill">Ready</span>
+          </div>
+
+          <p class="muted">
+            Stages binaries into <code>/data/local/tmp/pockd-stage-*</code> with streaming SHA-256 verification before atomic promotion, checks live <code>AUTH</code> + <code>PING</code> + <code>STATUS</code> over ADB <code>tcp:47351</code>, and pairs via <code>PairTokenReceiver</code> without waking the screen.
+          </p>
+
+          <div class="actions">
+            <button type="button" class="btn btn-primary" id="btn-install" disabled>Install pockd</button>
+            <button type="button" class="btn btn-danger hidden" id="btn-cancel">Cancel &amp; clean up</button>
+          </div>
+
+          <div class="progress-wrap hidden" id="transfer-progress-wrap">
+            <div class="progress-meta">
+              <span id="transfer-progress-label">Preparing…</span>
+              <span class="mono-val" id="transfer-progress-pct">0%</span>
+            </div>
+            <progress id="transfer-progress" max="100" value="0"></progress>
+          </div>
+
+          <div id="install-status" class="status-line muted">Connect a rooted arm64 device and choose artifacts above.</div>
+
+          <div id="result-card" class="result-panel hidden">
+            <div class="subpanel-head">
+              <h3>Live daemon verification</h3>
+              <span class="pill pill-done" id="result-state-pill">PONG</span>
+            </div>
+            <div id="result-meta" class="meta-grid"></div>
+            <div id="result-pairing" class="callout callout-ok"></div>
+            <div class="actions">
+              <button type="button" class="btn" id="btn-copy-token">Copy 256-bit token (manual Controls fallback)</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-wipe-token">Wipe token from tab memory</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="card" id="card-cli-fallback">
+          <div class="card-head">
+            <div>
+              <span class="card-kicker">Fallback &amp; Troubleshooting</span>
+              <h2>CLI installer &amp; USB notes</h2>
+            </div>
+          </div>
+          <p class="muted">
+            Prefer the terminal, or using Safari / Firefox / a restricted USB host? The CLI script performs the exact same steps:
+          </p>
+          <div class="code-row">
+            <code id="cli-fallback-cmd">curl -fsSL https://raw.githubusercontent.com/iasnezhkov/pockd/main/install.sh -o /tmp/pockd-install.sh &amp;&amp; bash /tmp/pockd-install.sh --from-release --distro debian</code>
+            <button type="button" class="btn btn-sm" id="btn-copy-cli">Copy</button>
+          </div>
+          <div class="troubleshoot-grid">
+            <div class="callout">
+              <strong>Host <code>adb</code> conflict:</strong> Desktop <code>adb</code>, Android Studio, and <code>scrcpy</code> exclusively lock USB ADB. Run <code>adb kill-server</code> before connecting here.
+            </div>
+            <div class="callout">
+              <strong>Windows:</strong> Bind the <strong>WinUSB</strong> driver (Google USB Driver or Zadig) to the Android ADB interface.
+            </div>
+            <div class="callout">
+              <strong>Linux:</strong> Install <code>android-udev-rules</code> or add a <code>51-android.rules</code> entry with <code>MODE="0666", TAG+="uaccess"</code>, then replug USB.
+            </div>
+            <div class="callout">
+              <strong>OLED &amp; key safety:</strong> No partition is ever flashed, <code>am start</code> is never called, and the generated daemon token stays in tab memory only. A browser-local RSA key pair for ADB authentication is stored in IndexedDB so you do not have to re-approve USB debugging on every visit.
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <aside class="side-rail">
+        <section class="card rail-card">
+          <div class="subpanel-head">
+            <h3>Installation steps</h3>
+            <span class="mono-tag" id="rail-root-tag">root: —</span>
+          </div>
+          <ol class="step-list" id="step-list"></ol>
+        </section>
+
+        <section class="card rail-card">
+          <div class="subpanel-head">
+            <h3>Diagnostic log</h3>
+            <div class="actions">
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-copy-log">Copy</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-clear-log">Clear</button>
+            </div>
+          </div>
+          <pre id="log-output" class="log-box"></pre>
+        </section>
+      </aside>
+    </div>
+  </main>
+
+  <script type="module" src="./src/app.mjs"></script>
+</body>
+</html>

@@ -1,0 +1,85 @@
+# SPDX-FileCopyrightText: 2026 pockd Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+type pockd, domain;
+type pockd_exec, exec_type, system_file_type, file_type;
+type pockd_socket, file_type;
+type pockd_data_file, file_type, data_file_type, core_data_file_type;
+
+init_daemon_domain(pockd)
+
+allow pockd self:global_capability_class_set {
+    sys_admin
+    sys_chroot
+    chown
+    dac_override
+    dac_read_search
+    fowner
+    fsetid
+    setgid
+    setuid
+    setpcap
+    mknod
+    kill
+};
+allow pockd self:global_capability2_class_set { block_suspend };
+allow pockd self:process { fork signal sigchld setsched setpgid getsched setcap };
+allow pockd self:unix_stream_socket { create_stream_socket_perms connectto };
+allow pockd self:fifo_file rw_file_perms;
+
+allow pockd pockd_socket:sock_file { create setattr unlink rw_file_perms };
+allow pockd pockd_data_file:dir { create_dir_perms mounton relabelfrom relabelto };
+allow pockd pockd_data_file:file { create_file_perms relabelfrom relabelto };
+allow pockd pockd_data_file:sock_file { create setattr unlink rw_file_perms };
+allow pockd pockd_data_file:lnk_file create_file_perms;
+allow pockd pockd_data_file:chr_file create_file_perms;
+allow pockd pockd_data_file:blk_file create_file_perms;
+allow pockd pockd_data_file:fifo_file create_file_perms;
+allow pockd system_data_file:dir search;
+
+allow pockd loop_control_device:chr_file rw_file_perms;
+allow pockd loop_device:blk_file rw_file_perms;
+allow pockd block_device:dir search;
+allow pockd device:dir search;
+allow pockd null_device:chr_file rw_file_perms;
+allow pockd zero_device:chr_file rw_file_perms;
+allow pockd random_device:chr_file rw_file_perms;
+allow pockd owntty_device:chr_file rw_file_perms;
+allow pockd ptmx_device:chr_file rw_file_perms;
+
+allow pockd devpts:filesystem { mount unmount remount };
+allow pockd devpts:dir { search mounton };
+allow pockd devpts:chr_file { rw_file_perms setattr };
+allow pockd tmpfs:filesystem { mount unmount remount };
+allow pockd tmpfs:dir { create_dir_perms mounton };
+allow pockd tmpfs:chr_file { create setattr getattr ioctl open read write };
+allow pockd tmpfs:lnk_file { create setattr getattr read };
+allow pockd labeledfs:filesystem { mount unmount remount relabelfrom relabelto };
+allow pockd proc:filesystem { mount unmount };
+allow pockd sysfs:filesystem { mount unmount };
+allow pockd proc:dir mounton;
+allow pockd sysfs:dir mounton;
+
+allow pockd media_rw_data_file:dir { create_dir_perms mounton };
+allow pockd media_rw_data_file:file create_file_perms;
+allow pockd mnt_user_file:dir search;
+allow pockd mnt_user_file:lnk_file read;
+
+allow pockd self:tcp_socket create_stream_socket_perms;
+allow pockd self:udp_socket create_socket_perms_no_ioctl;
+allow pockd self:netlink_route_socket { create_netlink_socket_perms nlmsg_read };
+allow pockd node_type:{ tcp_socket udp_socket } node_bind;
+allow pockd port_type:tcp_socket { name_bind name_connect };
+allow pockd port_type:udp_socket name_bind;
+
+get_prop(pockd, net_dns_prop)
+wakelock_use(pockd)
+
+dontaudit pockd self:global_capability_class_set sys_module;
+dontaudit pockd kernel:system module_request;
+
+neverallow { domain -pockd -init } pockd_exec:file execute_no_trans;
+neverallow pockd { domain -pockd }:process ptrace;
+neverallow pockd *:rawip_socket *;
+neverallow pockd self:global_capability_class_set { sys_rawio sys_module sys_boot sys_time };
+neverallow pockd self:global_capability2_class_set { mac_admin mac_override };

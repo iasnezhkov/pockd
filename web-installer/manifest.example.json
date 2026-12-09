@@ -1,0 +1,38 @@
+{
+  "schema": "pockd-release-v1",
+  "version": "v0.1.0",
+  "published_at": "2026-12-09T00:00:00Z",
+  "repo": "iasnezhkov/pockd",
+  "assets": {
+    "apk": {
+      "filename": "pockd-v0.1.0.apk",
+      "url": "https://dl.nonbiri.dev/pockd/v0.1.0/pockd-v0.1.0.apk",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "compressed_bytes": 10485760,
+      "raw_bytes": 10485760
+    },
+    "daemon": {
+      "filename": "pockd-arm64",
+      "url": "https://dl.nonbiri.dev/pockd/v0.1.0/pockd-arm64",
+      "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "compressed_bytes": 1048576,
+      "raw_bytes": 1048576
+    },
+    "rootfs_debian": {
+      "filename": "rootfs-debian-arm64.img.zst",
+      "url": "https://dl.nonbiri.dev/pockd/v0.1.0/rootfs-debian-arm64.img.zst",
+      "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+      "compression": "zstd",
+      "compressed_bytes": 419430400,
+      "raw_bytes": 2147483648
+    },
+    "rootfs_alpine": {
+      "filename": "rootfs-alpine-arm64.img.zst",
+      "url": "https://dl.nonbiri.dev/pockd/v0.1.0/rootfs-alpine-arm64.img.zst",
+      "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+      "compression": "zstd",
+      "compressed_bytes": 125829120,
+      "raw_bytes": 1073741824
+    }
+  }
+}

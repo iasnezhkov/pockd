@@ -1,0 +1,13 @@
+{
+  "schema": "pockd-releases-v1",
+  "latest": "v0.1.0",
+  "releases": [
+    {
+      "version": "v0.1.0",
+      "prerelease": false,
+      "published_at": "2026-12-09T00:00:00Z",
+      "manifest_url": "https://dl.nonbiri.dev/pockd/v0.1.0/manifest.json",
+      "notes": "Initial public release: Android 12+ arm64, hardened pockd daemon, Debian 13 and Alpine 3.22 rootfs images."
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 pockd Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+/system_ext/bin/pockd                      u:object_r:pockd_exec:s0
+/dev/socket/pockd                          u:object_r:pockd_socket:s0
+/data/misc/pockd(/.*)?                     u:object_r:pockd_data_file:s0

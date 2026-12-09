@@ -1,0 +1,142 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-FileCopyrightText: 2026 pockd Contributors -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <string name="app_name">Linux</string>
+
+    <string name="status_running">Running</string>
+    <string name="status_stopped">Stopped</string>
+    <string name="status_starting">Starting</string>
+    <string name="status_stopping">Stopping</string>
+    <string name="status_host_pty">Host PTY</string>
+    <string name="status_unpaired">Unpaired</string>
+    <string name="status_offline">Offline</string>
+
+    <string name="cd_keep_awake">Keep awake</string>
+    <string name="cd_quick_keys">Quick keys</string>
+    <string name="cd_controls">Controls and setup</string>
+    <string name="cd_terminal">Terminal</string>
+    <string name="cd_font_smaller">Smaller font</string>
+    <string name="cd_font_larger">Larger font</string>
+    <string name="cd_new_tab">New tab</string>
+    <string name="cd_close_tab">Close tab</string>
+    <string name="cd_voice_input">Voice input</string>
+
+    <string name="label_pid">PID</string>
+    <string name="label_mode">Transport</string>
+    <string name="label_sessions">Sessions</string>
+    <string name="label_preferences">Preferences</string>
+    <string name="label_keep_awake">Keep awake</string>
+    <string name="subtitle_keep_awake">Keep CPU awake while screen is off</string>
+    <string name="label_fullscreen">Fullscreen</string>
+    <string name="subtitle_fullscreen">Hide status and navigation bars</string>
+    <string name="label_allow_sudo">Allow sudo (apt install)</string>
+    <string name="subtitle_allow_sudo">Turn off for nosuid lockdown with zero capabilities</string>
+    <string name="subtitle_allow_sudo_restart">Restart container to apply sudo mode</string>
+    <string name="label_osc52_clipboard">Terminal clipboard (OSC 52)</string>
+    <string name="subtitle_osc52_clipboard">Allow foreground apps in container to copy</string>
+    <string name="label_updates">Updates</string>
+    <string name="label_versions">Installed</string>
+    <string name="value_versions">App v%1$s · Daemon %2$s</string>
+    <string name="label_include_prereleases">Include pre-releases</string>
+    <string name="subtitle_daemon_update_available">Daemon update %1$s available via WebUSB or install.sh</string>
+    <string name="action_check_updates">Check GitHub releases</string>
+    <string name="action_checking_updates">Checking…</string>
+    <string name="action_install_update">Install %1$s</string>
+    <string name="action_downloading_update">Verifying &amp; downloading…</string>
+    <string name="label_font_size">Font size</string>
+    <string name="label_agent_context">Agent context</string>
+    <string name="context_summary_both">App + custom master prompt</string>
+    <string name="context_summary_app">App environment prompt</string>
+    <string name="context_summary_user">Custom prompt only</string>
+    <string name="context_summary_off">Disabled</string>
+    <string name="label_system_context">App environment prompt</string>
+    <string name="subtitle_system_context">Auto-updated with app releases</string>
+    <string name="label_user_context">User master prompt</string>
+    <string name="hint_user_context">Extra rules, stack preferences, MCP notes…</string>
+    <string name="label_advanced">Advanced</string>
+
+    <string name="subtitle_uptime">Up %1$s</string>
+    <string name="value_font_sp">%1$d sp</string>
+    <string name="mode_loopback">Mode A · %1$s</string>
+    <string name="mode_unix">Mode B · %1$s</string>
+
+    <string name="action_start">Start</string>
+    <string name="action_stop_container">Stop</string>
+    <string name="action_sync_dns">Sync DNS</string>
+    <string name="action_new_session">+ New</string>
+    <string name="action_create">Create</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_verify">Verify &amp; save</string>
+    <string name="action_forget">Clear</string>
+    <string name="action_open">Open</string>
+    <string name="action_keep_awake">Keep awake</string>
+    <string name="action_stop">Stop</string>
+    <string name="action_open_in_chrome">Open in browser</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_reconnect">Reconnect</string>
+    <string name="action_enter_token">Pair token</string>
+    <string name="action_show">Show</string>
+    <string name="action_hide">Hide</string>
+    <string name="action_reply">Reply</string>
+    <string name="action_edit">Edit</string>
+    <string name="action_save">Save</string>
+    <string name="action_show_app_prompt">Preview app prompt</string>
+    <string name="action_hide_app_prompt">Hide preview</string>
+    <string name="action_paste">Paste</string>
+    <string name="action_copy_line">Copy current line</string>
+    <string name="action_copy_screen">Copy visible screen</string>
+
+    <string name="voice_prompt">Speak command or text</string>
+
+    <string name="dialog_new_session">New session</string>
+    <string name="dialog_agent_context">Agent context</string>
+    <string name="hint_session" tools:ignore="TypographyDashes">a-z 0-9 . _ -</string>
+    <string name="hint_token">Daemon token (64 hex)</string>
+    <string name="hint_reply">Type reply…</string>
+
+    <string name="empty_unpaired_title">Not paired</string>
+    <string name="empty_unpaired_body">Run the pockd installer or enter the daemon token.</string>
+    <string name="empty_offline_title">Daemon offline</string>
+    <string name="empty_offline_body">No response on %1$s.</string>
+    <string name="empty_stopped_title">Container stopped</string>
+    <string name="empty_stopped_body">No background activity or battery drain.</string>
+    <string name="empty_detached_title">No active session</string>
+    <string name="empty_detached_body">Reconnect to attach to tmux.</string>
+    <string name="empty_failed_title">Session failed</string>
+    <string name="empty_exited_title">Session closed</string>
+    <string name="empty_exited_body">Exit code %1$d.</string>
+
+    <string name="feedback_paired">Token verified and saved.</string>
+    <string name="feedback_pair_rejected">Token rejected: %1$s</string>
+    <string name="feedback_token_cleared">Token cleared.</string>
+    <string name="feedback_container_started">Container started.</string>
+    <string name="feedback_container_stopped">Container stopped.</string>
+    <string name="feedback_dns_synced">DNS synced.</string>
+    <string name="feedback_context_synced">Agent context synced.</string>
+    <string name="feedback_context_saved">Saved; will sync when container starts.</string>
+    <string name="feedback_clipboard_empty">Clipboard is empty.</string>
+    <string name="feedback_copied">Copied to clipboard.</string>
+    <string name="feedback_nothing_to_copy">Nothing to copy.</string>
+    <string name="feedback_voice_unavailable">Voice input is not available on this device.</string>
+    <string name="feedback_voice_no_match">No speech recognized.</string>
+    <string name="feedback_sudo_updated">Container sudo mode updated.</string>
+    <string name="feedback_sudo_restart_required">Saved; restart container to apply.</string>
+    <string name="feedback_update_up_to_date">Already up to date.</string>
+    <string name="feedback_update_permission_required">Allow installing updates, then tap Install again.</string>
+    <string name="feedback_failed">Failed: %1$s</string>
+
+    <string name="channel_status_name">Container status</string>
+    <string name="channel_status_description">Ongoing state of the Linux container and the agent wake lock.</string>
+    <string name="channel_alerts_name">Agent alerts</string>
+    <string name="channel_alerts_description">Notifications and page hand-offs sent by the Linux container.</string>
+
+    <string name="notification_running">Linux · Running</string>
+    <string name="notification_stopped">Linux · Stopped</string>
+    <string name="notification_unpaired">Linux · Unpaired</string>
+    <string name="notification_offline">Linux · Offline</string>
+    <string name="notification_keep_awake_on">Keep awake ON</string>
+    <string name="notification_keep_awake_off">Keep awake off</string>
+    <string name="notification_open_url_title">Page ready</string>
+    <string name="notification_ask_replied">Replied: %1$s</string>
+</resources>

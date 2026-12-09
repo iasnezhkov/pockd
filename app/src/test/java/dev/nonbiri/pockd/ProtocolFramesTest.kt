@@ -1,0 +1,387 @@
+// SPDX-FileCopyrightText: 2026 pockd Contributors
+// SPDX-License-Identifier: Apache-2.0
+package dev.nonbiri.pockd
+
+import org.json.JSONObject
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import dev.nonbiri.pockd.protocol.DaemonEvent
+import dev.nonbiri.pockd.protocol.DaemonStatus
+import dev.nonbiri.pockd.protocol.FrameDecoder
+import dev.nonbiri.pockd.protocol.KeepAwakeAction
+import dev.nonbiri.pockd.protocol.ProtocolException
+import dev.nonbiri.pockd.protocol.ProtocolFrames
+import dev.nonbiri.pockd.protocol.TokenStore
+import dev.nonbiri.pockd.service.AgentContext
+
+class ProtocolFramesTest {
+    @Test
+    fun encodesEveryFrameTypeWithBigEndianLength() {
+        assertArrayEquals(
+            byteArrayOf(0x01, 0x00, 0x00, 0x00, 0x03, 'a'.code.toByte(), 'b'.code.toByte(), 'c'.code.toByte()),
+            ProtocolFrames.encodeData("abc"),
+        )
+        assertArrayEquals(
+            byteArrayOf(0x02, 0x00, 0x00, 0x00, 0x04, 0x00, 0x64, 0x00, 0x28),
+            ProtocolFrames.encodeResize(100, 40),
+        )
+        assertArrayEquals(byteArrayOf(0x03, 0x00, 0x00, 0x00, 0x00), ProtocolFrames.encodeHeartbeat())
+        assertArrayEquals(
+            byteArrayOf(0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x07),
+            ProtocolFrames.encodeExit(7),
+        )
+        assertArrayEquals(
+            byteArrayOf(0x05, 0x00, 0x00, 0x00, 0x02, 'n'.code.toByte(), 'o'.code.toByte()),
+            ProtocolFrames.encodeError("no"),
+        )
+    }
+
+    @Test
+    fun encodesResizeAtTheProtocolLimitAndRejectsOutOfRange() {
+        val frame = ProtocolFrames.encodeResize(1000, 1000)
+        assertEquals(0x03, frame[5].toInt() and 0xFF)
+        assertEquals(0xE8, frame[6].toInt() and 0xFF)
+        assertThrows(ProtocolException::class.java) { ProtocolFrames.encodeResize(0, 10) }
+        assertThrows(ProtocolException::class.java) { ProtocolFrames.encodeResize(10, 0) }
+        assertThrows(ProtocolException::class.java) { ProtocolFrames.encodeResize(1001, 10) }
+        assertThrows(ProtocolException::class.java) { ProtocolFrames.encodeResize(10, 1001) }
+    }
+
+    @Test
+    fun decodesFramesAcrossArbitraryChunkBoundaries() {
+        val wire = ProtocolFrames.encodeData("hello") +
+            ProtocolFrames.encodeHeartbeat() +
+            ProtocolFrames.encodeResize(90, 30) +
+            ProtocolFrames.encodeExit(-1)
+        val decoder = FrameDecoder()
+        val collected = mutableListOf<Pair<Int, String>>()
+        var exitCode = 0
+        for (index in wire.indices) {
+            decoder.append(wire, index, 1)
+            while (true) {
+                val frame = decoder.next() ?: break
+                when (frame.type) {
+                    ProtocolFrames.TYPE_DATA -> collected.add(frame.type to frame.text())
+                    ProtocolFrames.TYPE_HEARTBEAT -> collected.add(frame.type to "")
+                    ProtocolFrames.TYPE_RESIZE ->
+                        collected.add(frame.type to "${frame.resizeCols()}x${frame.resizeRows()}")
+
+                    ProtocolFrames.TYPE_EXIT -> {
+                        exitCode = frame.exitCode()
+                        collected.add(frame.type to exitCode.toString())
+                    }
+                }
+            }
+        }
+        assertEquals(
+            listOf(
+                ProtocolFrames.TYPE_DATA to "hello",
+                ProtocolFrames.TYPE_HEARTBEAT to "",
+                ProtocolFrames.TYPE_RESIZE to "90x30",
+                ProtocolFrames.TYPE_EXIT to "-1",
+            ),
+            collected,
+        )
+        assertEquals(-1, exitCode)
+        assertEquals(0, decoder.buffered)
+    }
+
+    @Test
+    fun rejectsUnknownFrameTypesAndOversizedPayloads() {
+        val badType = FrameDecoder()
+        badType.append(byteArrayOf(0x09, 0x00, 0x00, 0x00, 0x00))
+        assertThrows(ProtocolException::class.java) { badType.next() }
+
+        val oversized = FrameDecoder()
+        oversized.append(byteArrayOf(0x01, 0x7F, 0x00, 0x00, 0x00))
+        assertThrows(ProtocolException::class.java) { oversized.next() }
+
+        val overflow = FrameDecoder(capacity = 16)
+        assertThrows(ProtocolException::class.java) { overflow.append(ByteArray(17)) }
+    }
+
+    @Test
+    fun buildsAuthAndAttachLines() {
+        val token = "0123456789ABCDEF".repeat(4)
+        assertEquals("AUTH ${token.lowercase()}\n", ProtocolFrames.authLine(token))
+        assertEquals("ATTACH main 100 40\n", ProtocolFrames.attachLine("main", 100, 40))
+        assertEquals("KILL_SESSION tab2\n", ProtocolFrames.killSessionLine("tab2"))
+        assertEquals("KEEP_AWAKE on\n", ProtocolFrames.keepAwakeLine(KeepAwakeAction.ON))
+        assertEquals("KEEP_AWAKE status\n", ProtocolFrames.keepAwakeLine(KeepAwakeAction.STATUS))
+        assertEquals("BRIDGE_EMIT {}\n", ProtocolFrames.bridgeEmitLine("{}"))
+        assertThrows(ProtocolException::class.java) { ProtocolFrames.attachLine("../etc", 80, 24) }
+        assertThrows(ProtocolException::class.java) { ProtocolFrames.killSessionLine("../etc") }
+        assertThrows(ProtocolException::class.java) { ProtocolFrames.attachLine("-lead", 80, 24) }
+        assertThrows(ProtocolException::class.java) { ProtocolFrames.attachLine("a".repeat(33), 80, 24) }
+        assertThrows(ProtocolException::class.java) { ProtocolFrames.attachLine("main", 0, 24) }
+    }
+
+    @Test
+    fun validatesSessionNamesTagsTitlesAndBodies() {
+        assertTrue(ProtocolFrames.isValidSessionName("main"))
+        assertTrue(ProtocolFrames.isValidSessionName("work_01.a-b"))
+        assertFalse(ProtocolFrames.isValidSessionName(""))
+        assertFalse(ProtocolFrames.isValidSessionName(".hidden"))
+        assertFalse(ProtocolFrames.isValidSessionName("has space"))
+        assertTrue(ProtocolFrames.isValidTag("agent:build-1.0_x"))
+        assertFalse(ProtocolFrames.isValidTag("bad tag"))
+        assertFalse(ProtocolFrames.isValidTag("a".repeat(65)))
+        assertTrue(ProtocolFrames.isValidTitle("Build finished"))
+        assertFalse(ProtocolFrames.isValidTitle(""))
+        assertFalse(ProtocolFrames.isValidTitle("two\nlines"))
+        assertFalse(ProtocolFrames.isValidTitle("a".repeat(121)))
+        assertTrue(ProtocolFrames.isValidBody(""))
+        assertTrue(ProtocolFrames.isValidBody("line1\nline2"))
+        assertFalse(ProtocolFrames.isValidBody("tab\there"))
+        assertFalse(ProtocolFrames.isValidBody("a".repeat(501)))
+        assertTrue(ProtocolFrames.isValidChoice("OLED Dark"))
+        assertFalse(ProtocolFrames.isValidChoice(""))
+        assertFalse(ProtocolFrames.isValidChoice("line1\nline2"))
+        assertFalse(ProtocolFrames.isValidChoice("c".repeat(41)))
+        assertTrue(ProtocolFrames.isValidReply("OLED Dark"))
+        assertTrue(ProtocolFrames.isValidReply("line1\nline2"))
+        assertFalse(ProtocolFrames.isValidReply(""))
+        assertFalse(ProtocolFrames.isValidReply("r".repeat(501)))
+    }
+
+    @Test
+    fun parsesTheStatusReplyFromTheSpecification() {
+        val reply = "OK {\"state\":\"running\",\"distro\":\"debian\"," +
+            "\"rootfs\":\"/data/misc/pockd/rootfs.img\",\"keep_awake\":false," +
+            "\"sessions\":[\"work\"],\"pid\":9183,\"uptime_sec\":412}"
+        val status = ProtocolFrames.parseStatus(reply)
+        assertEquals("running", status.state)
+        assertEquals("debian", status.distro)
+        assertEquals("/data/misc/pockd/rootfs.img", status.rootfs)
+        assertFalse(status.keepAwake)
+        assertEquals(listOf("work"), status.sessions)
+        assertEquals(9183L, status.pid)
+        assertEquals(412L, status.uptimeSeconds)
+        assertTrue(status.isRunning)
+
+        val hostPty = ProtocolFrames.parseStatus("OK {\"state\":\"host-pty\",\"sessions\":[]}")
+        assertEquals(DaemonStatus.STATE_HOST_PTY, hostPty.state)
+        assertTrue(hostPty.isRunning)
+        assertTrue(hostPty.sessions.isEmpty())
+
+        val stopped = ProtocolFrames.parseStatus("OK {\"state\":\"stopped\",\"pid\":0,\"uptime_sec\":0}")
+        assertFalse(stopped.isRunning)
+    }
+
+    @Test
+    fun parsesTheSessionBoard() {
+        val reply = "OK {\"sessions\":[{\"name\":\"work\",\"clients\":1,\"cols\":100,\"rows\":40}," +
+            "{\"name\":\"logs\",\"clients\":2,\"cols\":80,\"rows\":24}]}"
+        val sessions = ProtocolFrames.parseSessions(reply)
+        assertEquals(2, sessions.size)
+        assertEquals("work", sessions[0].name)
+        assertEquals(1, sessions[0].clients)
+        assertEquals(100, sessions[0].cols)
+        assertEquals(40, sessions[0].rows)
+        assertEquals("logs", sessions[1].name)
+        assertTrue(ProtocolFrames.parseSessions("OK {\"sessions\":[]}").isEmpty())
+    }
+
+    @Test
+    fun parsesKeepAwakeRepliesAndSurfacesErrors() {
+        assertTrue(ProtocolFrames.parseKeepAwake("OK {\"keep_awake\":true}"))
+        assertFalse(ProtocolFrames.parseKeepAwake("OK {\"keep_awake\":false}"))
+        val failure = assertThrows(ProtocolException::class.java) {
+            ProtocolFrames.parseKeepAwake("ERR expected on, off or status")
+        }
+        assertEquals("expected on, off or status", failure.message)
+        assertThrows(ProtocolException::class.java) { ProtocolFrames.parseStatus("PONG") }
+        assertThrows(ProtocolException::class.java) { ProtocolFrames.parseStatus("OK") }
+        assertThrows(ProtocolException::class.java) { ProtocolFrames.parseStatus("OK not-json") }
+    }
+
+    @Test
+    fun parsesOpenUrlEvents() {
+        val event = ProtocolFrames.parseEvent(
+            "{\"event\":\"open_url\",\"url\":\"http://127.0.0.1:52341/\",\"ts\":1796947200}",
+        )
+        assertTrue(event is DaemonEvent.OpenUrl)
+        assertEquals("http://127.0.0.1:52341/", (event as DaemonEvent.OpenUrl).url)
+        assertEquals(1796947200L, event.timestamp)
+        assertThrows(ProtocolException::class.java) {
+            ProtocolFrames.parseEvent("{\"event\":\"open_url\",\"url\":\"javascript:alert(1)\",\"ts\":1}")
+        }
+        val focus = ProtocolFrames.parseEvent("{\"event\":\"focus_app\",\"ts\":1796947210}")
+        assertTrue(focus is DaemonEvent.FocusApp)
+        assertEquals(1796947210L, (focus as DaemonEvent.FocusApp).timestamp)
+    }
+
+    @Test
+    fun parsesNotifyEventsWithAndWithoutUrlAndTag() {
+        val full = ProtocolFrames.parseEvent(
+            "{\"event\":\"notify\",\"title\":\"Pocket Workbench ready\"," +
+                "\"body\":\"The agent finished the page.\",\"url\":\"http://127.0.0.1:52341/\"," +
+                "\"tag\":\"pockd.demo.web\",\"ts\":1796947200}",
+        ) as DaemonEvent.Notify
+        assertEquals("Pocket Workbench ready", full.title)
+        assertEquals("The agent finished the page.", full.body)
+        assertEquals("http://127.0.0.1:52341/", full.url)
+        assertEquals("pockd.demo.web", full.tag)
+
+        val minimal = ProtocolFrames.parseEvent(
+            "{\"event\":\"notify\",\"title\":\"Injected\",\"body\":\"\",\"ts\":5}",
+        ) as DaemonEvent.Notify
+        assertEquals("Injected", minimal.title)
+        assertEquals("", minimal.body)
+        assertNull(minimal.url)
+        assertNull(minimal.tag)
+
+        val multiline = ProtocolFrames.parseEvent(
+            "{\"event\":\"notify\",\"title\":\"Build \\\"done\\\"\",\"body\":\"line1\\nline2\"," +
+                "\"tag\":\"agent:1\",\"ts\":9}",
+        ) as DaemonEvent.Notify
+        assertEquals("Build \"done\"", multiline.title)
+        assertEquals("line1\nline2", multiline.body)
+        assertEquals("agent:1", multiline.tag)
+        assertNull(multiline.url)
+
+        val hostileUrl = ProtocolFrames.parseEvent(
+            "{\"event\":\"notify\",\"title\":\"t\",\"body\":\"b\",\"url\":\"intent://x\",\"ts\":1}",
+        ) as DaemonEvent.Notify
+        assertNull(hostileUrl.url)
+    }
+
+    @Test
+    fun parsesAskAndAskClosedEventsAndBuildsBridgeReplyLine() {
+        val ask = ProtocolFrames.parseEvent(
+            "{\"event\":\"ask\",\"id\":\"ask-42\",\"title\":\"Pick theme\"," +
+                "\"body\":\"Choose one\",\"choices\":[\"OLED Dark\",\"Warm Amber\"]," +
+                "\"allow_text\":true,\"timeout_sec\":120,\"tag\":\"agent:theme\",\"ts\":1796947205}",
+        ) as DaemonEvent.Ask
+        assertEquals("ask-42", ask.id)
+        assertEquals("Pick theme", ask.title)
+        assertEquals("Choose one", ask.body)
+        assertEquals(listOf("OLED Dark", "Warm Amber"), ask.choices)
+        assertTrue(ask.allowText)
+        assertEquals(120, ask.timeoutSeconds)
+        assertEquals("agent:theme", ask.tag)
+        assertEquals(1796947205L, ask.timestamp)
+
+        val closed = ProtocolFrames.parseEvent(
+            "{\"event\":\"ask_closed\",\"id\":\"ask-42\",\"reason\":\"answered\",\"ts\":1796947209}",
+        ) as DaemonEvent.AskClosed
+        assertEquals("ask-42", closed.id)
+        assertEquals("answered", closed.reason)
+        assertEquals(1796947209L, closed.timestamp)
+
+        assertThrows(ProtocolException::class.java) {
+            ProtocolFrames.parseEvent("{\"event\":\"ask\",\"id\":\"bad id\",\"title\":\"Q\",\"ts\":1}")
+        }
+        assertThrows(ProtocolException::class.java) {
+            ProtocolFrames.parseEvent("{\"event\":\"ask_closed\",\"id\":\"\",\"reason\":\"timeout\",\"ts\":1}")
+        }
+
+        val replyLine = ProtocolFrames.bridgeReplyLine("ask-42", "OLED Dark")
+        assertTrue(replyLine.startsWith("BRIDGE_REPLY "))
+        assertTrue(replyLine.endsWith("\n"))
+        val parsed = JSONObject(replyLine.removePrefix("BRIDGE_REPLY ").trim())
+        assertEquals("ask-42", parsed.getString("id"))
+        assertEquals("OLED Dark", parsed.getString("reply"))
+
+        assertThrows(ProtocolException::class.java) { ProtocolFrames.bridgeReplyLine("bad id", "ok") }
+        assertThrows(ProtocolException::class.java) { ProtocolFrames.bridgeReplyLine("ask-42", "") }
+    }
+
+    @Test
+    fun composesAndEncodesManagedAgentContext() {
+        val systemOnly = AgentContext.compose(includeSystem = true, userPrompt = "")
+        assertTrue(systemOnly.contains("ask-android"))
+        assertTrue(systemOnly.contains("xdg-open"))
+        assertFalse(systemOnly.contains("User Master Prompt"))
+
+        val combined = AgentContext.compose(includeSystem = true, userPrompt = "Always use Kotlin.")
+        assertTrue(combined.contains("Linux Container Environment"))
+        assertTrue(combined.contains("# User Master Prompt\n\nAlways use Kotlin."))
+        assertTrue(AgentContext.fingerprint(combined) != AgentContext.fingerprint(systemOnly))
+
+        assertEquals("", AgentContext.compose(includeSystem = false, userPrompt = "   "))
+
+        val line = ProtocolFrames.syncContextLine(combined)
+        assertTrue(line.startsWith("SYNC_CONTEXT "))
+        assertTrue(line.endsWith("\n"))
+        val parsed = JSONObject(line.removePrefix("SYNC_CONTEXT ").trim())
+        assertEquals(combined, parsed.getString("content"))
+
+        assertTrue(ProtocolFrames.isValidContext(""))
+        assertFalse(ProtocolFrames.isValidContext("a\u0007b"))
+        assertThrows(ProtocolException::class.java) {
+            ProtocolFrames.syncContextLine("x".repeat(ProtocolFrames.MAX_CONTEXT_BYTES + 1))
+        }
+    }
+
+    @Test
+    fun parsesKeepAwakeStateAndPingEvents() {
+        val keepAwake = ProtocolFrames.parseEvent("{\"event\":\"keep_awake\",\"keep_awake\":true,\"ts\":1796947201}")
+        assertTrue((keepAwake as DaemonEvent.KeepAwake).keepAwake)
+        assertEquals(1796947201L, keepAwake.timestamp)
+
+        val state = ProtocolFrames.parseEvent("{\"event\":\"state\",\"state\":\"running\",\"ts\":1796947202}")
+        assertEquals("running", (state as DaemonEvent.State).state)
+
+        val ping = ProtocolFrames.parseEvent("{\"event\":\"ping\",\"ts\":1796947217}")
+        assertTrue(ping is DaemonEvent.Ping)
+        assertEquals(1796947217L, ping.timestamp)
+
+        val unknown = ProtocolFrames.parseEvent("{\"event\":\"future\",\"ts\":3}")
+        assertEquals("future", (unknown as DaemonEvent.Unsupported).name)
+
+        assertThrows(ProtocolException::class.java) { ProtocolFrames.parseEvent("not json") }
+        assertThrows(ProtocolException::class.java) { ProtocolFrames.parseEvent("  ") }
+    }
+
+    @Test
+    fun buildsBridgeRequestsThatMatchTheValidator() {
+        val openUrl = JSONObject(ProtocolFrames.bridgeOpenUrl("http://127.0.0.1:52341/"))
+        assertEquals("open_url", openUrl.getString("cmd"))
+        assertEquals("http://127.0.0.1:52341/", openUrl.getString("url"))
+
+        val notify = JSONObject(
+            ProtocolFrames.bridgeNotify("Build finished", "3 warnings", "https://nonbiri.dev/x", "agent:build"),
+        )
+        assertEquals("notify", notify.getString("cmd"))
+        assertEquals("Build finished", notify.getString("title"))
+        assertEquals("3 warnings", notify.getString("body"))
+        assertEquals("https://nonbiri.dev/x", notify.getString("url"))
+        assertEquals("agent:build", notify.getString("tag"))
+
+        val bare = JSONObject(ProtocolFrames.bridgeNotify("Injected", null, null, null))
+        assertFalse(bare.has("url"))
+        assertFalse(bare.has("tag"))
+        assertFalse(bare.has("body"))
+
+        val keepAwake = JSONObject(ProtocolFrames.bridgeKeepAwake(KeepAwakeAction.OFF))
+        assertEquals("keep_awake", keepAwake.getString("cmd"))
+        assertEquals("off", keepAwake.getString("action"))
+
+        assertThrows(ProtocolException::class.java) { ProtocolFrames.bridgeOpenUrl("file:///etc/passwd") }
+        assertThrows(ProtocolException::class.java) { ProtocolFrames.bridgeNotify("", null, null, null) }
+        assertThrows(ProtocolException::class.java) {
+            ProtocolFrames.bridgeNotify("t", null, "http://host/a b", null)
+        }
+        assertThrows(ProtocolException::class.java) { ProtocolFrames.bridgeNotify("t", null, null, "bad tag") }
+    }
+
+    @Test
+    fun normalizesBearerTokens() {
+        val valid = "0123456789ABCDEF".repeat(4)
+        assertEquals(valid.lowercase(), TokenStore.normalize("  $valid \n"))
+        assertNotNull(TokenStore.normalize(valid))
+        assertNull(TokenStore.normalize("short"))
+        assertNull(TokenStore.normalize(null))
+        assertNull(TokenStore.normalize("g".repeat(64)))
+        assertNull(TokenStore.normalize("0".repeat(63)))
+        assertNull(TokenStore.normalize("0".repeat(65)))
+        assertTrue(TokenStore.isBearerToken("f".repeat(64)))
+    }
+}

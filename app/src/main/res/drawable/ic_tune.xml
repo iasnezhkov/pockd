@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-FileCopyrightText: 2026 pockd Contributors -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="@android:color/white"
+        android:pathData="M4,6h8v2H4zM14,5h2v4h-2zM18,6h2v2h-2zM4,11h3v2H4zM9,10h2v4H9zM13,11h7v2h-7zM4,16h11v2H4zM17,15h2v4h-2z" />
+</vector>

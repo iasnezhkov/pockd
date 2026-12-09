@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  daemon:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test C++ daemon (ASan/UBSan + arm64 NDK API 31)
+        env:
+          POCKD_NDK_ROOT: ${{ env.ANDROID_NDK_LATEST_HOME }}
+        run: |
+          set -euo pipefail
+          bash daemon/build-daemon.sh
+          file daemon/build/pockd-arm64
+          readelf -lW daemon/build/pockd-arm64 | grep LOAD
+
+  rootfs-and-web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run Python, shell, WebUSB, and hygiene checks
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s rootfs/tests -v
+          python3 -m py_compile rootfs/build-rootfs.py rootfs/bin/pockd_bridge.py rootfs/bin/open-url rootfs/bin/notify-android rootfs/bin/ask-android rootfs/bin/keep-awake tools/hygiene-check.py
+          bash -n check.sh install.sh daemon/build-daemon.sh rootfs/bin/xdg-open
+          cat install.sh | bash -s -- --help >/dev/null
+          bash install.sh --dry-run --from-release --distro debian >/dev/null
+          node --test web-installer/tests/*.test.mjs
+          python3 tools/hygiene-check.py
+
+  android-app:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+      - name: Build host daemon for live E2E test
+        run: |
+          set -euo pipefail
+          mkdir -p daemon/build
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -I daemon -o daemon/build/pockd-host daemon/pockd.cpp
+      - name: Run Android unit tests, lint, and debug APK build
+        run: |
+          set -euo pipefail
+          ./gradlew --console=plain --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+          test -f app/build/pockd-live-e2e.ok

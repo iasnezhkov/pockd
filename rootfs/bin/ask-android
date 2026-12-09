@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 pockd Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from pockd_bridge import (
+    DEFAULT_ASK_TIMEOUT_SECONDS,
+    EXIT_OK,
+    EXIT_USAGE,
+    MAX_ASK_TIMEOUT_SECONDS,
+    MAX_BODY_LENGTH,
+    MAX_TITLE_LENGTH,
+    MIN_ASK_TIMEOUT_SECONDS,
+    report,
+    run_command,
+    validate_choices,
+    validate_tag,
+    validate_text,
+)
+
+TMUX_TARGET_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:@-]{0,63}$")
+
+
+def send_to_tmux(target, reply):
+    for command in (
+        ["tmux", "send-keys", "-t", target, "-l", "--", reply],
+        ["tmux", "send-keys", "-t", target, "Enter"],
+    ):
+        completed = subprocess.run(command, capture_output=True, text=True, check=False)
+        if completed.returncode != 0:
+            detail = (completed.stderr or completed.stdout or "").strip()
+            report("tmux send-keys failed: %s" % (detail or ("exit %d" % completed.returncode)))
+            return False
+    return True
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(
+        prog="ask-android",
+        description="Ask a question via an Android notification with optional 1-tap choices "
+        "and inline reply, and print the user reply to stdout.",
+        epilog="Exit codes: 0 answered, 2 bad arguments, 3 bridge unreachable, "
+        "4 rejected or cancelled, 5 timed out.",
+    )
+    parser.add_argument("title", help="question title, 1 to 120 characters, single line")
+    parser.add_argument(
+        "body",
+        nargs="*",
+        default=[],
+        help="question details joined with spaces, at most 500 characters",
+    )
+    parser.add_argument("--body", dest="body_option", default=None, help="question details text")
+    parser.add_argument(
+        "--choice",
+        action="append",
+        default=[],
+        help="1-tap notification choice button (repeat up to 3 times, 1 to 40 characters each)",
+    )
+    parser.add_argument(
+        "--no-text",
+        action="store_true",
+        help="disable free-text inline reply and accept only --choice buttons",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=DEFAULT_ASK_TIMEOUT_SECONDS,
+        help="seconds to wait for a reply (1 to 3600, default 300)",
+    )
+    parser.add_argument("--tag", default=None, help="stable tag for grouping the question")
+    parser.add_argument(
+        "--send-tmux",
+        default=None,
+        help="also type the reply and press Enter in this tmux session or pane",
+    )
+    parser.add_argument("--socket", default=None, help="bridge socket path override")
+    parser.add_argument("--json", action="store_true", help="print the raw JSON reply object")
+    arguments = parser.parse_args(argv)
+
+    if arguments.body_option is not None and arguments.body:
+        report("pass the body either positionally or through --body, not both")
+        return EXIT_USAGE
+
+    body = arguments.body_option
+    if body is None:
+        body = " ".join(arguments.body)
+
+    if not arguments.title:
+        report("title must have at least 1 character")
+        return EXIT_USAGE
+    problem = validate_text(arguments.title, MAX_TITLE_LENGTH, "title", False)
+    if problem is not None:
+        report(problem)
+        return EXIT_USAGE
+    problem = validate_text(body, MAX_BODY_LENGTH, "body", True)
+    if problem is not None:
+        report(problem)
+        return EXIT_USAGE
+    problem = validate_choices(arguments.choice)
+    if problem is not None:
+        report(problem)
+        return EXIT_USAGE
+    if arguments.no_text and not arguments.choice:
+        report("--no-text requires at least one --choice")
+        return EXIT_USAGE
+    if (
+        arguments.timeout < MIN_ASK_TIMEOUT_SECONDS
+        or arguments.timeout > MAX_ASK_TIMEOUT_SECONDS
+    ):
+        report(
+            "--timeout must be between %d and %d seconds"
+            % (MIN_ASK_TIMEOUT_SECONDS, MAX_ASK_TIMEOUT_SECONDS)
+        )
+        return EXIT_USAGE
+    if arguments.send_tmux is not None and not TMUX_TARGET_PATTERN.match(arguments.send_tmux):
+        report("invalid --send-tmux target")
+        return EXIT_USAGE
+
+    payload = {
+        "cmd": "ask",
+        "title": arguments.title,
+        "body": body,
+        "choices": list(arguments.choice),
+        "allow_text": not arguments.no_text,
+        "timeout_sec": arguments.timeout,
+    }
+    if arguments.tag is not None:
+        problem = validate_tag(arguments.tag)
+        if problem is not None:
+            report(problem)
+            return EXIT_USAGE
+        payload["tag"] = arguments.tag
+
+    try:
+        code, document = run_command(
+            payload, arguments.socket, timeout=float(arguments.timeout) + 10.0
+        )
+    except KeyboardInterrupt:
+        return 130
+    if code != EXIT_OK:
+        return code
+
+    reply = str(document.get("reply", ""))
+    if arguments.send_tmux is not None and not send_to_tmux(arguments.send_tmux, reply):
+        return 1
+    if arguments.json:
+        sys.stdout.write(json.dumps(document, ensure_ascii=False, separators=(",", ":")) + "\n")
+    else:
+        sys.stdout.write(reply + "\n")
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

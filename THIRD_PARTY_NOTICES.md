@@ -1,0 +1,29 @@
+# Third-Party Notices
+
+pockd is licensed under the Apache License, Version 2.0 (see [LICENSE](LICENSE)).
+The repository bundles or incorporates the following third-party components:
+
+## MesloLGS Nerd Font Mono
+
+- **Bundled file:** `app/src/main/assets/fonts/MesloLGSNerdFontMono-Regular.ttf`
+- **Upstream project:** Nerd Fonts (`https://github.com/ryanoasis/nerd-fonts`) patching Meslo LG (`https://github.com/andreberg/Meslo-Font`)
+- **Licenses:**
+  - Base font Meslo LG: Apache License 2.0
+  - Nerd Fonts patch scripts and Powerline / Octicons / Devicons / Codicons glyphs: MIT License
+  - Font Awesome glyphs: SIL OFL 1.1 / CC-BY-4.0
+  - Material Design Icons / Weather Icons / Seti-UI glyphs: SIL OFL 1.1 / MIT
+
+## Gradle Wrapper
+
+- **Bundled files:** `gradlew`, `gradlew.bat`, `gradle/wrapper/gradle-wrapper.jar`, `gradle/wrapper/gradle-wrapper.properties`
+- **Upstream project:** Gradle (`https://gradle.org/`)
+- **License:** Apache License 2.0
+
+## AndroidX / Jetpack Compose / Kotlin / Material Components
+
+- **Source:** Resolved at build time via `gradle/libs.versions.toml` from Google Maven and Maven Central
+- **License:** Apache License 2.0
+
+## Container Base Images (Built at Release Time)
+
+Prebuilt rootfs images distributed in GitHub Releases and on `dl.nonbiri.dev` are assembled from upstream Debian (`debian:trixie-slim`) or Alpine Linux (`alpine:3.22`) packages. Each package retains its upstream license; the complete installed package manifest is recorded inside the image at `/etc/pockd-packages.txt`.

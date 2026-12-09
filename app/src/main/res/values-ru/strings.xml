@@ -1,0 +1,142 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-FileCopyrightText: 2026 pockd Contributors -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <string name="app_name">Linux</string>
+
+    <string name="status_running">Работает</string>
+    <string name="status_stopped">Остановлен</string>
+    <string name="status_starting">Запуск</string>
+    <string name="status_stopping">Остановка</string>
+    <string name="status_host_pty">Хост-PTY</string>
+    <string name="status_unpaired">Нет токена</string>
+    <string name="status_offline">Нет связи</string>
+
+    <string name="cd_keep_awake">Не спать</string>
+    <string name="cd_quick_keys">Быстрые клавиши</string>
+    <string name="cd_controls">Управление</string>
+    <string name="cd_terminal">Терминал</string>
+    <string name="cd_font_smaller">Мельче шрифт</string>
+    <string name="cd_font_larger">Крупнее шрифт</string>
+    <string name="cd_new_tab">Новая вкладка</string>
+    <string name="cd_close_tab">Закрыть вкладку</string>
+    <string name="cd_voice_input">Голосовой ввод</string>
+
+    <string name="label_pid">PID</string>
+    <string name="label_mode">Транспорт</string>
+    <string name="label_sessions">Сессии</string>
+    <string name="label_preferences">Параметры</string>
+    <string name="label_keep_awake">Не спать</string>
+    <string name="subtitle_keep_awake">CPU работает при выключенном экране</string>
+    <string name="label_fullscreen">Полноэкранный режим</string>
+    <string name="subtitle_fullscreen">Скрыть верхнюю и нижнюю панели</string>
+    <string name="label_allow_sudo">Разрешить sudo (apt install)</string>
+    <string name="subtitle_allow_sudo">Отключите для режима nosuid без capabilities</string>
+    <string name="subtitle_allow_sudo_restart">Перезапустите контейнер для применения</string>
+    <string name="label_osc52_clipboard">Буфер обмена (OSC 52)</string>
+    <string name="subtitle_osc52_clipboard">Копирование из терминала в активном окне</string>
+    <string name="label_updates">Обновления</string>
+    <string name="label_versions">Установлено</string>
+    <string name="value_versions">App v%1$s · Демон %2$s</string>
+    <string name="label_include_prereleases">Включить пре-релизы</string>
+    <string name="subtitle_daemon_update_available">Доступен демон %1$s через WebUSB или install.sh</string>
+    <string name="action_check_updates">Проверить релизы GitHub</string>
+    <string name="action_checking_updates">Проверка…</string>
+    <string name="action_install_update">Установить %1$s</string>
+    <string name="action_downloading_update">Проверка и загрузка…</string>
+    <string name="label_font_size">Размер шрифта</string>
+    <string name="label_agent_context">Контекст агентов</string>
+    <string name="context_summary_both">Системный + свой мастер-промпт</string>
+    <string name="context_summary_app">Системный промпт приложения</string>
+    <string name="context_summary_user">Только свой промпт</string>
+    <string name="context_summary_off">Отключён</string>
+    <string name="label_system_context">Системный промпт приложения</string>
+    <string name="subtitle_system_context">Обновляется вместе с приложением</string>
+    <string name="label_user_context">Свой мастер-промпт</string>
+    <string name="hint_user_context">Дополнительные правила, стек, MCP…</string>
+    <string name="label_advanced">Дополнительно</string>
+
+    <string name="subtitle_uptime">В работе %1$s</string>
+    <string name="value_font_sp">%1$d sp</string>
+    <string name="mode_loopback">Режим A · %1$s</string>
+    <string name="mode_unix">Режим B · %1$s</string>
+
+    <string name="action_start">Пуск</string>
+    <string name="action_stop_container">Стоп</string>
+    <string name="action_sync_dns">Обновить DNS</string>
+    <string name="action_new_session">+ Новая</string>
+    <string name="action_create">Создать</string>
+    <string name="action_cancel">Отмена</string>
+    <string name="action_verify">Сохранить</string>
+    <string name="action_forget">Сбросить</string>
+    <string name="action_open">Открыть</string>
+    <string name="action_keep_awake">Не спать</string>
+    <string name="action_stop">Стоп</string>
+    <string name="action_open_in_chrome">Открыть в браузере</string>
+    <string name="action_retry">Повторить</string>
+    <string name="action_reconnect">Подключить</string>
+    <string name="action_enter_token">Ввести токен</string>
+    <string name="action_show">Показать</string>
+    <string name="action_hide">Скрыть</string>
+    <string name="action_reply">Ответить</string>
+    <string name="action_edit">Изменить</string>
+    <string name="action_save">Сохранить</string>
+    <string name="action_show_app_prompt">Показать системный промпт</string>
+    <string name="action_hide_app_prompt">Скрыть системный промпт</string>
+    <string name="action_paste">Вставить</string>
+    <string name="action_copy_line">Копировать строку</string>
+    <string name="action_copy_screen">Копировать экран</string>
+
+    <string name="voice_prompt">Произнесите команду или текст</string>
+
+    <string name="dialog_new_session">Новая сессия</string>
+    <string name="dialog_agent_context">Контекст агентов</string>
+    <string name="hint_session" tools:ignore="TypographyDashes">a-z 0-9 . _ -</string>
+    <string name="hint_token">Токен демона (64 hex)</string>
+    <string name="hint_reply">Введите ответ…</string>
+
+    <string name="empty_unpaired_title">Токен не задан</string>
+    <string name="empty_unpaired_body">Запустите установщик pockd или введите токен демона.</string>
+    <string name="empty_offline_title">Демон не отвечает</string>
+    <string name="empty_offline_body">Нет ответа на %1$s.</string>
+    <string name="empty_stopped_title">Контейнер остановлен</string>
+    <string name="empty_stopped_body">Фоновый сервис выключен, батарея не расходуется.</string>
+    <string name="empty_detached_title">Нет активной сессии</string>
+    <string name="empty_detached_body">Подключитесь к tmux.</string>
+    <string name="empty_failed_title">Сбой сессии</string>
+    <string name="empty_exited_title">Сессия закрыта</string>
+    <string name="empty_exited_body">Код выхода %1$d.</string>
+
+    <string name="feedback_paired">Токен сохранён.</string>
+    <string name="feedback_pair_rejected">Токен отклонён: %1$s</string>
+    <string name="feedback_token_cleared">Токен удалён.</string>
+    <string name="feedback_container_started">Контейнер запущен.</string>
+    <string name="feedback_container_stopped">Контейнер остановлен.</string>
+    <string name="feedback_dns_synced">DNS обновлён.</string>
+    <string name="feedback_context_synced">Контекст агентов синхронизирован.</string>
+    <string name="feedback_context_saved">Сохранено; применится при запуске контейнера.</string>
+    <string name="feedback_clipboard_empty">Буфер обмена пуст.</string>
+    <string name="feedback_copied">Скопировано в буфер обмена.</string>
+    <string name="feedback_nothing_to_copy">Нечего копировать.</string>
+    <string name="feedback_voice_unavailable">Голосовой ввод недоступен на этом устройстве.</string>
+    <string name="feedback_voice_no_match">Речь не распознана.</string>
+    <string name="feedback_sudo_updated">Режим sudo обновлён.</string>
+    <string name="feedback_sudo_restart_required">Сохранено; перезапустите контейнер.</string>
+    <string name="feedback_update_up_to_date">Установлена последняя версия.</string>
+    <string name="feedback_update_permission_required">Разрешите установку обновлений и нажмите ещё раз.</string>
+    <string name="feedback_failed">Ошибка: %1$s</string>
+
+    <string name="channel_status_name">Состояние контейнера</string>
+    <string name="channel_status_description">Постоянное уведомление о контейнере Linux и блокировке сна.</string>
+    <string name="channel_alerts_name">Оповещения агента</string>
+    <string name="channel_alerts_description">Уведомления и ссылки из контейнера Linux.</string>
+
+    <string name="notification_running">Linux · работает</string>
+    <string name="notification_stopped">Linux · остановлен</string>
+    <string name="notification_unpaired">Linux · нет токена</string>
+    <string name="notification_offline">Linux · нет связи</string>
+    <string name="notification_keep_awake_on">Не спать: вкл</string>
+    <string name="notification_keep_awake_off">Не спать: выкл</string>
+    <string name="notification_open_url_title">Страница готова</string>
+    <string name="notification_ask_replied">Ответ: %1$s</string>
+</resources>

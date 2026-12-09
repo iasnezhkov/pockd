@@ -1,0 +1,33 @@
+// SPDX-FileCopyrightText: 2026 pockd Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+cc_binary {
+    name: "pockd",
+    srcs: ["pockd.cpp"],
+    local_include_dirs: ["."],
+    system_ext_specific: true,
+    compile_multilib: "64",
+    cpp_std: "c++20",
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    stl: "libc++_static",
+}
+
+cc_test {
+    name: "pockd-tests",
+    srcs: ["tests/daemon_test.cpp"],
+    local_include_dirs: ["."],
+    compile_multilib: "64",
+    cpp_std: "c++20",
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    stl: "libc++_static",
+    gtest: false,
+    test_suites: ["device-tests"],
+}

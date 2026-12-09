@@ -1,0 +1,44 @@
+name: Device compatibility report
+description: Share a working or blocked Android device / kernel / root configuration
+labels: ["device-report"]
+body:
+  - type: input
+    id: model
+    attributes:
+      label: Device model and SoC
+      placeholder: "e.g. Pixel 8 (Tensor G3), OnePlus 12 (Snapdragon 8 Gen 3)"
+    validations:
+      required: true
+  - type: input
+    id: android
+    attributes:
+      label: Android version, ROM, and kernel version
+      placeholder: "e.g. LineageOS 22 (Android 15), Linux 6.1"
+    validations:
+      required: true
+  - type: dropdown
+    id: root
+    attributes:
+      label: Root method
+      options:
+        - Magisk
+        - KernelSU
+        - APatch
+        - adb root (userdebug ROM)
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: Result
+      options:
+        - Works (Debian / Alpine container + bridge)
+        - Partial (daemon starts, issue with bridge/UI/notifications)
+        - Blocked (kernel missing loop/ext4/namespaces or root error)
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: Installer used (WebUSB or install.sh), distro, sudo/Lockdown mode, and any caveats.

@@ -1,0 +1,42 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 pockd Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+import argparse
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from pockd_bridge import EXIT_OK, EXIT_REJECTED, report, run_command
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(
+        prog="keep-awake",
+        description="Hold or release the Android wake lock that keeps background agents running.",
+        epilog="Exit codes: 0 applied, 2 bad arguments, 3 bridge unreachable, 4 rejected.",
+    )
+    parser.add_argument(
+        "action",
+        choices=["on", "off", "status"],
+        help="on holds the wake lock, off releases it, status only reports",
+    )
+    parser.add_argument("--socket", default=None, help="bridge socket path override")
+    arguments = parser.parse_args(argv)
+
+    code, document = run_command(
+        {"cmd": "keep_awake", "action": arguments.action}, arguments.socket
+    )
+    if code != EXIT_OK:
+        return code
+    value = document.get("keep_awake")
+    if not isinstance(value, bool):
+        report("bridge did not report keep_awake state")
+        return EXIT_REJECTED
+    sys.stdout.write("on\n" if value else "off\n")
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,148 @@
+// SPDX-FileCopyrightText: 2026 pockd Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+import {
+  classifyLocalFiles,
+  detectCompression,
+  fetchManifest,
+  parseSha256Sums,
+  resolveArtifactPlan,
+  validateManifest,
+  validateReleaseCatalog,
+} from '../src/manifest.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(HERE, '..');
+
+function makeFile(name, content) {
+  const bytes = typeof content === 'string' ? new TextEncoder().encode(content) : new Uint8Array(content);
+  return {
+    name,
+    size: bytes.byteLength,
+    async text() {
+      return new TextDecoder().decode(bytes);
+    },
+    slice(start = 0, end = bytes.byteLength) {
+      const sub = bytes.subarray(start, end);
+      return {
+        size: sub.byteLength,
+        async arrayBuffer() {
+          return sub.buffer.slice(sub.byteOffset, sub.byteOffset + sub.byteLength);
+        },
+      };
+    },
+  };
+}
+
+test('manifest.example.json validates cleanly and rejects unsafe URLs, bad SHA-256, and .xz compression', async () => {
+  const rawText = await fs.readFile(path.join(ROOT, 'manifest.example.json'), 'utf8');
+  const raw = JSON.parse(rawText);
+  const manifest = validateManifest(raw);
+  assert.equal(manifest.version, 'v0.1.0');
+  assert.equal(manifest.assets.apk.filename, 'pockd-v0.1.0.apk');
+  assert.equal(manifest.assets.rootfs_debian.compression, 'zstd');
+  assert.equal(manifest.assets.rootfs_alpine.compression, 'zstd');
+  assert.equal(manifest.warnings.length, 0);
+
+  const catalogRaw = JSON.parse(await fs.readFile(path.join(ROOT, 'releases.example.json'), 'utf8'));
+  const catalog = validateReleaseCatalog(catalogRaw);
+  assert.equal(catalog.latest, 'v0.1.0');
+  assert.equal(catalog.releases.length, 1);
+  assert.equal(catalog.releases[0].manifestUrl, 'https://dl.nonbiri.dev/pockd/v0.1.0/manifest.json');
+
+  const ghManifest = structuredClone(raw);
+  ghManifest.assets.apk.url = 'https://github.com/iasnezhkov/pockd/releases/download/v1.0.0/pockd-v1.0.0.apk';
+  const withWarn = validateManifest(ghManifest);
+  assert.equal(withWarn.warnings.length, 1);
+  assert.match(withWarn.warnings[0], /CORS/i);
+
+  const badUrl = structuredClone(raw);
+  badUrl.assets.apk.url = 'http://evil.example/pockd.apk';
+  assert.throws(() => validateManifest(badUrl), /Disallowed asset URL scheme/);
+
+  const badSha = structuredClone(raw);
+  badSha.assets.daemon.sha256 = 'not-a-sha';
+  assert.throws(() => validateManifest(badSha), /invalid SHA-256/i);
+
+  const badSize = structuredClone(raw);
+  badSize.assets.daemon.raw_bytes = 0;
+  assert.throws(() => validateManifest(badSize), /positive integer/);
+
+  const badComp = structuredClone(raw);
+  badComp.assets.rootfs_debian.filename = 'rootfs-debian-arm64.img.xz';
+  badComp.assets.rootfs_debian.compression = 'xz';
+  assert.throws(() => validateManifest(badComp), /unsupported compression/i);
+
+  assert.equal(detectCompression('rootfs.img'), 'none');
+  assert.equal(detectCompression('rootfs.img.gz'), 'gzip');
+  assert.equal(detectCompression('rootfs.img.zst'), 'zstd');
+  assert.equal(detectCompression('rootfs.img.xz'), 'xz');
+});
+
+test('fetchManifest reports CORS/network errors cleanly with local fallback guidance', async () => {
+  await assert.rejects(
+    fetchManifest('https://dl.nonbiri.dev/pockd/manifest.json', {
+      async fetchImpl() {
+        throw new TypeError('Failed to fetch');
+      },
+    }),
+    (err) => err.code === 'CORS_OR_NETWORK' && /drop local files/i.test(err.message),
+  );
+
+  await assert.rejects(
+    fetchManifest('https://dl.nonbiri.dev/pockd/manifest.json', {
+      async fetchImpl() {
+        return { ok: false, status: 404 };
+      },
+    }),
+    (err) => err.code === 'HTTP_ERROR' && /HTTP 404/.test(err.message),
+  );
+});
+
+test('local file classifier, SHA256SUMS parser, and artifact plan prioritize local files over manifest', async () => {
+  const shaA = 'a'.repeat(64);
+  const shaB = 'b'.repeat(64);
+  const shaC = 'c'.repeat(64);
+  const sums = parseSha256Sums([
+    `${shaA}  dist/pockd-v1.0.0.apk`,
+    `${shaB} *pockd-arm64`,
+    `${shaC}  rootfs-alpine-arm64.img.gz`,
+  ].join('\n'));
+  assert.equal(sums.get('pockd-v1.0.0.apk'), shaA);
+  assert.equal(sums.get('pockd-arm64'), shaB);
+  assert.equal(sums.get('rootfs-alpine-arm64.img.gz'), shaC);
+  assert.throws(() => parseSha256Sums('badline'), /Malformed SHA256SUMS/);
+
+  const classified = classifyLocalFiles([
+    makeFile('pockd-v1.0.0.apk', 'apk-bytes'),
+    makeFile('pockd-arm64', 'elf-bytes'),
+    makeFile('rootfs-alpine-arm64.img.gz', 'gz-bytes'),
+    makeFile('rootfs-old.img.xz', 'xz-bytes'),
+    makeFile('SHA256SUMS', ''),
+  ]);
+  assert.equal(classified.apk.name, 'pockd-v1.0.0.apk');
+  assert.equal(classified.daemon.name, 'pockd-arm64');
+  assert.equal(classified.rootfs.filename, 'rootfs-alpine-arm64.img.gz');
+  assert.equal(classified.rootfs.compression, 'gzip');
+  assert.equal(classified.rootfs.inferredDistro, 'alpine');
+  assert.equal(classified.warnings.length, 1);
+  assert.match(classified.warnings[0], /\.xz/);
+
+  const plan = resolveArtifactPlan({
+    localFiles: classified,
+    localChecksums: sums,
+    distro: 'alpine',
+    rootfsMode: 'install',
+  });
+  assert.equal(plan.apk.kind, 'local');
+  assert.equal(plan.apk.expectedSha256, shaA);
+  assert.equal(plan.daemon.expectedSha256, shaB);
+  assert.equal(plan.rootfs.expectedSha256, shaC);
+  assert.equal(plan.rootfs.compression, 'gzip');
+});

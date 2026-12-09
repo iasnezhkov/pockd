@@ -1,0 +1,234 @@
+// SPDX-FileCopyrightText: 2026 pockd Contributors
+// SPDX-License-Identifier: Apache-2.0
+package dev.nonbiri.pockd.ui
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+import dev.nonbiri.pockd.protocol.TokenStore
+import dev.nonbiri.pockd.service.Feedback
+import dev.nonbiri.pockd.service.LinuxRepository
+import dev.nonbiri.pockd.service.LinuxState
+import dev.nonbiri.pockd.service.PtySessionController
+import dev.nonbiri.pockd.service.PtyState
+import dev.nonbiri.pockd.terminal.TerminalInputLogic
+
+class LinuxViewModel(private val repository: LinuxRepository) : ViewModel() {
+    val state: StateFlow<LinuxState> = repository.state
+    val controller: PtySessionController = repository.controller
+    val ptyState: StateFlow<PtyState> = repository.controller.state
+    val revision: StateFlow<Long> = repository.controller.revision
+    val session: StateFlow<String> = repository.controller.session
+
+    fun refresh(syncService: Boolean = false) {
+        viewModelScope.launch { repository.refresh(syncService = syncService) }
+    }
+
+    fun setForeground(value: Boolean) {
+        repository.setForeground(value)
+    }
+
+    fun pair(token: String) {
+        viewModelScope.launch {
+            val outcome = repository.pair(token)
+            outcome.fold(
+                onSuccess = { repository.publishFeedback(Feedback.PAIRED) },
+                onFailure = { error ->
+                    repository.publishFeedback(Feedback.PAIR_REJECTED, error.message)
+                },
+            )
+        }
+    }
+
+    fun forgetToken() {
+        repository.forgetToken()
+        repository.publishFeedback(Feedback.TOKEN_CLEARED)
+    }
+
+    fun startContainer() {
+        viewModelScope.launch {
+            report(Feedback.CONTAINER_STARTED) { repository.startContainer().map { } }
+        }
+    }
+
+    fun stopContainer() {
+        viewModelScope.launch {
+            report(Feedback.CONTAINER_STOPPED) { repository.stopContainer() }
+        }
+    }
+
+    fun syncDns() {
+        viewModelScope.launch {
+            report(Feedback.DNS_SYNCED) { repository.syncDns() }
+        }
+    }
+
+    fun saveAgentContext(includeSystem: Boolean, userPrompt: String) {
+        viewModelScope.launch {
+            repository.saveAgentContext(includeSystem, userPrompt).fold(
+                onSuccess = { syncedNow ->
+                    repository.publishFeedback(
+                        if (syncedNow) Feedback.CONTEXT_SYNCED else Feedback.CONTEXT_SAVED,
+                    )
+                },
+                onFailure = { error ->
+                    repository.publishFeedback(Feedback.FAILED, error.message)
+                },
+            )
+        }
+    }
+
+    fun toggleKeepAwake() {
+        viewModelScope.launch {
+            val next = !state.value.keepAwake
+            repository.setKeepAwake(next).onFailure { error ->
+                repository.publishFeedback(Feedback.FAILED, error.message)
+            }
+        }
+    }
+
+    fun toggleAllowSudo() {
+        viewModelScope.launch {
+            val next = !state.value.allowSudo
+            repository.setAllowSudo(next).fold(
+                onSuccess = { restartRequired ->
+                    repository.publishFeedback(
+                        if (restartRequired) Feedback.SUDO_RESTART_REQUIRED else Feedback.SUDO_UPDATED,
+                    )
+                },
+                onFailure = { error ->
+                    repository.publishFeedback(Feedback.FAILED, error.message)
+                },
+            )
+        }
+    }
+
+    fun toggleOsc52Clipboard() {
+        repository.setOsc52Clipboard(!state.value.osc52Clipboard)
+    }
+
+    fun toggleIncludePrereleases() {
+        repository.setIncludePrereleases(!state.value.update.includePrereleases)
+    }
+
+    fun checkForUpdates() {
+        viewModelScope.launch { repository.checkForUpdates() }
+    }
+
+    fun downloadAndInstallUpdate() {
+        viewModelScope.launch { repository.downloadAndInstallUpdate() }
+    }
+
+    fun attach(session: String) {
+        repository.attachSession(session, controller.currentCols(), controller.currentRows())
+    }
+
+    fun createQuickTab() {
+        repository.createQuickTab()
+    }
+
+    fun closeTab(session: String) {
+        viewModelScope.launch {
+            repository.closeTab(session).onFailure { error ->
+                repository.publishFeedback(Feedback.FAILED, error.message)
+            }
+        }
+    }
+
+    fun onSessionExited(session: String) {
+        repository.onSessionExited(session)
+    }
+
+    fun detach() {
+        controller.detach()
+    }
+
+    fun onGeometry(cols: Int, rows: Int) {
+        controller.resize(cols, rows)
+    }
+
+    fun onKeyPayload(payload: ByteArray) {
+        controller.scrollToBottom()
+        controller.sendBytes(payload)
+    }
+
+    fun pasteText(text: String?) {
+        val raw = text.orEmpty()
+        if (raw.isEmpty()) {
+            repository.publishFeedback(Feedback.CLIPBOARD_EMPTY)
+            return
+        }
+        val bracketed = controller.withBuffer { it.bracketedPaste }
+        val payload = TerminalInputLogic.formatPastePayload(raw, bracketed) ?: run {
+            repository.publishFeedback(Feedback.CLIPBOARD_EMPTY)
+            return
+        }
+        onKeyPayload(payload)
+    }
+
+    fun sendVoiceInput(results: List<String>?) {
+        val payload = TerminalInputLogic.selectVoicePayload(results) ?: run {
+            repository.publishFeedback(Feedback.VOICE_NO_MATCH)
+            return
+        }
+        onKeyPayload(payload)
+    }
+
+    fun onVoiceUnavailable() {
+        repository.publishFeedback(Feedback.VOICE_UNAVAILABLE)
+    }
+
+    fun onSingleTap(visibleRow: Int, col: Int, visibleRows: Int): String? =
+        controller.handleSingleTap(visibleRow, col, visibleRows)
+
+    fun currentLineText(visibleRow: Int, visibleRows: Int): String =
+        controller.withBuffer { buffer ->
+            TerminalInputLogic.extractCurrentLine(buffer, visibleRow, visibleRows)
+        }
+
+    fun visibleScreenText(visibleRows: Int): String =
+        controller.withBuffer { buffer ->
+            TerminalInputLogic.extractVisibleScreen(buffer, visibleRows)
+        }
+
+    fun reportCopied(success: Boolean) {
+        repository.publishFeedback(if (success) Feedback.COPIED else Feedback.NOTHING_TO_COPY)
+    }
+
+    fun onScroll(steps: Int, col: Int = 1, row: Int = 1) {
+        controller.scrollBy(steps, col, row)
+    }
+
+    fun stepFontSize(delta: Int) {
+        repository.setFontSize(state.value.fontSizeSp + delta)
+    }
+
+    fun toggleSoftKeys() {
+        repository.setSoftKeys(!state.value.softKeys)
+    }
+
+    fun toggleFullscreen() {
+        repository.setFullscreen(!state.value.fullscreen)
+    }
+
+    fun clearFeedback() {
+        repository.clearFeedback()
+    }
+
+    fun isTokenShaped(candidate: String): Boolean = TokenStore.normalize(candidate) != null
+
+    private suspend fun report(success: Feedback, block: suspend () -> Result<Unit>) {
+        block().fold(
+            onSuccess = { repository.publishFeedback(success) },
+            onFailure = { error -> repository.publishFeedback(Feedback.FAILED, error.message) },
+        )
+    }
+
+    class Factory(private val repository: LinuxRepository) : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>): T =
+            LinuxViewModel(repository) as T
+    }
+}

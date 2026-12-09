@@ -1,0 +1,48 @@
+name: Bug report
+description: Report a bug in pockd daemon, Android app, rootfs, or installer
+labels: ["bug"]
+body:
+  - type: input
+    id: device
+    attributes:
+      label: Device and Android version
+      placeholder: "e.g. Pixel 8, Android 15 (API 35), kernel 6.1"
+    validations:
+      required: true
+  - type: dropdown
+    id: root
+    attributes:
+      label: Root method
+      options:
+        - Magisk
+        - KernelSU
+        - APatch
+        - adb root (userdebug ROM)
+        - Mode B (ROM integration)
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Android app
+        - pockd daemon
+        - Rootfs / bridge CLIs
+        - WebUSB installer
+        - CLI install.sh
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the exact command or action and what happened versus what you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs (redact tokens)
+      description: Output from `/data/local/tmp/pockd.log` or WebUSB diagnostic log (never paste bearer tokens).
+      render: text
