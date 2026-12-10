@@ -26,8 +26,8 @@ android {
         applicationId = "dev.nonbiri.pockd"
         minSdk = 31
         targetSdk = 36
-        versionCode = 201
-        versionName = "0.2.0-rc2"
+        versionCode = 202
+        versionName = "0.2.0"
         buildConfigField("String", "GITHUB_REPO", "\"iasnezhkov/pockd\"")
     }
 
