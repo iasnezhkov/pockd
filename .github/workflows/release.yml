@@ -32,13 +32,13 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
       - name: Run hygiene, Python, shell, and WebUSB checks
@@ -55,10 +55,10 @@ jobs:
     needs: verify
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
@@ -129,7 +129,7 @@ jobs:
             --expected-arch arm64
           apksigner="$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort | tail -n 1)"
           "$apksigner" verify --verbose "dist-bin/pockd-${TAG}.apk"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: binaries
           path: dist-bin/*
@@ -146,16 +146,16 @@ jobs:
           - distro: alpine
             size_mb: 1024
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@v4
         with:
           platforms: arm64
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
       - name: Install ext4 and zstd tooling
         run: |
           set -euo pipefail
@@ -180,7 +180,7 @@ jobs:
           printf '%s\n' "$RAW_BYTES" > "dist-rootfs/rootfs-${DISTRO}-arm64.raw_bytes"
           sha256sum "$RAW_IMG" | awk '{print $1}' > "dist-rootfs/rootfs-${DISTRO}-arm64.raw_sha256"
           zstd -19 --long=27 -T0 --rm "$RAW_IMG" -o "$ZST_IMG"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: rootfs-${{ matrix.distro }}
           path: dist-rootfs/*
@@ -191,10 +191,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: release-staging
           merge-multiple: true
