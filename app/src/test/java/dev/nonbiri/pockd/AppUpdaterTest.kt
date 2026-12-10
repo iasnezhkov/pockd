@@ -7,10 +7,14 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import dev.nonbiri.pockd.protocol.DaemonStatus
 import dev.nonbiri.pockd.service.AppUpdater
 import dev.nonbiri.pockd.terminal.AnsiParser
 import dev.nonbiri.pockd.terminal.CellAttr
 import dev.nonbiri.pockd.terminal.TerminalBuffer
+import dev.nonbiri.pockd.ui.computeExpandOptions
+import dev.nonbiri.pockd.ui.formatBytes
+import dev.nonbiri.pockd.ui.isRootfsLowSpace
 
 class AppUpdaterTest {
     @Test
@@ -18,6 +22,9 @@ class AppUpdaterTest {
         assertTrue(AppUpdater.compareVersions("v0.2.0", "0.1.0") > 0)
         assertTrue(AppUpdater.compareVersions("0.1.0", "v0.1.0-rc1") > 0)
         assertEquals(0, AppUpdater.compareVersions("v0.1.0", "0.1.0"))
+        assertEquals(0, AppUpdater.compareVersions("v0.1.0+build42", "0.1.0"))
+        assertTrue(AppUpdater.compareVersions("0.1.0-rc.10", "0.1.0-rc.2") > 0)
+        assertTrue(AppUpdater.compareVersions("0.1.0-alpha.1", "0.1.0-beta.1") < 0)
         assertTrue(AppUpdater.compareVersions("0.1.0", "0.1.1") < 0)
     }
 
@@ -29,6 +36,8 @@ class AppUpdaterTest {
         assertTrue(AppUpdater.isAllowedReleaseUrl("https://dl.nonbiri.dev/pockd/v0.1.0/pockd.apk"))
         assertFalse(AppUpdater.isAllowedReleaseUrl("http://github.com/iasnezhkov/pockd"))
         assertFalse(AppUpdater.isAllowedReleaseUrl("https://evil.example/pockd.apk"))
+        assertFalse(AppUpdater.isAllowedReleaseUrl("https://user@github.com/iasnezhkov/pockd"))
+        assertFalse(AppUpdater.isAllowedReleaseUrl("https://github.com:8443/iasnezhkov/pockd"))
     }
 
     @Test
@@ -64,6 +73,7 @@ class AppUpdaterTest {
                 "assets": [
                   {"name": "pockd-v0.2.0-beta1.apk", "browser_download_url": "https://github.com/iasnezhkov/pockd/releases/download/v0.2.0-beta1/pockd-v0.2.0-beta1.apk"},
                   {"name": "pockd-arm64", "browser_download_url": "https://github.com/iasnezhkov/pockd/releases/download/v0.2.0-beta1/pockd-arm64"},
+                  {"name": "pockd-arm64.sig", "browser_download_url": "https://github.com/iasnezhkov/pockd/releases/download/v0.2.0-beta1/pockd-arm64.sig"},
                   {"name": "SHA256SUMS", "browser_download_url": "https://github.com/iasnezhkov/pockd/releases/download/v0.2.0-beta1/SHA256SUMS"}
                 ]
               },
@@ -90,6 +100,33 @@ class AppUpdaterTest {
         assertEquals("v0.2.0-beta1", withPre.first().tag)
         assertTrue(withPre.first().prerelease)
         assertEquals("pockd-arm64", withPre.first().daemonName)
+        assertEquals("pockd-arm64.sig", withPre.first().daemonSigName)
+        assertNotNull(withPre.first().daemonSigUrl)
+    }
+
+    @Test
+    fun formatsBytesAndComputesSafeExpandOptions() {
+        assertEquals("—", formatBytes(-1L))
+        assertEquals("512 B", formatBytes(512L))
+        assertEquals("2 KB", formatBytes(2048L))
+        assertEquals("512 MB", formatBytes(512L * 1024L * 1024L))
+        assertEquals("3.0 GB", formatBytes(3L * 1024L * 1024L * 1024L))
+
+        val total = 4L * 1024L * 1024L * 1024L
+        val healthy = DaemonStatus.UNKNOWN.copy(rootfsTotalBytes = total, rootfsFreeBytes = 600L * 1024L * 1024L)
+        val low = DaemonStatus.UNKNOWN.copy(rootfsTotalBytes = total, rootfsFreeBytes = 300L * 1024L * 1024L)
+        val unknown = DaemonStatus.UNKNOWN.copy(rootfsTotalBytes = total, rootfsFreeBytes = -1L)
+        assertFalse(isRootfsLowSpace(healthy))
+        assertTrue(isRootfsLowSpace(low))
+        assertFalse(isRootfsLowSpace(unknown))
+
+        val gib = 1024L * 1024L * 1024L
+        val limited = computeExpandOptions(3L * gib, 3L * gib)
+        assertEquals(listOf(1, 2), limited.map { it.addGb })
+        assertEquals(listOf(4096L, 5120L), limited.map { it.targetMb })
+
+        val none = computeExpandOptions(3L * gib, 1200L * 1024L * 1024L)
+        assertTrue(none.isEmpty())
     }
 
     @Test
@@ -117,5 +154,39 @@ class AppUpdaterTest {
         parser.feed("\u001b8")
         assertEquals(2, buffer.cursorRow)
         assertEquals(4, buffer.cursorCol)
+    }
+
+    @Test
+    fun handlesExtremeCsiCountsRisResetCanAbortAndResponseRateLimits() {
+        val buffer = TerminalBuffer(cols = 40, rows = 10)
+        val replies = mutableListOf<ByteArray>()
+        val osc52s = mutableListOf<String>()
+        val parser = AnsiParser(
+            buffer = buffer,
+            onClipboardWrite = { osc52s.add(it) },
+            responder = { replies.add(it) },
+        )
+        parser.feed("\u001b[65535I")
+        assertEquals(39, buffer.cursorCol)
+        parser.feed("\u001b[65535S\u001b[65535T\u001b[65535L\u001b[65535M")
+        assertEquals(0, buffer.cursorRow)
+
+        parser.feed("\u001b[?2004h\u001b[3;3Hhello\u001bcOK")
+        assertFalse(buffer.bracketedPaste)
+        assertTrue(buffer.lineAt(0).trimmedText().startsWith("OK"))
+
+        parser.feed("\u001b[31m\u001b[999\u0018Z")
+        assertTrue(buffer.lineAt(0).trimmedText().contains("Z"))
+
+        parser.feed("\u001b[6n".repeat(100))
+        assertEquals(16, replies.size)
+
+        parser.feed("\u001b]52;c;YQ==\u0007".repeat(20))
+        assertEquals(4, osc52s.size)
+
+        parser.feed("\u001bPignored\u001b\u001b\\AFTER")
+        assertTrue(buffer.lineAt(0).trimmedText().contains("AFTER"))
+        parser.feed("\u001b]0;win\u001b\u001b\\DONE")
+        assertTrue(buffer.lineAt(0).trimmedText().contains("DONE"))
     }
 }

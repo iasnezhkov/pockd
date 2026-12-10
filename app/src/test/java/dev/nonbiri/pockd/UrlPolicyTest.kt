@@ -100,4 +100,18 @@ class UrlPolicyTest {
         assertNull(UrlPolicy.sanitize(null))
         assertFalse(UrlPolicy.isAllowed("intent://x"))
     }
+
+    @Test
+    fun rejectsInvalidPortsMalformedIpv6AndBadHostnames() {
+        assertFalse(UrlPolicy.isAllowed("http://127.0.0.1:0/"))
+        assertFalse(UrlPolicy.isAllowed("http://127.0.0.1:65536/"))
+        assertFalse(UrlPolicy.isAllowed("http://127.0.0.1:99999/"))
+        assertFalse(UrlPolicy.isAllowed("http://127.0.0.1:abc/"))
+        assertFalse(UrlPolicy.isAllowed("http://[::1/"))
+        assertFalse(UrlPolicy.isAllowed("http://[::1]extra/"))
+        assertFalse(UrlPolicy.isAllowed("http://[::1]:70000/"))
+        assertFalse(UrlPolicy.isAllowed("http://bad_host!/"))
+        assertTrue(UrlPolicy.isAllowed("http://127.0.0.1:65535/"))
+        assertTrue(UrlPolicy.isAllowed("https://[2001:db8::1]:443/ok"))
+    }
 }

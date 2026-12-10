@@ -35,6 +35,7 @@ inline constexpr const char* kDefaultSharedHostPath = "/data/media/0/Linux";
 inline constexpr const char* kDevTmpfsOptions = "mode=0755,size=16m";
 inline constexpr const char* kDevPtsOptions = "newinstance,ptmxmode=0666,gid=5,mode=620";
 inline constexpr const char* kDevShmOptions = "mode=1777,size=256m";
+inline constexpr const char* kExt4RootfsOptions = "errors=remount-ro";
 inline constexpr unsigned int kAndroidMediaRwGid = 1023;
 inline constexpr unsigned int kAndroidInetGid = 3003;
 
@@ -153,6 +154,8 @@ class MountPlan {
     rootfs.noSuid = !config.allowSudo;
     if (config.rootfsKind == RootfsKind::kExt4Image) {
       rootfs.type = MountType::kExt4Image;
+      rootfs.data = kExt4RootfsOptions;
+      rootfs.noDev = true;
     } else {
       rootfs.type = MountType::kBindDirectory;
     }
@@ -232,6 +235,7 @@ class MountPlan {
     runtime.target = joinPath(config.mountPoint, config.runtimeGuestPath);
     runtime.noSuid = true;
     runtime.noDev = true;
+    runtime.noExec = true;
     entries.push_back(runtime);
 
     return entries;

@@ -121,6 +121,31 @@ class LinuxViewModel(private val repository: LinuxRepository) : ViewModel() {
         viewModelScope.launch { repository.downloadAndInstallUpdate() }
     }
 
+    fun updateDaemon() {
+        repository.startDaemonUpdate()
+    }
+
+    fun resizeRootfs(targetMb: Long) {
+        viewModelScope.launch {
+            repository.resizeRootfs(targetMb).fold(
+                onSuccess = { result ->
+                    val finalSize = if (result.rootfsImageBytes > 0L) {
+                        result.rootfsImageBytes
+                    } else {
+                        result.rootfsTotalBytes
+                    }
+                    repository.publishFeedback(
+                        Feedback.ROOTFS_RESIZED,
+                        formatBytes(finalSize),
+                    )
+                },
+                onFailure = { error ->
+                    repository.publishFeedback(Feedback.FAILED, error.message)
+                },
+            )
+        }
+    }
+
     fun attach(session: String) {
         repository.attachSession(session, controller.currentCols(), controller.currentRows())
     }

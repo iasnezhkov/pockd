@@ -3,6 +3,8 @@
 package dev.nonbiri.pockd.protocol
 
 import java.io.Closeable
+import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
@@ -63,9 +65,14 @@ object TcpStreamFactory : StreamFactory {
         val tcp = endpoint as? DaemonEndpoint.Tcp
             ?: throw ProtocolException("tcp factory cannot open ${endpoint.label}")
         val socket = Socket()
-        socket.tcpNoDelay = true
-        socket.connect(InetSocketAddress(tcp.host, tcp.port), connectTimeoutMs)
-        return TcpStream(socket)
+        try {
+            socket.tcpNoDelay = true
+            socket.connect(InetSocketAddress(tcp.host, tcp.port), connectTimeoutMs)
+            return TcpStream(socket)
+        } catch (error: Throwable) {
+            runCatching { socket.close() }
+            throw error
+        }
     }
 }
 
@@ -74,11 +81,16 @@ object LocalSocketStreamFactory : StreamFactory {
         val unix = endpoint as? DaemonEndpoint.UnixSocket
             ?: throw ProtocolException("unix factory cannot open ${endpoint.label}")
         val socket = android.net.LocalSocket()
-        socket.connect(
-            android.net.LocalSocketAddress(unix.path, android.net.LocalSocketAddress.Namespace.FILESYSTEM),
-        )
-        socket.soTimeout = connectTimeoutMs
-        return LocalStream(socket)
+        try {
+            socket.connect(
+                android.net.LocalSocketAddress(unix.path, android.net.LocalSocketAddress.Namespace.FILESYSTEM),
+            )
+            socket.soTimeout = connectTimeoutMs
+            return LocalStream(socket)
+        } catch (error: Throwable) {
+            runCatching { socket.close() }
+            throw error
+        }
     }
 
     private class LocalStream(private val socket: android.net.LocalSocket) : DaemonStream {
@@ -116,6 +128,21 @@ class ControlConnection(private val stream: DaemonStream) : Closeable {
 
     fun writeRaw(bytes: ByteArray) {
         stream.output.write(bytes)
+        stream.output.flush()
+    }
+
+    fun writeStream(input: InputStream, expectedBytes: Long) {
+        val buf = ByteArray(16 * 1024)
+        var remaining = expectedBytes
+        while (remaining > 0L) {
+            val toRead = minOf(buf.size.toLong(), remaining).toInt()
+            val n = input.read(buf, 0, toRead)
+            if (n <= 0) {
+                throw ProtocolException("unexpected end of update binary stream")
+            }
+            stream.output.write(buf, 0, n)
+            remaining -= n.toLong()
+        }
         stream.output.flush()
     }
 
@@ -206,7 +233,6 @@ class PtyAttachment(
     }
 
     override fun close() {
-        runCatching { connection.writeRaw(ProtocolFrames.encodeExit(0)) }
         connection.close()
     }
 }
@@ -214,7 +240,10 @@ class PtyAttachment(
 sealed class EventStreamItem {
     data class Connected(val endpoint: String) : EventStreamItem()
     data class Received(val event: DaemonEvent) : EventStreamItem()
-    data class Disconnected(val reason: String) : EventStreamItem()
+    data class Disconnected(
+        val reason: String,
+        val upgradeRequired: Boolean = false,
+    ) : EventStreamItem()
 }
 
 class DaemonClient(
@@ -233,15 +262,20 @@ class DaemonClient(
         runCatching { exchange(null, "STATUS\n") { ProtocolFrames.parseStatus(it) } }
 
     fun start(): Result<DaemonStatus> =
-        runCatching { exchange(null, "START\n") { ProtocolFrames.parseStatus(it) } }
+        runCatching { exchange(null, "START\n", START_TIMEOUT_MS) { ProtocolFrames.parseStatus(it) } }
 
-    fun stop(): Result<Unit> = runCatching { exchange(null, "STOP\n") { expectOk(it) } }
+    fun stop(): Result<Unit> =
+        runCatching { exchange(null, "STOP\n", STOP_TIMEOUT_MS) { expectOk(it) } }
 
     fun syncDns(servers: List<String> = emptyList()): Result<Unit> {
-        val line = if (servers.isEmpty()) {
+        val clean = servers.map { it.trim() }.filter { it.isNotEmpty() }
+        if (clean.any { it.contains('\n') || it.contains('\r') || it.any(Char::isWhitespace) }) {
+            return Result.failure(ProtocolException("invalid dns server"))
+        }
+        val line = if (clean.isEmpty()) {
             "SYNC_DNS\n"
         } else {
-            "SYNC_DNS ${servers.joinToString(" ")}\n"
+            "SYNC_DNS ${clean.joinToString(" ")}\n"
         }
         return runCatching { exchange(null, line) { expectOk(it) } }
     }
@@ -256,6 +290,40 @@ class DaemonClient(
 
     fun setSudo(action: KeepAwakeAction): Result<SudoStatus> = runCatching {
         exchange(null, ProtocolFrames.setSudoLine(action)) { ProtocolFrames.parseSetSudo(it) }
+    }
+
+    fun resizeRootfs(targetMb: Long): Result<ResizeResult> = runCatching {
+        exchange(null, ProtocolFrames.resizeRootfsLine(targetMb), RESIZE_TIMEOUT_MS) {
+            ProtocolFrames.parseResizeResult(it)
+        }
+    }
+
+    fun selfUpdate(binaryFile: File, sigBytes: ByteArray): Result<SelfUpdateResult> = runCatching {
+        if (!binaryFile.isFile) {
+            throw ProtocolException("update binary is missing")
+        }
+        val binarySize = binaryFile.length()
+        val header = ProtocolFrames.selfUpdateLine(binarySize, sigBytes.size)
+        connectAuthenticated(null, SELF_UPDATE_TIMEOUT_MS).use { connection ->
+            val writeError = try {
+                connection.send(header)
+                connection.writeRaw(sigBytes)
+                binaryFile.inputStream().use { input ->
+                    connection.writeStream(input, binarySize)
+                }
+                null
+            } catch (error: IOException) {
+                error
+            }
+            if (writeError != null) {
+                val reply = runCatching { connection.readLine() }.getOrNull()
+                if (reply != null) {
+                    return@use ProtocolFrames.parseSelfUpdateResult(reply)
+                }
+                throw writeError
+            }
+            ProtocolFrames.parseSelfUpdateResult(connection.readLine())
+        }
     }
 
     fun listSessions(): Result<List<SessionInfo>> =
@@ -307,50 +375,50 @@ class DaemonClient(
     fun eventStream(
         idleTimeoutMs: Long = IDLE_TIMEOUT_MS,
         reconnectDelayMs: Long = RECONNECT_DELAY_MS,
-    ): Flow<EventStreamItem> = flow {
-        while (true) {
-            var subscription: DaemonSubscription? = null
-            try {
-                val active = openSubscription(POLL_TIMEOUT_MS)
-                subscription = active
-                emit(EventStreamItem.Connected(endpoint.label))
-                var idleMs = 0L
-                while (true) {
-                    val event = try {
-                        active.next()
-                    } catch (timeout: SocketTimeoutException) {
-                        idleMs += POLL_TIMEOUT_MS
-                        if (idleMs >= idleTimeoutMs) {
-                            throw ProtocolException("no heartbeat for ${idleMs / 1000} seconds")
-                        }
-                        currentCoroutineContext().ensureActive()
-                        continue
-                    }
-                    idleMs = 0L
-                    emit(EventStreamItem.Received(event))
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Throwable) {
-                emit(EventStreamItem.Disconnected(error.message ?: "event stream failed"))
-            } finally {
-                subscription?.close()
-            }
-            delay(reconnectDelayMs)
-        }
-    }.flowOn(Dispatchers.IO)
+    ): Flow<EventStreamItem> = eventStream(
+        clientProvider = { this },
+        idleTimeoutMs = idleTimeoutMs,
+        reconnectDelayMs = reconnectDelayMs,
+    )
 
     fun connectAuthenticated(token: String?, readTimeout: Int = readTimeoutMs): ControlConnection {
         val bearer = TokenStore.normalize(token ?: tokenProvider())
             ?: throw ProtocolException("daemon token is not paired")
         val connection = ControlConnection(streamFactory.open(endpoint, connectTimeoutMs))
         try {
-            connection.setReadTimeout(readTimeout)
-            connection.send(ProtocolFrames.authLine(bearer))
+            connection.setReadTimeout(AUTH_TIMEOUT_MS)
+            val clientNonce = ProtocolFrames.generateNonceHex()
+            connection.send(ProtocolFrames.authChallengeLine(clientNonce))
+            val challengeReply = connection.readLine().trim()
+            if (challengeReply.startsWith("ERR")) {
+                val reason = challengeReply.removePrefix("ERR").trim()
+                if (reason.equals("unauthorized", ignoreCase = true) ||
+                    reason.equals("unknown command", ignoreCase = true)
+                ) {
+                    throw DaemonUpgradeRequiredException(
+                        "daemon is older than this app; update pockd via WebUSB or install.sh",
+                    )
+                }
+                throw ProtocolException(reason.ifEmpty { "unauthorized" })
+            }
+            val (serverNonce, serverProof) = ProtocolFrames.parseChallengeReply(challengeReply)
+            val expectedServerProof = ProtocolFrames.hmacSha256Hex(
+                bearer,
+                "pockd-server-v1:$clientNonce:$serverNonce",
+            )
+            if (!ProtocolFrames.constantTimeEquals(serverProof, expectedServerProof)) {
+                throw ProtocolException("daemon identity verification failed")
+            }
+            val clientProof = ProtocolFrames.hmacSha256Hex(
+                bearer,
+                "pockd-client-v1:$clientNonce:$serverNonce",
+            )
+            connection.send(ProtocolFrames.authProofLine(clientProof))
             val reply = connection.readLine().trim()
             if (reply != "OK") {
                 throw ProtocolException(if (reply.startsWith("ERR")) reply.removePrefix("ERR").trim() else reply)
             }
+            connection.setReadTimeout(readTimeout)
             return connection
         } catch (error: Throwable) {
             connection.close()
@@ -358,8 +426,13 @@ class DaemonClient(
         }
     }
 
-    private fun <T> exchange(token: String?, command: String, parse: (String) -> T): T =
-        connectAuthenticated(token).use { connection ->
+    private fun <T> exchange(
+        token: String?,
+        command: String,
+        timeoutMs: Int = readTimeoutMs,
+        parse: (String) -> T,
+    ): T =
+        connectAuthenticated(token, timeoutMs).use { connection ->
             connection.send(command)
             parse(connection.readLine())
         }
@@ -382,10 +455,58 @@ class DaemonClient(
 
     companion object {
         const val CONNECT_TIMEOUT_MS: Int = 4000
+        const val AUTH_TIMEOUT_MS: Int = 5000
         const val READ_TIMEOUT_MS: Int = 8000
+        const val START_TIMEOUT_MS: Int = 90000
+        const val STOP_TIMEOUT_MS: Int = 25000
+        const val RESIZE_TIMEOUT_MS: Int = 390000
+        const val SELF_UPDATE_TIMEOUT_MS: Int = 90000
         const val POLL_TIMEOUT_MS: Int = 5000
         const val IDLE_TIMEOUT_MS: Long = 45000L
         const val RECONNECT_DELAY_MS: Long = 2000L
         const val HEARTBEAT_INTERVAL_MS: Long = 15000L
+
+        fun eventStream(
+            clientProvider: () -> DaemonClient,
+            idleTimeoutMs: Long = IDLE_TIMEOUT_MS,
+            reconnectDelayMs: Long = RECONNECT_DELAY_MS,
+        ): Flow<EventStreamItem> = flow {
+            while (true) {
+                var subscription: DaemonSubscription? = null
+                try {
+                    val client = clientProvider()
+                    val active = client.openSubscription(POLL_TIMEOUT_MS)
+                    subscription = active
+                    emit(EventStreamItem.Connected(client.endpoint.label))
+                    var idleMs = 0L
+                    while (true) {
+                        val event = try {
+                            active.next()
+                        } catch (timeout: SocketTimeoutException) {
+                            idleMs += POLL_TIMEOUT_MS
+                            if (idleMs >= idleTimeoutMs) {
+                                throw ProtocolException("no heartbeat for ${idleMs / 1000} seconds")
+                            }
+                            currentCoroutineContext().ensureActive()
+                            continue
+                        }
+                        idleMs = 0L
+                        emit(EventStreamItem.Received(event))
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Throwable) {
+                    emit(
+                        EventStreamItem.Disconnected(
+                            reason = error.message ?: "event stream failed",
+                            upgradeRequired = error is DaemonUpgradeRequiredException,
+                        ),
+                    )
+                } finally {
+                    subscription?.close()
+                }
+                delay(reconnectDelayMs)
+            }
+        }.flowOn(Dispatchers.IO)
     }
 }

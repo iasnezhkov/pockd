@@ -4,8 +4,19 @@
 
 import argparse
 from functools import partial
+from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+BLOCKED_TOP_LEVEL = frozenset({
+    'serve.py',
+    'package.json',
+    '_headers',
+    'readme.md',
+    'tests',
+    '__pycache__',
+})
 
 CSP = (
     "default-src 'none'; "
@@ -36,6 +47,29 @@ class PockdInstallerHandler(SimpleHTTPRequestHandler):
         '.html': 'text/html; charset=utf-8',
         '.json': 'application/json; charset=utf-8',
     }
+
+    def list_directory(self, path):
+        self.send_error(HTTPStatus.FORBIDDEN, 'Directory listing is disabled')
+        return None
+
+    def send_head(self):
+        raw_path = unquote(urlsplit(self.path).path)
+        if '\\' in raw_path:
+            self.send_error(HTTPStatus.FORBIDDEN, 'Forbidden path')
+            return None
+        parts = [part for part in raw_path.split('/') if part]
+        if any(part.startswith('.') or part in ('..',) for part in parts):
+            self.send_error(HTTPStatus.FORBIDDEN, 'Forbidden path')
+            return None
+        if parts and parts[0].lower() in BLOCKED_TOP_LEVEL:
+            self.send_error(HTTPStatus.FORBIDDEN, 'Forbidden resource')
+            return None
+        translated = Path(self.translate_path(self.path)).resolve()
+        root = Path(self.directory).resolve()
+        if not translated.is_relative_to(root):
+            self.send_error(HTTPStatus.FORBIDDEN, 'Path outside document root')
+            return None
+        return super().send_head()
 
     def end_headers(self):
         self.send_header('Content-Security-Policy', CSP)

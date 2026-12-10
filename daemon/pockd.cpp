@@ -15,13 +15,48 @@
 
 namespace {
 
-pockd::Daemon* gDaemon = nullptr;
-
 void onTerminationSignal(int signalNumber) {
   (void)signalNumber;
-  if (gDaemon != nullptr) {
-    gDaemon->requestStop();
+  const int savedErrno = errno;
+  const int fd = pockd::signalStopFd();
+  if (fd >= 0) {
+    const char token = 's';
+    const ssize_t ignored = ::write(fd, &token, 1);
+    (void)ignored;
   }
+  errno = savedErrno;
+}
+
+bool isSameOrAncestorPath(const std::string& directory, const std::string& path) {
+  if (directory.empty() || path.empty()) {
+    return false;
+  }
+  std::string base = directory;
+  while (base.size() > 1 && base.back() == '/') {
+    base.pop_back();
+  }
+  if (path == base) {
+    return true;
+  }
+  if (base == "/") {
+    return path.size() > 1 && path.front() == '/';
+  }
+  return path.size() > base.size() && path.compare(0, base.size(), base) == 0 &&
+         path[base.size()] == '/';
+}
+
+void installSignalHandlers() {
+  struct sigaction action {};
+  action.sa_handler = onTerminationSignal;
+  sigemptyset(&action.sa_mask);
+  action.sa_flags = 0;
+  ::sigaction(SIGTERM, &action, nullptr);
+  ::sigaction(SIGINT, &action, nullptr);
+#ifdef SIGPWR
+  ::sigaction(SIGPWR, &action, nullptr);
+#endif
+  ::signal(SIGHUP, SIG_IGN);
+  ::signal(SIGPIPE, SIG_IGN);
 }
 
 void printUsage() {
@@ -68,6 +103,9 @@ void printUsage() {
       "  --host-pty                Serve a real pty from the host without mounts or namespaces\n"
       "  --host-shell <path>       Shell used by --host-pty (default /bin/sh)\n"
       "  --allow-loose-token-mode  Accept a token file that is not mode 0600\n"
+#ifdef POCKD_ALLOW_TEST_PUBKEY
+      "  --update-pubkey-file <p>  Replace the pinned SELF_UPDATE key with 64 hex from this file\n"
+#endif
       "\n"
       "  -V, --version             Print daemon version\n"
       "  -h, --help                Print this message\n");
@@ -99,6 +137,34 @@ bool parseUnsigned(const char* text, unsigned int& out) {
   return true;
 }
 
+#ifdef POCKD_ALLOW_TEST_PUBKEY
+bool readPublicKeyHexFile(const char* path, std::string& out) {
+  if (path == nullptr || path[0] == '\0') {
+    return false;
+  }
+  const int fd = ::open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) {
+    return false;
+  }
+  char raw[256] = {0};
+  const ssize_t received = ::read(fd, raw, sizeof(raw) - 1);
+  ::close(fd);
+  if (received <= 0) {
+    return false;
+  }
+  std::string candidate(raw, static_cast<std::size_t>(received));
+  while (!candidate.empty() && pockd::isAsciiSpace(candidate.back())) {
+    candidate.pop_back();
+  }
+  unsigned char decoded[pockd::kEd25519PublicKeySize] = {0};
+  if (!pockd::SelfUpdate::decodeHexLower(candidate, decoded, sizeof(decoded))) {
+    return false;
+  }
+  out = candidate;
+  return true;
+}
+#endif
+
 bool parseUid(const char* text, std::int64_t& out) {
   if (text == nullptr || text[0] == '\0') {
     return false;
@@ -117,6 +183,9 @@ bool parseUid(const char* text, std::int64_t& out) {
 
 int main(int argc, char** argv) {
   pockd::ServerConfig config;
+  for (int index = 0; index < argc; ++index) {
+    config.originalArgs.emplace_back(argv[index]);
+  }
   std::string stateDir = "/data/local/tmp/pockd-state";
   std::string mountPoint;
   std::string bridgeSocket;
@@ -389,6 +458,16 @@ int main(int argc, char** argv) {
       config.strictTokenMode = false;
       continue;
     }
+#ifdef POCKD_ALLOW_TEST_PUBKEY
+    if (std::strcmp(option, "--update-pubkey-file") == 0) {
+      const char* value = requireValue(option, index);
+      if (value == nullptr || !readPublicKeyHexFile(value, config.updatePublicKeyHex)) {
+        std::fprintf(stderr, "pockd: --update-pubkey-file must hold 64 lower case hex chars\n");
+        return 2;
+      }
+      continue;
+    }
+#endif
     std::fprintf(stderr, "pockd: unknown option %s\n", option);
     printUsage();
     return 2;
@@ -411,6 +490,7 @@ int main(int argc, char** argv) {
     return 2;
   }
 
+  config.stateDir = stateDir;
   if (mountPoint.empty()) {
     mountPoint = pockd::MountPlan::joinPath(stateDir, "root");
   }
@@ -429,24 +509,33 @@ int main(int argc, char** argv) {
 
   if (config.runtime.hostPtyMode) {
     config.runtime.mount.mountShared = false;
+  } else {
+    const std::string& runtimeHost = config.runtime.mount.runtimeHostPath;
+    if (isSameOrAncestorPath(runtimeHost, config.tokenFilePath)) {
+      std::fprintf(stderr,
+                   "pockd: the bridge runtime directory %s must not contain the token file %s\n",
+                   runtimeHost.c_str(), config.tokenFilePath.c_str());
+      return 2;
+    }
+    if (isSameOrAncestorPath(runtimeHost, config.runtime.mount.rootfsPath)) {
+      std::fprintf(stderr,
+                   "pockd: the bridge runtime directory %s must not contain the rootfs %s\n",
+                   runtimeHost.c_str(), config.runtime.mount.rootfsPath.c_str());
+      return 2;
+    }
+    config.lockFilePath = pockd::MountPlan::joinPath(stateDir, "pockd.lock");
+    if (::geteuid() == 0) {
+      pockd::applyOomScoreAdjust(pockd::kDaemonOomScoreAdjust);
+    }
   }
 
-  ::signal(SIGPIPE, SIG_IGN);
+  installSignalHandlers();
 
   pockd::Daemon daemon(config);
-  gDaemon = &daemon;
-
-  struct sigaction action {};
-  action.sa_handler = onTerminationSignal;
-  sigemptyset(&action.sa_mask);
-  action.sa_flags = 0;
-  ::sigaction(SIGTERM, &action, nullptr);
-  ::sigaction(SIGINT, &action, nullptr);
 
   std::string error;
   if (!daemon.initialize(error)) {
     std::fprintf(stderr, "pockd: %s\n", error.c_str());
-    gDaemon = nullptr;
     return 1;
   }
 
@@ -461,7 +550,5 @@ int main(int argc, char** argv) {
   }
   std::fflush(stdout);
 
-  const int result = daemon.run();
-  gDaemon = nullptr;
-  return result;
+  return daemon.run();
 }

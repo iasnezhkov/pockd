@@ -61,6 +61,7 @@ export async function openArtifactStream(source, { fetchImpl = globalThis.fetch,
       rawBytes: source.rawBytes || source.file.size,
       rawBytesEstimated: Boolean(source.rawBytesEstimated),
       expectedSha256: source.expectedSha256 || null,
+      expectedRawSha256: source.expectedRawSha256 || null,
       compression: source.compression || 'none',
       filename: source.filename || source.file.name,
     };
@@ -99,6 +100,7 @@ export async function openArtifactStream(source, { fetchImpl = globalThis.fetch,
       rawBytes: source.rawBytes || 0,
       rawBytesEstimated: Boolean(source.rawBytesEstimated),
       expectedSha256: source.expectedSha256 || null,
+      expectedRawSha256: source.expectedRawSha256 || null,
       compression: source.compression || 'none',
       filename: source.filename,
     };
@@ -135,7 +137,7 @@ const MAX_DECOMPRESSED_HARD_BYTES = 16 * 1024 * 1024 * 1024;
 
 function createByteLimitTransform(maxBytes, filename) {
   let seen = 0;
-  return new TransformStream({
+  const stream = new TransformStream({
     transform(chunk, controller) {
       const len = chunk?.byteLength ?? 0;
       seen += len;
@@ -151,6 +153,8 @@ function createByteLimitTransform(maxBytes, filename) {
       controller.enqueue(chunk);
     },
   });
+  stream.getSeen = () => seen;
+  return stream;
 }
 
 export async function streamVerifiedArtifactToSink({
@@ -198,10 +202,15 @@ export async function streamVerifiedArtifactToSink({
 
   const decompressor = createDecompressTransform(opened.compression, { zstdFactory });
   const limiter = createByteLimitTransform(effectiveMaxBytes, opened.filename);
+  const rawShaTap = decompressor ? createSha256TapStream({ signal }) : null;
 
   let pipelineReadable;
   if (decompressor) {
-    pipelineReadable = opened.stream.pipeThrough(shaTap).pipeThrough(decompressor).pipeThrough(limiter);
+    pipelineReadable = opened.stream
+      .pipeThrough(shaTap)
+      .pipeThrough(decompressor)
+      .pipeThrough(limiter)
+      .pipeThrough(rawShaTap);
   } else {
     pipelineReadable = opened.stream.pipeThrough(shaTap).pipeThrough(limiter);
   }
@@ -219,18 +228,33 @@ export async function streamVerifiedArtifactToSink({
   }
 
   const actualSha256 = shaTap.getDigestHex();
+  const actualRawSha256 = rawShaTap ? rawShaTap.getDigestHex() : actualSha256;
   if (opened.expectedSha256 && actualSha256 !== opened.expectedSha256.toLowerCase()) {
     throw new StreamTransferError(
       `SHA-256 mismatch for ${opened.filename}: expected ${opened.expectedSha256.toLowerCase()}, got ${actualSha256}`,
       'SHA256_MISMATCH',
     );
   }
+  if (opened.expectedRawSha256 && actualRawSha256 !== opened.expectedRawSha256.toLowerCase()) {
+    throw new StreamTransferError(
+      `Decompressed SHA-256 mismatch for ${opened.filename}: expected ${opened.expectedRawSha256.toLowerCase()}, got ${actualRawSha256}`,
+      'RAW_SHA256_MISMATCH',
+    );
+  }
+  const totalDecompressed = limiter.getSeen();
+  if (opened.rawBytes > 0 && !opened.rawBytesEstimated && totalDecompressed !== opened.rawBytes) {
+    throw new StreamTransferError(
+      `Decompressed size mismatch for ${opened.filename}: expected ${opened.rawBytes} bytes, got ${totalDecompressed}`,
+      'SIZE_MISMATCH',
+    );
+  }
 
   return {
     filename: opened.filename,
     sha256: actualSha256,
+    rawSha256: actualRawSha256,
     verified: Boolean(opened.expectedSha256),
     compressedBytes: compressedRead,
-    decompressedBytes: decompressedWritten,
+    decompressedBytes: decompressedWritten || totalDecompressed,
   };
 }

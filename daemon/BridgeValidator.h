@@ -17,6 +17,67 @@ namespace pockd {
 
 inline constexpr std::size_t kJsonMaxDepth = 32;
 inline constexpr std::size_t kJsonMaxLength = 65536;
+inline constexpr std::size_t kJsonMaxObjectMembers = 64;
+
+inline bool decodeUtf8Scalar(std::string_view text, std::size_t offset, std::uint32_t& codepoint,
+                             std::size_t& width) {
+  if (offset >= text.size()) {
+    return false;
+  }
+  const auto lead = static_cast<unsigned char>(text[offset]);
+  std::uint32_t value = 0;
+  std::size_t needed = 0;
+  std::uint32_t lowest = 0;
+  if (lead < 0x80u) {
+    codepoint = lead;
+    width = 1;
+    return true;
+  }
+  if ((lead & 0xE0u) == 0xC0u) {
+    value = lead & 0x1Fu;
+    needed = 1;
+    lowest = 0x80u;
+  } else if ((lead & 0xF0u) == 0xE0u) {
+    value = lead & 0x0Fu;
+    needed = 2;
+    lowest = 0x800u;
+  } else if ((lead & 0xF8u) == 0xF0u) {
+    value = lead & 0x07u;
+    needed = 3;
+    lowest = 0x10000u;
+  } else {
+    return false;
+  }
+  if (offset + needed >= text.size()) {
+    return false;
+  }
+  for (std::size_t index = 1; index <= needed; ++index) {
+    const auto continuation = static_cast<unsigned char>(text[offset + index]);
+    if ((continuation & 0xC0u) != 0x80u) {
+      return false;
+    }
+    value = (value << 6) | (continuation & 0x3Fu);
+  }
+  if (value < lowest || value > 0x10FFFFu || (value >= 0xD800u && value <= 0xDFFFu)) {
+    return false;
+  }
+  codepoint = value;
+  width = needed + 1;
+  return true;
+}
+
+inline bool isDisallowedTextCodepoint(std::uint32_t codepoint) {
+  if (codepoint >= 0x80u && codepoint <= 0x9Fu) {
+    return true;
+  }
+  if (codepoint >= 0x202Au && codepoint <= 0x202Eu) {
+    return true;
+  }
+  if (codepoint >= 0x2066u && codepoint <= 0x2069u) {
+    return true;
+  }
+  return false;
+}
 
 class JsonValue {
  public:
@@ -275,6 +336,9 @@ class JsonParser {
       std::string key;
       if (!parseString(key)) {
         return false;
+      }
+      if (entries.size() >= kJsonMaxObjectMembers) {
+        return fail("json object has too many members");
       }
       for (const auto& entry : entries) {
         if (entry.first == key) {
@@ -556,6 +620,8 @@ class BridgeValidator {
   static constexpr std::size_t kMaxChoiceLength = 40;
   static constexpr std::size_t kMaxReplyLength = 500;
   static constexpr std::size_t kMaxContextLength = 20000;
+  static constexpr const char* kContextStartMarker = "<!-- pockd-context:start -->";
+  static constexpr const char* kContextEndMarker = "<!-- pockd-context:end -->";
   static constexpr int kMinAskTimeoutSeconds = 1;
   static constexpr int kMaxAskTimeoutSeconds = 3600;
   static constexpr int kDefaultAskTimeoutSeconds = 300;
@@ -629,19 +695,71 @@ class BridgeValidator {
     return true;
   }
 
+  static bool isValidUrlPort(std::string_view port) {
+    if (port.empty() || port.size() > 5) {
+      return false;
+    }
+    unsigned int value = 0;
+    for (const char c : port) {
+      if (c < '0' || c > '9') {
+        return false;
+      }
+      value = value * 10u + static_cast<unsigned int>(c - '0');
+    }
+    return value >= 1u && value <= 65535u;
+  }
+
+  static bool isValidRegisteredName(std::string_view host) {
+    if (host.empty() || host.size() > 253) {
+      return false;
+    }
+    if (host.front() == '.' || host.front() == '-' || host.back() == '-') {
+      return false;
+    }
+    bool previousDot = false;
+    for (const char c : host) {
+      const bool allowed = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                           (c >= '0' && c <= '9') || c == '.' || c == '-';
+      if (!allowed) {
+        return false;
+      }
+      if (c == '.' && previousDot) {
+        return false;
+      }
+      previousDot = (c == '.');
+    }
+    return true;
+  }
+
   static bool hasNonEmptyHost(std::string_view authority) {
     if (authority.front() == '[') {
       const std::size_t closing = authority.find(']');
       if (closing == std::string_view::npos || closing < 2) {
         return false;
       }
+      for (std::size_t index = 1; index < closing; ++index) {
+        const char c = authority[index];
+        const bool allowed = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                             (c >= 'A' && c <= 'F') || c == ':' || c == '.' || c == '%';
+        if (!allowed) {
+          return false;
+        }
+      }
       const std::string_view rest = authority.substr(closing + 1);
-      return rest.empty() || rest.front() == ':';
+      if (rest.empty()) {
+        return true;
+      }
+      return rest.front() == ':' && isValidUrlPort(rest.substr(1));
     }
     const std::size_t colon = authority.find(':');
-    const std::string_view host = colon == std::string_view::npos ? authority
-                                                                  : authority.substr(0, colon);
-    return !host.empty();
+    if (colon == std::string_view::npos) {
+      return isValidRegisteredName(authority);
+    }
+    if (authority.find(':', colon + 1) != std::string_view::npos) {
+      return false;
+    }
+    return isValidRegisteredName(authority.substr(0, colon)) &&
+           isValidUrlPort(authority.substr(colon + 1));
   }
 
   static bool validateTag(std::string_view tag, std::string& error) {
@@ -664,23 +782,40 @@ class BridgeValidator {
     return true;
   }
 
+  static bool validateScalars(std::string_view text, const char* field, bool allowLineFeed,
+                              bool allowCarriageReturn, bool allowTab, std::string& error) {
+    std::size_t offset = 0;
+    while (offset < text.size()) {
+      std::uint32_t codepoint = 0;
+      std::size_t width = 0;
+      if (!decodeUtf8Scalar(text, offset, codepoint, width)) {
+        error = std::string(field) + " is not valid UTF-8";
+        return false;
+      }
+      offset += width;
+      if ((codepoint == 0x0Au && allowLineFeed) || (codepoint == 0x0Du && allowCarriageReturn) ||
+          (codepoint == 0x09u && allowTab)) {
+        continue;
+      }
+      if (codepoint < 0x20u || codepoint == 0x7Fu) {
+        error = std::string(field) + " contains a control character";
+        return false;
+      }
+      if (isDisallowedTextCodepoint(codepoint)) {
+        error = std::string(field) + " contains a disallowed control or bidi codepoint";
+        return false;
+      }
+    }
+    return true;
+  }
+
   static bool validateText(std::string_view text, std::size_t maxLength, const char* field,
                            bool allowNewlines, std::string& error) {
     if (text.size() > maxLength) {
       error = std::string(field) + " exceeds " + std::to_string(maxLength) + " characters";
       return false;
     }
-    for (const char raw : text) {
-      const auto byte = static_cast<unsigned char>(raw);
-      if (allowNewlines && byte == 0x0Au) {
-        continue;
-      }
-      if (byte < 0x20u || byte == 0x7Fu) {
-        error = std::string(field) + " contains a control character";
-        return false;
-      }
-    }
-    return true;
+    return validateScalars(text, field, allowNewlines, false, false, error);
   }
 
   static bool parseRequest(std::string_view json, BridgeRequest& out, std::string& error) {
@@ -760,17 +895,7 @@ class BridgeValidator {
       error = "context exceeds " + std::to_string(kMaxContextLength) + " bytes";
       return false;
     }
-    for (const char raw : text) {
-      const auto byte = static_cast<unsigned char>(raw);
-      if (byte == '\n' || byte == '\r' || byte == '\t') {
-        continue;
-      }
-      if (byte < 0x20u || byte == 0x7Fu) {
-        error = "context contains a control character";
-        return false;
-      }
-    }
-    return true;
+    return validateScalars(text, "context", true, true, true, error);
   }
 
   static bool parseSyncContext(std::string_view json, std::string& content, std::string& error) {
@@ -791,6 +916,11 @@ class BridgeValidator {
       return false;
     }
     if (!validateContextText(field->stringValue(), error)) {
+      return false;
+    }
+    if (field->stringValue().find(kContextStartMarker) != std::string::npos ||
+        field->stringValue().find(kContextEndMarker) != std::string::npos) {
+      error = "context must not contain a pockd-context marker";
       return false;
     }
     std::string normalized;

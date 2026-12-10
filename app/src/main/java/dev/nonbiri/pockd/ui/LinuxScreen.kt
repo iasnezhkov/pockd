@@ -61,6 +61,7 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -134,6 +135,47 @@ internal fun formatDistroLabel(raw: String): String {
     }
 }
 
+internal fun formatBytes(bytes: Long): String {
+    if (bytes < 0L) {
+        return "—"
+    }
+    val gib = 1024.0 * 1024.0 * 1024.0
+    val mib = 1024.0 * 1024.0
+    return when {
+        bytes >= 1024L * 1024L * 1024L -> String.format(Locale.US, "%.1f GB", bytes.toDouble() / gib)
+        bytes >= 1024L * 1024L -> String.format(Locale.US, "%.0f MB", bytes.toDouble() / mib)
+        bytes >= 1024L -> String.format(Locale.US, "%d KB", bytes / 1024L)
+        else -> String.format(Locale.US, "%d B", bytes)
+    }
+}
+
+internal fun isRootfsLowSpace(status: DaemonStatus): Boolean =
+    status.rootfsTotalBytes > 0L &&
+        status.rootfsFreeBytes >= 0L &&
+        status.rootfsFreeBytes * 10L < status.rootfsTotalBytes
+
+internal data class ExpandOption(val addGb: Int, val targetMb: Long)
+
+internal fun computeExpandOptions(currentBytes: Long, dataFreeBytes: Long): List<ExpandOption> {
+    if (currentBytes <= 0L) {
+        return emptyList()
+    }
+    val currentMb = (currentBytes + 1048575L) / 1048576L
+    val out = mutableListOf<ExpandOption>()
+    for (addGb in listOf(1, 2, 4, 8)) {
+        val targetMb = currentMb + addGb * 1024L
+        if (targetMb > ProtocolFrames.MAX_RESIZE_MB) {
+            continue
+        }
+        val deltaBytes = targetMb * 1048576L - currentBytes
+        if (dataFreeBytes >= 0L && deltaBytes + RESIZE_RESERVE_BYTES > dataFreeBytes) {
+            continue
+        }
+        out.add(ExpandOption(addGb = addGb, targetMb = targetMb))
+    }
+    return out
+}
+
 @Composable
 fun LinuxScreen(viewModel: LinuxViewModel) {
     val state by viewModel.state.collectAsStateWithLifecycle()
@@ -144,6 +186,7 @@ fun LinuxScreen(viewModel: LinuxViewModel) {
     var expandAdvancedOnOpen by remember { mutableStateOf(false) }
     var sessionDialogOpen by remember { mutableStateOf(false) }
     var contextDialogOpen by remember { mutableStateOf(false) }
+    var resizeDialogOpen by remember { mutableStateOf(false) }
     var terminalMenuOpen by remember { mutableStateOf(false) }
     var terminalMenuAnchorX by remember { mutableIntStateOf(0) }
     var terminalMenuAnchorY by remember { mutableIntStateOf(0) }
@@ -155,22 +198,23 @@ fun LinuxScreen(viewModel: LinuxViewModel) {
     val context = LocalContext.current
     val hostView = LocalView.current
     val pasteFromClipboard: () -> Unit = {
-        val clipboard = context.getSystemService(ClipboardManager::class.java)
-        val text = clipboard?.primaryClip?.takeIf { it.itemCount > 0 }
-            ?.getItemAt(0)?.coerceToText(context)?.toString()
+        val text = runCatching {
+            val clipboard = context.getSystemService(ClipboardManager::class.java)
+            clipboard?.primaryClip?.takeIf { it.itemCount > 0 }
+                ?.getItemAt(0)?.coerceToText(context)?.toString()
+        }.getOrNull()
         viewModel.pasteText(text)
     }
     val copyTextToClipboard: (String) -> Unit = { text ->
         if (text.isEmpty()) {
             viewModel.reportCopied(false)
         } else {
-            val clipboard = context.getSystemService(ClipboardManager::class.java)
-            if (clipboard != null) {
+            val copied = runCatching {
+                val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return@runCatching false
                 clipboard.setPrimaryClip(ClipData.newPlainText(CLIPBOARD_LABEL, text))
-                viewModel.reportCopied(true)
-            } else {
-                viewModel.reportCopied(false)
-            }
+                true
+            }.getOrDefault(false)
+            viewModel.reportCopied(copied)
         }
     }
     val voiceLauncher = rememberLauncherForActivityResult(
@@ -231,7 +275,10 @@ fun LinuxScreen(viewModel: LinuxViewModel) {
         val idle = ptyState is PtyState.Detached || ptyState is PtyState.Failed ||
             ptyState is PtyState.Exited
         if (ready && idle) {
-            viewModel.attach(state.tabs.firstOrNull() ?: PtySessionController.DEFAULT_SESSION)
+            val target = session.takeIf { it in state.tabs }
+                ?: state.tabs.firstOrNull()
+                ?: PtySessionController.DEFAULT_SESSION
+            viewModel.attach(target)
         }
     }
 
@@ -242,8 +289,8 @@ fun LinuxScreen(viewModel: LinuxViewModel) {
         }
     }
 
-    LaunchedEffect(sheetOpen, sessionDialogOpen, contextDialogOpen, terminalMenuOpen) {
-        if (!sheetOpen && !sessionDialogOpen && !contextDialogOpen && !terminalMenuOpen) {
+    LaunchedEffect(sheetOpen, sessionDialogOpen, contextDialogOpen, resizeDialogOpen, terminalMenuOpen) {
+        if (!sheetOpen && !sessionDialogOpen && !contextDialogOpen && !resizeDialogOpen && !terminalMenuOpen) {
             focusTicket += 1
         }
     }
@@ -425,6 +472,7 @@ fun LinuxScreen(viewModel: LinuxViewModel) {
                     },
                     onNewSession = { sessionDialogOpen = true },
                     onEditContext = { contextDialogOpen = true },
+                    onOpenResize = { resizeDialogOpen = true },
                     onClose = { sheetOpen = false },
                 )
             }
@@ -450,6 +498,21 @@ fun LinuxScreen(viewModel: LinuxViewModel) {
             onSave = { includeSystem, userPrompt ->
                 contextDialogOpen = false
                 viewModel.saveAgentContext(includeSystem, userPrompt)
+            },
+        )
+    }
+
+    if (resizeDialogOpen) {
+        ResizeRootfsDialog(
+            state = state,
+            onDismiss = { resizeDialogOpen = false },
+            onStopContainer = {
+                resizeDialogOpen = false
+                viewModel.stopContainer()
+            },
+            onConfirmExpand = { targetMb ->
+                resizeDialogOpen = false
+                viewModel.resizeRootfs(targetMb)
             },
         )
     }
@@ -627,6 +690,7 @@ private fun StatusPill(state: LinuxState, onClick: (() -> Unit)? = null) {
     val running = state.paired && state.reachable && state.status.isRunning
     val label = when {
         !state.paired -> stringResource(R.string.status_unpaired)
+        state.daemonUpgradeRequired -> stringResource(R.string.status_update_daemon)
         !state.reachable -> stringResource(R.string.status_offline)
         state.status.state == DaemonStatus.STATE_STARTING -> stringResource(R.string.status_starting)
         state.status.state == DaemonStatus.STATE_STOPPING -> stringResource(R.string.status_stopping)
@@ -713,6 +777,15 @@ private fun TerminalPane(
             onAction = onOpenPairing,
         )
 
+        !state.reachable && state.daemonUpgradeRequired -> EmptyState(
+            title = stringResource(R.string.empty_upgrade_daemon_title),
+            body = stringResource(R.string.empty_upgrade_daemon_body),
+            actionLabel = stringResource(R.string.action_retry),
+            primaryAction = true,
+            enabled = !state.busy,
+            onAction = onRetry,
+        )
+
         !state.reachable -> EmptyState(
             title = stringResource(R.string.empty_offline_title),
             body = stringResource(R.string.empty_offline_body, state.endpoint),
@@ -720,6 +793,19 @@ private fun TerminalPane(
             primaryAction = false,
             enabled = !state.busy,
             onAction = onRetry,
+        )
+
+        !state.status.isRunning && state.status.fsckStatus == "failed" -> EmptyState(
+            title = stringResource(R.string.empty_fsck_failed_title),
+            body = if (state.status.fsckMessage.isNotBlank()) {
+                stringResource(R.string.empty_fsck_failed_body) + "\n\n" + state.status.fsckMessage
+            } else {
+                stringResource(R.string.empty_fsck_failed_body)
+            },
+            actionLabel = stringResource(R.string.action_start),
+            primaryAction = true,
+            enabled = !state.busy,
+            onAction = onStart,
         )
 
         !state.status.isRunning -> EmptyState(
@@ -884,6 +970,8 @@ private fun FeedbackOverlay(
         Feedback.SUDO_RESTART_REQUIRED -> stringResource(R.string.feedback_sudo_restart_required)
         Feedback.UPDATE_UP_TO_DATE -> stringResource(R.string.feedback_update_up_to_date)
         Feedback.UPDATE_PERMISSION_REQUIRED -> stringResource(R.string.feedback_update_permission_required)
+        Feedback.DAEMON_UPDATED -> stringResource(R.string.feedback_daemon_updated, detail.orEmpty())
+        Feedback.ROOTFS_RESIZED -> stringResource(R.string.feedback_rootfs_resized, detail.orEmpty())
         Feedback.FAILED -> stringResource(R.string.feedback_failed, detail.orEmpty())
     }
     Surface(
@@ -912,6 +1000,7 @@ private fun ControlsSheet(
     onSelectSession: (String) -> Unit,
     onNewSession: () -> Unit,
     onEditContext: () -> Unit,
+    onOpenResize: () -> Unit,
     onClose: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -1030,6 +1119,109 @@ private fun ControlsSheet(
                 }
             }
         }
+        }
+
+        if (state.paired && state.reachable && state.status.fsckStatus == "repaired") {
+            item(key = "fsck_repaired") {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = colors.tertiaryContainer,
+                        contentColor = colors.onTertiaryContainer,
+                    ),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.banner_fsck_repaired_title),
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        Text(
+                            text = stringResource(R.string.banner_fsck_repaired_body),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        if (state.status.fsckMessage.isNotBlank()) {
+                            Text(
+                                text = state.status.fsckMessage,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                ),
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (state.paired && state.reachable &&
+            (state.status.rootfsTotalBytes > 0L || state.status.rootfsImageBytes > 0L ||
+                state.status.dataFreeBytes >= 0L)
+        ) {
+            item(key = "storage") {
+                val total = state.status.rootfsTotalBytes
+                val imageBytes = if (state.status.rootfsImageBytes > 0L) {
+                    state.status.rootfsImageBytes
+                } else {
+                    total
+                }
+                val used = state.status.rootfsUsedBytes
+                val free = state.status.rootfsFreeBytes
+                val lowSpace = isRootfsLowSpace(state.status)
+                SectionCard(title = stringResource(R.string.label_storage)) {
+                    if (total > 0L) {
+                        val summary = if (used >= 0L && free >= 0L) {
+                            stringResource(
+                                R.string.value_rootfs_usage,
+                                formatBytes(used),
+                                formatBytes(total),
+                                formatBytes(free),
+                            )
+                        } else {
+                            stringResource(R.string.value_rootfs_image_unmeasured, formatBytes(total))
+                        }
+                        ReadoutRow(stringResource(R.string.label_rootfs_usage), summary)
+                        if (used >= 0L) {
+                            val fraction = (used.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                            LinearProgressIndicator(
+                                progress = { fraction },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(CircleShape),
+                                color = if (lowSpace) colors.error else colors.primary,
+                                trackColor = colors.surfaceContainerHighest,
+                            )
+                        }
+                        if (lowSpace) {
+                            Text(
+                                text = stringResource(R.string.warning_rootfs_low_space),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.error,
+                            )
+                        }
+                    }
+                    if (state.status.dataFreeBytes >= 0L) {
+                        ReadoutRow(
+                            stringResource(R.string.label_phone_storage_free),
+                            formatBytes(state.status.dataFreeBytes),
+                        )
+                    }
+                    if (imageBytes > 0L) {
+                        FilledTonalButton(
+                            onClick = onOpenResize,
+                            enabled = !state.busy && !state.update.updatingDaemon,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = ACTION_HEIGHT),
+                        ) {
+                            Text(text = stringResource(R.string.action_expand_rootfs), maxLines = 1)
+                        }
+                    }
+                }
+            }
         }
 
         if (running) {
@@ -1284,15 +1476,22 @@ private fun ControlsSheet(
                 )
                 Switch(
                     checked = state.update.includePrereleases,
-                    enabled = !state.update.checking && !state.update.downloading,
+                    enabled = !state.update.checking && !state.update.downloading && !state.update.updatingDaemon,
                     onCheckedChange = { viewModel.toggleIncludePrereleases() },
                 )
             }
             val latest = state.update.latestRelease
+            val canSelfUpdateDaemon = latest != null &&
+                state.update.daemonUpdateAvailable &&
+                state.status.selfUpdateSupported &&
+                !state.daemonUpgradeRequired &&
+                latest.daemonUrl != null &&
+                latest.daemonSigUrl != null &&
+                latest.sumsUrl != null
             if (latest != null && state.update.appUpdateAvailable) {
                 Button(
                     onClick = viewModel::downloadAndInstallUpdate,
-                    enabled = !state.update.downloading && !state.update.checking,
+                    enabled = !state.update.downloading && !state.update.checking && !state.update.updatingDaemon,
                     modifier = Modifier.fillMaxWidth().heightIn(min = ACTION_HEIGHT),
                 ) {
                     Text(
@@ -1307,7 +1506,7 @@ private fun ControlsSheet(
             } else {
                 FilledTonalButton(
                     onClick = viewModel::checkForUpdates,
-                    enabled = !state.update.checking && !state.update.downloading,
+                    enabled = !state.update.checking && !state.update.downloading && !state.update.updatingDaemon,
                     modifier = Modifier.fillMaxWidth().heightIn(min = ACTION_HEIGHT),
                 ) {
                     Text(
@@ -1320,9 +1519,35 @@ private fun ControlsSheet(
                     )
                 }
             }
-            if (latest != null && state.update.daemonUpdateAvailable) {
+            if (canSelfUpdateDaemon) {
+                Button(
+                    onClick = viewModel::updateDaemon,
+                    enabled = !state.update.updatingDaemon && !state.update.downloading &&
+                        !state.update.checking && !state.busy,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = ACTION_HEIGHT),
+                ) {
+                    Text(
+                        text = if (state.update.updatingDaemon) {
+                            stringResource(R.string.action_updating_daemon)
+                        } else {
+                            stringResource(R.string.action_update_daemon, latest.tag)
+                        },
+                        maxLines = 1,
+                    )
+                }
+            } else if (state.daemonUpgradeRequired) {
                 Text(
-                    text = stringResource(R.string.subtitle_daemon_update_available, latest.tag),
+                    text = stringResource(R.string.subtitle_daemon_upgrade_required),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.error,
+                )
+            } else if (latest != null && state.update.daemonUpdateAvailable) {
+                Text(
+                    text = if (state.mode == DaemonMode.UNIX) {
+                        stringResource(R.string.subtitle_daemon_update_rom, latest.tag)
+                    } else {
+                        stringResource(R.string.subtitle_daemon_update_available, latest.tag)
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.primary,
                 )
@@ -1349,6 +1574,20 @@ private fun ControlsSheet(
         ) {
             if (state.status.pid > 0) {
                 ReadoutRow(stringResource(R.string.label_pid), state.status.pid.toString())
+            }
+            if (state.status.fsckStatus.isNotBlank() && state.status.fsckStatus != "none") {
+                ReadoutRow(stringResource(R.string.label_fsck), state.status.fsckStatus)
+                if (state.status.fsckMessage.isNotBlank()) {
+                    Text(
+                        text = state.status.fsckMessage,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                        ),
+                        color = colors.onSurfaceVariant,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
             ReadoutRow(
                 stringResource(R.string.label_mode),
@@ -1628,6 +1867,118 @@ private fun AgentContextDialog(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ResizeRootfsDialog(
+    state: LinuxState,
+    onDismiss: () -> Unit,
+    onStopContainer: () -> Unit,
+    onConfirmExpand: (Long) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val running = state.status.isRunning
+    val resizeBaseBytes = if (state.status.rootfsImageBytes > 0L) {
+        state.status.rootfsImageBytes
+    } else {
+        state.status.rootfsTotalBytes
+    }
+    val options = remember(resizeBaseBytes, state.status.dataFreeBytes) {
+        computeExpandOptions(resizeBaseBytes, state.status.dataFreeBytes)
+    }
+    var selectedTargetMb by remember(options) {
+        mutableStateOf(options.firstOrNull()?.targetMb)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = colors.surfaceContainerHigh,
+        title = { Text(text = stringResource(R.string.dialog_expand_rootfs)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (running) {
+                    Text(
+                        text = stringResource(R.string.body_expand_stop_required),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                    )
+                } else {
+                    Text(
+                        text = stringResource(
+                            R.string.body_expand_current,
+                            formatBytes(resizeBaseBytes),
+                            formatBytes(state.status.dataFreeBytes),
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                    )
+                    if (options.isEmpty()) {
+                        Text(
+                            text = stringResource(R.string.body_expand_no_space),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.error,
+                        )
+                    } else {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            options.forEach { option ->
+                                FilterChip(
+                                    selected = selectedTargetMb == option.targetMb,
+                                    onClick = { selectedTargetMb = option.targetMb },
+                                    label = {
+                                        Text(
+                                            text = stringResource(R.string.chip_expand_option, option.addGb),
+                                            maxLines = 1,
+                                        )
+                                    },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = colors.primaryContainer,
+                                        selectedLabelColor = colors.onPrimaryContainer,
+                                    ),
+                                )
+                            }
+                        }
+                        selectedTargetMb?.let { target ->
+                            Text(
+                                text = stringResource(
+                                    R.string.body_expand_preview,
+                                    formatBytes(target * 1048576L),
+                                ),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.primary,
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (running) {
+                TextButton(
+                    onClick = onStopContainer,
+                    enabled = !state.busy,
+                ) {
+                    Text(text = stringResource(R.string.action_stop_container), color = colors.error)
+                }
+            } else {
+                TextButton(
+                    onClick = { selectedTargetMb?.let(onConfirmExpand) },
+                    enabled = selectedTargetMb != null && !state.busy,
+                ) {
+                    Text(text = stringResource(R.string.action_expand))
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(text = stringResource(R.string.action_cancel))
+            }
+        },
+    )
+}
+
+private const val RESIZE_RESERVE_BYTES = 512L * 1024L * 1024L
 private val TOP_BAR_HEIGHT = 46.dp
 private val ICON_BUTTON_SIZE = 40.dp
 private val TOGGLE_CHIP_SIZE = 36.dp

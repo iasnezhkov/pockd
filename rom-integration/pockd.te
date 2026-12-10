@@ -1,10 +1,13 @@
 # SPDX-FileCopyrightText: 2026 pockd Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-type pockd, domain;
+type pockd, domain, coredomain;
+type pockd_container, domain;
 type pockd_exec, exec_type, system_file_type, file_type;
 type pockd_socket, file_type;
 type pockd_data_file, file_type, data_file_type, core_data_file_type;
+type pockd_rootfs_file, file_type, data_file_type, core_data_file_type;
+type pockd_rootfs_image_file, file_type, data_file_type, core_data_file_type;
 
 init_daemon_domain(pockd)
 
@@ -35,6 +38,10 @@ allow pockd pockd_data_file:lnk_file create_file_perms;
 allow pockd pockd_data_file:chr_file create_file_perms;
 allow pockd pockd_data_file:blk_file create_file_perms;
 allow pockd pockd_data_file:fifo_file create_file_perms;
+allow pockd pockd_rootfs_file:file { create_file_perms execute execute_no_trans };
+allow pockd pockd_rootfs_file:dir { create_dir_perms mounton };
+allow pockd pockd_rootfs_file:lnk_file create_file_perms;
+allow pockd pockd_rootfs_image_file:file { create_file_perms lock };
 allow pockd system_data_file:dir search;
 
 allow pockd loop_control_device:chr_file rw_file_perms;
@@ -43,9 +50,15 @@ allow pockd block_device:dir search;
 allow pockd device:dir search;
 allow pockd null_device:chr_file rw_file_perms;
 allow pockd zero_device:chr_file rw_file_perms;
+allow pockd full_device:chr_file rw_file_perms;
 allow pockd random_device:chr_file rw_file_perms;
 allow pockd owntty_device:chr_file rw_file_perms;
 allow pockd ptmx_device:chr_file rw_file_perms;
+
+allow pockd fsck_exec:file rx_file_perms;
+allow pockd e2fs_exec:file rx_file_perms;
+allow pockd shell_exec:file rx_file_perms;
+allow pockd toolbox_exec:file rx_file_perms;
 
 allow pockd devpts:filesystem { mount unmount remount };
 allow pockd devpts:dir { search mounton };
@@ -55,10 +68,25 @@ allow pockd tmpfs:dir { create_dir_perms mounton };
 allow pockd tmpfs:chr_file { create setattr getattr ioctl open read write };
 allow pockd tmpfs:lnk_file { create setattr getattr read };
 allow pockd labeledfs:filesystem { mount unmount remount relabelfrom relabelto };
-allow pockd proc:filesystem { mount unmount };
-allow pockd sysfs:filesystem { mount unmount };
+allow pockd proc:filesystem { mount unmount remount };
+allow pockd sysfs:filesystem { mount unmount remount };
 allow pockd proc:dir mounton;
+allow pockd proc:file mounton;
 allow pockd sysfs:dir mounton;
+allow pockd sysfs:file mounton;
+
+allow pockd proc_sysrq:file mounton;
+allow pockd proc_kcore:file mounton;
+allow pockd proc_kmsg:file mounton;
+allow pockd proc_sched:file mounton;
+allow pockd proc_timer:file mounton;
+allow pockd proc_kallsyms:file mounton;
+allow pockd proc_keys:file mounton;
+allow pockd proc_interrupts:file mounton;
+allow pockd proc_filesystems:file mounton;
+allow pockd proc_bus:dir mounton;
+allow pockd proc_net:dir mounton;
+allow pockd proc_security:dir mounton;
 
 allow pockd media_rw_data_file:dir { create_dir_perms mounton };
 allow pockd media_rw_data_file:file create_file_perms;
@@ -75,11 +103,50 @@ allow pockd port_type:udp_socket name_bind;
 get_prop(pockd, net_dns_prop)
 wakelock_use(pockd)
 
+allow pockd pockd_container:process { sigchld sigkill signal getsched setsched };
+allow pockd_container pockd_rootfs_file:dir create_dir_perms;
+allow pockd_container pockd_rootfs_file:file { create_file_perms execute execute_no_trans };
+allow pockd_container pockd_rootfs_file:lnk_file create_file_perms;
+allow pockd_container pockd_rootfs_file:fifo_file create_file_perms;
+allow pockd_container pockd_rootfs_file:sock_file create_file_perms;
+allow pockd_container pockd_data_file:sock_file { write getattr };
+allow pockd_container pockd_data_file:dir search;
+allow pockd_container pockd:unix_stream_socket connectto;
+allow pockd_container self:process { fork sigchld signal setpgid getsched setsched };
+allow pockd_container self:unix_stream_socket create_stream_socket_perms;
+allow pockd_container self:fifo_file rw_file_perms;
+allow pockd_container devpts:chr_file { rw_file_perms getattr };
+allow pockd_container null_device:chr_file rw_file_perms;
+allow pockd_container zero_device:chr_file rw_file_perms;
+allow pockd_container full_device:chr_file rw_file_perms;
+allow pockd_container random_device:chr_file rw_file_perms;
+allow pockd_container media_rw_data_file:dir rw_dir_perms;
+allow pockd_container media_rw_data_file:file create_file_perms;
+allow pockd_container self:tcp_socket create_stream_socket_perms;
+allow pockd_container self:udp_socket create_socket_perms_no_ioctl;
+allow pockd_container node_type:{ tcp_socket udp_socket } node_bind;
+allow pockd_container port_type:tcp_socket { name_bind name_connect };
+allow pockd_container port_type:udp_socket name_bind;
+
 dontaudit pockd self:global_capability_class_set sys_module;
 dontaudit pockd kernel:system module_request;
+dontaudit pockd_container self:global_capability_class_set { sys_admin sys_module };
 
 neverallow { domain -pockd -init } pockd_exec:file execute_no_trans;
+neverallow pockd { pockd_data_file pockd_rootfs_image_file }:file { execute execute_no_trans };
 neverallow pockd { domain -pockd }:process ptrace;
 neverallow pockd *:rawip_socket *;
 neverallow pockd self:global_capability_class_set { sys_rawio sys_module sys_boot sys_time };
 neverallow pockd self:global_capability2_class_set { mac_admin mac_override };
+neverallow pockd_container self:global_capability_class_set *;
+neverallow pockd_container self:global_capability2_class_set *;
+neverallow pockd_container { domain -pockd_container }:process { ptrace transition };
+neverallow pockd_container *:rawip_socket *;
+neverallow pockd_container { loop_device loop_control_device }:blk_file *;
+neverallow pockd_container loop_control_device:chr_file *;
+neverallow pockd_container pockd_data_file:file *;
+neverallow pockd_container pockd_rootfs_image_file:file *;
+neverallow pockd_container pockd_exec:file *;
+neverallow pockd_container { binder_device hwbinder_device vndbinder_device }:chr_file *;
+neverallow pockd_container { proc_kcore proc_kmsg proc_sysrq proc_kallsyms }:file *;
+neverallow pockd_container *:filesystem { mount remount relabelfrom relabelto };

@@ -7,7 +7,9 @@ service pockd /system_ext/bin/pockd --unix /dev/socket/pockd --no-tcp --token-fi
     group system inet media_rw
     socket pockd stream 0660 root system
     seclabel u:r:pockd:s0
-    capabilities SYS_ADMIN SYS_CHROOT CHOWN DAC_OVERRIDE FOWNER FSETID SETGID SETUID SETPCAP MKNOD KILL
+    capabilities SYS_ADMIN SYS_CHROOT CHOWN DAC_OVERRIDE DAC_READ_SEARCH FOWNER FSETID SETGID SETUID SETPCAP MKNOD KILL
+    oom_score_adjust -800
+    shutdown critical
     disabled
 
 on post-fs-data

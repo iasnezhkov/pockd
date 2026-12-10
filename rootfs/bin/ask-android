@@ -9,14 +9,16 @@ import re
 import subprocess
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
 from pockd_bridge import (
     DEFAULT_ASK_TIMEOUT_SECONDS,
     EXIT_OK,
+    EXIT_REJECTED,
     EXIT_USAGE,
     MAX_ASK_TIMEOUT_SECONDS,
     MAX_BODY_LENGTH,
+    MAX_REPLY_LENGTH,
     MAX_TITLE_LENGTH,
     MIN_ASK_TIMEOUT_SECONDS,
     report,
@@ -24,17 +26,36 @@ from pockd_bridge import (
     validate_choices,
     validate_tag,
     validate_text,
+    write_stdout,
 )
 
 TMUX_TARGET_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:@-]{0,63}$")
+TMUX_COMMAND_TIMEOUT_SECONDS = 10
 
 
 def send_to_tmux(target, reply):
+    problem = validate_text(reply, MAX_REPLY_LENGTH, "reply", False)
+    if problem is not None:
+        report("refusing to send unsafe reply to tmux: %s" % problem)
+        return False
     for command in (
         ["tmux", "send-keys", "-t", target, "-l", "--", reply],
         ["tmux", "send-keys", "-t", target, "Enter"],
     ):
-        completed = subprocess.run(command, capture_output=True, text=True, check=False)
+        try:
+            completed = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                timeout=TMUX_COMMAND_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            report("tmux send-keys timed out")
+            return False
+        except OSError as error:
+            report("tmux send-keys failed: %s" % error)
+            return False
         if completed.returncode != 0:
             detail = (completed.stderr or completed.stdout or "").strip()
             report("tmux send-keys failed: %s" % (detail or ("exit %d" % completed.returncode)))
@@ -148,13 +169,16 @@ def main(argv):
     if code != EXIT_OK:
         return code
 
-    reply = str(document.get("reply", ""))
-    if arguments.send_tmux is not None and not send_to_tmux(arguments.send_tmux, reply):
+    raw_reply = document.get("reply")
+    if not isinstance(raw_reply, str):
+        report("bridge replied without a string reply field")
+        return EXIT_REJECTED
+    if arguments.send_tmux is not None and not send_to_tmux(arguments.send_tmux, raw_reply):
         return 1
     if arguments.json:
-        sys.stdout.write(json.dumps(document, ensure_ascii=False, separators=(",", ":")) + "\n")
+        write_stdout(json.dumps(document, ensure_ascii=False, separators=(",", ":")) + "\n")
     else:
-        sys.stdout.write(reply + "\n")
+        write_stdout(raw_reply + "\n")
     return EXIT_OK
 
 

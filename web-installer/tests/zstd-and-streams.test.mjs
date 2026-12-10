@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import test from 'node:test';
 import zlib from 'node:zlib';
 
-import { Sha256Hasher } from '../src/sha256-stream.mjs';
+import { Sha256Hasher, constantTimeEqualHex, hmacSha256Hex } from '../src/sha256-stream.mjs';
 import { streamVerifiedArtifactToSink } from '../src/streams.mjs';
 import { ZstdDecompressStream } from '../src/zstd-stream.mjs';
 
@@ -90,6 +90,21 @@ test('Sha256Hasher matches Node crypto across FIPS boundaries and random buffers
     }
     assert.equal(hasher.digestHex(), sha256Hex(vec));
   }
+
+  const hmacCases = [
+    ['Jefe', 'what do ya want for nothing?'],
+    ['a'.repeat(64), `pockd-server-v1:${'1'.repeat(64)}:${'2'.repeat(64)}`],
+    ['k'.repeat(131), 'oversize key longer than sixty four byte sha256 block'],
+    ['', 'empty key'],
+  ];
+  for (const [key, msg] of hmacCases) {
+    const expected = crypto.createHmac('sha256', key).update(msg).digest('hex');
+    assert.equal(hmacSha256Hex(key, msg), expected);
+  }
+  assert.equal(constantTimeEqualHex('abcd', 'abcd'), true);
+  assert.equal(constantTimeEqualHex('abcd', 'abce'), false);
+  assert.equal(constantTimeEqualHex('abcd', 'abc'), false);
+  assert.equal(constantTimeEqualHex('', ''), false);
 });
 
 test('ZstdDecompressStream decodes embedded real zstd -19 fixtures and rejects corrupt frames', async () => {
@@ -175,7 +190,48 @@ test('streamVerifiedArtifactToSink verifies compressed SHA-256 for gzip and zstd
   });
   assert.equal(resGz.verified, true);
   assert.equal(resGz.sha256, gzSha);
+  assert.equal(resGz.rawSha256, sha256Hex(rawImg));
   assert.equal(Buffer.concat(collectedGz).equals(rawImg), true);
+
+  await assert.rejects(
+    streamVerifiedArtifactToSink({
+      source: {
+        kind: 'local',
+        file: makeBlob('rootfs-debian-arm64.img.gz', gzBytes),
+        filename: 'rootfs-debian-arm64.img.gz',
+        rawBytes: rawImg.length,
+        expectedSha256: gzSha,
+        expectedRawSha256: '0'.repeat(64),
+        compression: 'gzip',
+      },
+      sink: async (readable) => {
+        const reader = readable.getReader();
+        while (!(await reader.read()).done) {
+        }
+      },
+    }),
+    (err) => err.code === 'RAW_SHA256_MISMATCH',
+  );
+
+  await assert.rejects(
+    streamVerifiedArtifactToSink({
+      source: {
+        kind: 'local',
+        file: makeBlob('rootfs-debian-arm64.img.gz', gzBytes),
+        filename: 'rootfs-debian-arm64.img.gz',
+        rawBytes: rawImg.length + 4096,
+        rawBytesEstimated: false,
+        expectedSha256: gzSha,
+        compression: 'gzip',
+      },
+      sink: async (readable) => {
+        const reader = readable.getReader();
+        while (!(await reader.read()).done) {
+        }
+      },
+    }),
+    (err) => err.code === 'SIZE_MISMATCH',
+  );
 
   const zstBytes = Buffer.from(ZSTD_FIXTURES.mixed.zstBase64, 'base64');
   const zstSha = sha256Hex(zstBytes);

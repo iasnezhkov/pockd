@@ -24,6 +24,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.RemoteInput
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -34,6 +35,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import dev.nonbiri.pockd.LinuxApplication
 import dev.nonbiri.pockd.R
+import dev.nonbiri.pockd.protocol.DaemonClient
 import dev.nonbiri.pockd.protocol.DaemonEvent
 import dev.nonbiri.pockd.protocol.DaemonStatus
 import dev.nonbiri.pockd.protocol.EventStreamItem
@@ -41,7 +43,10 @@ import dev.nonbiri.pockd.protocol.ProtocolFrames
 import dev.nonbiri.pockd.ui.MainActivity
 
 class LinuxContainerService : Service() {
-    private val scope = CoroutineScope(SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate)
+    private val exceptionHandler = CoroutineExceptionHandler { _, _ -> }
+    private val scope = CoroutineScope(
+        SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate + exceptionHandler,
+    )
     private lateinit var repository: LinuxRepository
     private lateinit var notifications: NotificationManagerCompat
     private var wakeLock: PowerManager.WakeLock? = null
@@ -82,15 +87,21 @@ class LinuxContainerService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP || !repository.tokenStore.isPaired()) {
+            if (!promoted) {
+                promote()
+            }
+            stopEverything()
+            return START_NOT_STICKY
+        }
         val inForeground = promote()
+        if (!inForeground && intent == null) {
+            stopEverything()
+            return START_NOT_STICKY
+        }
         when (intent?.action) {
             ACTION_TOGGLE_KEEP_AWAKE -> scope.launch {
                 repository.setKeepAwake(!repository.state.value.keepAwake)
-            }
-
-            ACTION_STOP -> {
-                stopEverything()
-                return START_NOT_STICKY
             }
 
             ACTION_REFRESH -> scope.launch { repository.refresh() }
@@ -98,10 +109,6 @@ class LinuxContainerService : Service() {
             ACTION_ASK_CHOICE -> handleAskChoiceIntent(intent)
 
             ACTION_ASK_TEXT_REPLY -> handleAskTextReplyIntent(intent)
-        }
-        if (!repository.tokenStore.isPaired()) {
-            applyWakeLock(false)
-            return START_NOT_STICKY
         }
         ensureEventStream()
         return if (inForeground) START_STICKY else START_NOT_STICKY
@@ -162,7 +169,9 @@ class LinuxContainerService : Service() {
             return
         }
         eventJob = scope.launch {
-            repository.client().eventStream().collect { item -> handleStreamItem(item) }
+            DaemonClient.eventStream(clientProvider = { repository.client() }).collect { item ->
+                handleStreamItem(item)
+            }
         }
     }
 
@@ -179,12 +188,12 @@ class LinuxContainerService : Service() {
                 repository.refresh()
                 val dnsServers = repository.currentAndroidDnsServers()
                 if (dnsServers.isNotEmpty() && repository.state.value.status.isRunning) {
-                    repository.syncDns(dnsServers)
+                    repository.syncDnsBackground(dnsServers)
                 }
             }
 
             is EventStreamItem.Disconnected -> {
-                repository.markReachable(false)
+                repository.markReachable(false, item.upgradeRequired)
                 if (!repository.tokenStore.isPaired()) {
                     cancelEventStream()
                 }
@@ -202,6 +211,12 @@ class LinuxContainerService : Service() {
             is DaemonEvent.Ask -> handleAsk(event)
             is DaemonEvent.AskClosed -> handleAskClosed(event)
             is DaemonEvent.FocusApp -> bringTerminalToFront()
+            is DaemonEvent.Ping -> {
+                if (WakeLockPolicy.desired(repository.state.value)) {
+                    applyWakeLock(true)
+                }
+            }
+
             else -> Unit
         }
     }
@@ -220,27 +235,12 @@ class LinuxContainerService : Service() {
     private fun registerNetworkDnsCallback() {
         val manager = getSystemService(ConnectivityManager::class.java) ?: return
         val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                syncFromNetwork(network)
-            }
-
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
                 val servers = repository.extractDnsAddresses(linkProperties)
                 if (servers.isNotEmpty()) {
                     scope.launch {
                         if (repository.tokenStore.isPaired() && repository.state.value.status.isRunning) {
-                            repository.syncDns(servers)
-                        }
-                    }
-                }
-            }
-
-            private fun syncFromNetwork(network: Network) {
-                val servers = repository.extractDnsAddresses(manager.getLinkProperties(network))
-                if (servers.isNotEmpty()) {
-                    scope.launch {
-                        if (repository.tokenStore.isPaired() && repository.state.value.status.isRunning) {
-                            repository.syncDns(servers)
+                            repository.syncDnsBackground(servers)
                         }
                     }
                 }
@@ -312,6 +312,10 @@ class LinuxContainerService : Service() {
     }
 
     private fun handleAsk(event: DaemonEvent.Ask) {
+        val choices = event.choices.take(ProtocolFrames.MAX_CHOICES)
+        if (!event.allowText && choices.isEmpty()) {
+            return
+        }
         val title = event.title.ifBlank { getString(R.string.app_name) }
         val identifier = nextAlertId()
         askNotificationIds[event.id] = identifier
@@ -325,7 +329,6 @@ class LinuxContainerService : Service() {
             .setAutoCancel(false)
             .setContentIntent(activityPendingIntent())
 
-        val choices = event.choices.take(ProtocolFrames.MAX_CHOICES)
         if (event.allowText) {
             val remoteInputBuilder = RemoteInput.Builder(KEY_TEXT_REPLY)
                 .setLabel(getString(R.string.hint_reply))
@@ -361,22 +364,23 @@ class LinuxContainerService : Service() {
 
     private fun handleAskClosed(event: DaemonEvent.AskClosed) {
         val identifier = askNotificationIds.remove(event.id) ?: return
-        notifications.cancel(identifier)
+        runCatching { notifications.cancel(identifier) }
     }
 
     private fun handleAskChoiceIntent(intent: Intent) {
         val askId = intent.getStringExtra(EXTRA_ASK_ID)?.takeIf { it.isNotEmpty() } ?: return
-        val reply = intent.getStringExtra(EXTRA_ASK_REPLY)?.trim().orEmpty()
-        if (reply.isEmpty()) {
-            return
-        }
+        val reply = normalizeAskReply(intent.getStringExtra(EXTRA_ASK_REPLY).orEmpty()) ?: return
         val identifier = askNotificationIds.remove(askId)
             ?: intent.getIntExtra(EXTRA_NOTIFICATION_ID, -1)
-        if (identifier >= 0) {
-            notifications.cancel(identifier)
-        }
         scope.launch {
-            repository.replyToAsk(askId, reply)
+            val delivered = repository.replyToAsk(askId, reply)
+            if (identifier >= 0) {
+                if (delivered.isSuccess) {
+                    runCatching { notifications.cancel(identifier) }
+                } else {
+                    postAskFailure(identifier, delivered.exceptionOrNull()?.message)
+                }
+            }
         }
     }
 
@@ -386,40 +390,109 @@ class LinuxContainerService : Service() {
             ?.getCharSequence(KEY_TEXT_REPLY)
             ?.toString()
             ?: return
-        val reply = remoteReply.trim()
-        if (reply.isEmpty()) {
-            return
-        }
         val identifier = askNotificationIds.remove(askId)
             ?: intent.getIntExtra(EXTRA_NOTIFICATION_ID, -1)
-        if (identifier >= 0) {
-            val ack = NotificationCompat.Builder(this, CHANNEL_ALERTS)
-                .setSmallIcon(R.drawable.ic_terminal)
-                .setContentTitle(getString(R.string.notification_ask_replied, reply))
-                .setSilent(true)
-                .setOnlyAlertOnce(true)
-                .setAutoCancel(true)
-                .setTimeoutAfter(ASK_REPLY_ACK_TIMEOUT_MS)
-                .setContentIntent(activityPendingIntent())
-                .build()
-            notifications.notifySafely(identifier, ack)
+        val reply = normalizeAskReply(remoteReply)
+        if (reply == null) {
+            if (identifier >= 0) {
+                postAskFailure(identifier, "reply was empty or invalid")
+            }
+            return
         }
         scope.launch {
-            repository.replyToAsk(askId, reply)
+            val delivered = repository.replyToAsk(askId, reply)
+            if (identifier >= 0) {
+                if (delivered.isSuccess) {
+                    val ack = NotificationCompat.Builder(this@LinuxContainerService, CHANNEL_ALERTS)
+                        .setSmallIcon(R.drawable.ic_terminal)
+                        .setContentTitle(getString(R.string.notification_ask_replied, reply))
+                        .setSilent(true)
+                        .setOnlyAlertOnce(true)
+                        .setAutoCancel(true)
+                        .setTimeoutAfter(ASK_REPLY_ACK_TIMEOUT_MS)
+                        .setContentIntent(activityPendingIntent())
+                        .build()
+                    notifications.notifySafely(identifier, ack)
+                } else {
+                    postAskFailure(identifier, delivered.exceptionOrNull()?.message)
+                }
+            }
         }
+    }
+
+    private fun normalizeAskReply(raw: String): String? {
+        val cleaned = raw.replace("\r\n", "\n").replace('\r', '\n').replace('\t', ' ').trim()
+        if (cleaned.isEmpty()) {
+            return null
+        }
+        val filtered = buildString(cleaned.length) {
+            for (ch in cleaned) {
+                val code = ch.code
+                if (ch == '\n' || (code >= 0x20 && code != 0x7F && code !in 0x80..0x9F &&
+                        code !in 0x202A..0x202E && code !in 0x2066..0x2069)
+                ) {
+                    append(ch)
+                }
+            }
+        }.trim()
+        if (filtered.isEmpty()) {
+            return null
+        }
+        val bounded = truncateUtf8(filtered, ProtocolFrames.MAX_REPLY_BYTES)
+        return bounded.takeIf { ProtocolFrames.isValidReply(it) }
+    }
+
+    private fun truncateUtf8(text: String, maxBytes: Int): String {
+        if (text.toByteArray(Charsets.UTF_8).size <= maxBytes) {
+            return text
+        }
+        val out = StringBuilder()
+        var total = 0
+        var offset = 0
+        while (offset < text.length) {
+            val cp = text.codePointAt(offset)
+            val step = Character.charCount(cp)
+            val width = when {
+                cp <= 0x7F -> 1
+                cp <= 0x7FF -> 2
+                cp <= 0xFFFF -> 3
+                else -> 4
+            }
+            if (total + width > maxBytes) {
+                break
+            }
+            out.appendCodePoint(cp)
+            total += width
+            offset += step
+        }
+        return out.toString()
+    }
+
+    private fun postAskFailure(identifier: Int, reason: String?) {
+        val detail = reason?.takeIf { it.isNotBlank() } ?: "Could not deliver reply"
+        val alert = NotificationCompat.Builder(this, CHANNEL_ALERTS)
+            .setSmallIcon(R.drawable.ic_terminal)
+            .setContentTitle(getString(R.string.app_name))
+            .setContentText(detail)
+            .setAutoCancel(true)
+            .setTimeoutAfter(ASK_REPLY_ACK_TIMEOUT_MS * 3)
+            .setContentIntent(activityPendingIntent())
+            .build()
+        notifications.notifySafely(identifier, alert)
     }
 
     private fun clearAskNotifications() {
         val ids = askNotificationIds.values.toList()
         askNotificationIds.clear()
         for (identifier in ids) {
-            notifications.cancel(identifier)
+            runCatching { notifications.cancel(identifier) }
         }
     }
 
     private fun buildStatusNotification(state: LinuxState): Notification {
         val headline = when {
             !state.paired -> getString(R.string.notification_unpaired)
+            state.daemonUpgradeRequired -> getString(R.string.notification_update_daemon)
             !state.reachable -> getString(R.string.notification_offline)
             state.status.state == DaemonStatus.STATE_RUNNING ||
                 state.status.state == DaemonStatus.STATE_HOST_PTY -> getString(R.string.notification_running)
@@ -455,16 +528,17 @@ class LinuxContainerService : Service() {
             .build()
     }
 
-    @Suppress("Wakelock", "WakelockTimeout")
     private fun applyWakeLock(desired: Boolean) {
         if (desired) {
-            if (wakeLock?.isHeld == true) {
+            val existing = wakeLock
+            if (existing != null) {
+                runCatching { existing.acquire(WAKE_LOCK_TIMEOUT_MS) }
                 return
             }
             val manager = getSystemService(PowerManager::class.java) ?: return
             val lock = manager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG)
             lock.setReferenceCounted(false)
-            runCatching { lock.acquire() }
+            runCatching { lock.acquire(WAKE_LOCK_TIMEOUT_MS) }
             wakeLock = lock
             return
         }
@@ -605,6 +679,7 @@ class LinuxContainerService : Service() {
         private const val REQUEST_ASK_BASE = 700000
         private const val REQUEST_ASK_SPAN = 100000
         private const val ASK_REPLY_ACK_TIMEOUT_MS = 1500L
+        private const val WAKE_LOCK_TIMEOUT_MS = 6L * 60L * 60L * 1000L
 
         fun ensureRunning(context: Context) {
             val intent = Intent(context, LinuxContainerService::class.java)

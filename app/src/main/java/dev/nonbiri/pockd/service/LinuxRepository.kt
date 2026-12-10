@@ -9,21 +9,27 @@ import android.net.ConnectivityManager
 import android.net.LinkProperties
 import androidx.core.content.edit
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import dev.nonbiri.pockd.BuildConfig
 import dev.nonbiri.pockd.protocol.DaemonClient
 import dev.nonbiri.pockd.protocol.DaemonEndpoint
 import dev.nonbiri.pockd.protocol.DaemonEvent
 import dev.nonbiri.pockd.protocol.DaemonStatus
+import dev.nonbiri.pockd.protocol.DaemonUpgradeRequiredException
 import dev.nonbiri.pockd.protocol.KeepAwakeAction
+import dev.nonbiri.pockd.protocol.ResizeResult
 import dev.nonbiri.pockd.protocol.SessionInfo
 import dev.nonbiri.pockd.protocol.TokenStore
 
@@ -50,6 +56,8 @@ enum class Feedback {
     SUDO_RESTART_REQUIRED,
     UPDATE_UP_TO_DATE,
     UPDATE_PERMISSION_REQUIRED,
+    DAEMON_UPDATED,
+    ROOTFS_RESIZED,
     FAILED,
 }
 
@@ -58,6 +66,7 @@ data class LinuxState(
     val mode: DaemonMode = DaemonMode.LOOPBACK,
     val endpoint: String = "",
     val reachable: Boolean = false,
+    val daemonUpgradeRequired: Boolean = false,
     val status: DaemonStatus = DaemonStatus.UNKNOWN,
     val sessions: List<SessionInfo> = emptyList(),
     val tabs: List<String> = listOf(PtySessionController.DEFAULT_SESSION),
@@ -86,6 +95,8 @@ class LinuxRepository(context: Context) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val preferences = appContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+    private val busyCounter = AtomicInteger(0)
+    private val updateMutex = Mutex()
 
     val tokenStore: TokenStore = TokenStore(File(appContext.filesDir, TokenStore.FILE_NAME))
 
@@ -194,6 +205,7 @@ class LinuxRepository(context: Context) {
                     mode = mode(),
                     endpoint = active.endpoint.label,
                     reachable = false,
+                    daemonUpgradeRequired = false,
                     status = DaemonStatus.UNKNOWN,
                     sessions = emptyList(),
                     keepAwake = false,
@@ -208,6 +220,7 @@ class LinuxRepository(context: Context) {
             emptyList()
         }
         val parsed = status.getOrDefault(DaemonStatus.UNKNOWN)
+        val upgradeRequired = status.exceptionOrNull() is DaemonUpgradeRequiredException
         stateFlow.update { current ->
             val mergedTabs = if (status.isSuccess && parsed.isRunning) {
                 mergeTabs(current.tabs, sessions.map { it.name }, controller.session.value)
@@ -219,6 +232,7 @@ class LinuxRepository(context: Context) {
                 mode = mode(),
                 endpoint = active.endpoint.label,
                 reachable = status.isSuccess,
+                daemonUpgradeRequired = upgradeRequired,
                 status = parsed,
                 sessions = sessions,
                 tabs = mergedTabs,
@@ -241,20 +255,49 @@ class LinuxRepository(context: Context) {
         val normalized = TokenStore.normalize(token)
             ?: return Result.failure(IllegalArgumentException("token must be 64 hex characters"))
         val verified = withContext(Dispatchers.IO) { client().pingWithToken(normalized) }
-        return verified.onSuccess {
-            tokenStore.store(normalized)
-            refresh(syncService = true)
+        if (verified.isFailure) {
+            return verified
         }
+        val stored = withContext(Dispatchers.IO) {
+            runCatching { tokenStore.store(normalized) }
+        }
+        if (stored.isFailure) {
+            return stored
+        }
+        preferences.edit { remove(KEY_SYNCED_CONTEXT_HASH) }
+        refresh(syncService = true)
+        return Result.success(Unit)
+    }
+
+    suspend fun pairFromBroadcast(token: String): Result<Unit> {
+        val normalized = TokenStore.normalize(token)
+            ?: return Result.failure(IllegalArgumentException("token must be 64 hex characters"))
+        val verified = withContext(Dispatchers.IO) { client().pingWithToken(normalized) }
+        if (verified.isFailure) {
+            return verified
+        }
+        val stored = withContext(Dispatchers.IO) {
+            runCatching { tokenStore.store(normalized) }
+        }
+        if (stored.isFailure) {
+            return stored
+        }
+        preferences.edit { remove(KEY_SYNCED_CONTEXT_HASH) }
+        stateFlow.update { current -> current.copy(paired = true, reachable = true) }
+        scope.launch { refresh(syncService = true) }
+        return Result.success(Unit)
     }
 
     fun forgetToken() {
         tokenStore.clear()
+        preferences.edit { remove(KEY_SYNCED_CONTEXT_HASH) }
         controller.detach()
         LinuxContainerService.stopService(appContext)
         stateFlow.update { current ->
             current.copy(
                 paired = false,
                 reachable = false,
+                daemonUpgradeRequired = false,
                 status = DaemonStatus.UNKNOWN,
                 keepAwake = false,
                 sessions = emptyList(),
@@ -274,6 +317,7 @@ class LinuxRepository(context: Context) {
         controller.detach()
         val outcome = withContext(Dispatchers.IO) { client().stop() }
         outcome.onSuccess {
+            preferences.edit { remove(KEY_SYNCED_CONTEXT_HASH) }
             stateFlow.update { current ->
                 current.copy(tabs = listOf(PtySessionController.DEFAULT_SESSION))
             }
@@ -284,6 +328,11 @@ class LinuxRepository(context: Context) {
     suspend fun syncDns(servers: List<String> = emptyList()): Result<Unit> = guarded {
         val resolved = if (servers.isNotEmpty()) servers else currentAndroidDnsServers()
         withContext(Dispatchers.IO) { client().syncDns(resolved) }
+    }
+
+    suspend fun syncDnsBackground(servers: List<String>): Result<Unit> {
+        val resolved = if (servers.isNotEmpty()) servers else currentAndroidDnsServers()
+        return withContext(Dispatchers.IO) { client().syncDns(resolved) }
     }
 
     fun currentAndroidDnsServers(): List<String> = runCatching {
@@ -325,6 +374,10 @@ class LinuxRepository(context: Context) {
         }
     }
 
+    suspend fun resizeRootfs(targetMb: Long): Result<ResizeResult> = guarded {
+        withContext(Dispatchers.IO) { client().resizeRootfs(targetMb) }
+    }
+
     suspend fun checkForUpdates() {
         val includePre = stateFlow.value.update.includePrereleases
         stateFlow.update { current ->
@@ -339,9 +392,10 @@ class LinuxRepository(context: Context) {
                 val appNewer = release != null &&
                     AppUpdater.compareVersions(release.version, BuildConfig.VERSION_NAME) > 0 &&
                     release.apkUrl != null && release.sumsUrl != null
-                val daemonNewer = release != null &&
-                    daemonVer.isNotEmpty() &&
-                    AppUpdater.compareVersions(release.version, daemonVer) > 0
+                val daemonNewer = release != null && (
+                    (stateFlow.value.daemonUpgradeRequired && release.daemonUrl != null) ||
+                        (daemonVer.isNotEmpty() && AppUpdater.compareVersions(release.version, daemonVer) > 0)
+                    )
                 stateFlow.update { current ->
                     current.copy(
                         update = current.update.copy(
@@ -371,41 +425,160 @@ class LinuxRepository(context: Context) {
     }
 
     suspend fun downloadAndInstallUpdate() {
-        val release = stateFlow.value.update.latestRelease ?: return
-        stateFlow.update { current ->
-            current.copy(update = current.update.copy(downloading = true, message = null))
+        if (!updateMutex.tryLock()) {
+            return
         }
-        val downloaded = withContext(Dispatchers.IO) {
-            runCatching { AppUpdater.downloadVerifiedApk(appContext, release) }
+        try {
+            val release = stateFlow.value.update.latestRelease ?: return
+            stateFlow.update { current ->
+                current.copy(update = current.update.copy(downloading = true, message = null))
+            }
+            val downloaded = withContext(Dispatchers.IO) {
+                runCatching { AppUpdater.downloadVerifiedApk(appContext, release) }
+            }
+            downloaded.fold(
+                onSuccess = { apkFile ->
+                    val outcome = withContext(Dispatchers.Main) {
+                        AppUpdater.installApk(appContext, apkFile)
+                    }
+                    stateFlow.update { current ->
+                        current.copy(
+                            update = current.update.copy(
+                                downloading = false,
+                                message = (outcome as? AppInstallOutcome.Failed)?.reason,
+                            ),
+                        )
+                    }
+                    if (outcome is AppInstallOutcome.PermissionRequested) {
+                        publishFeedback(Feedback.UPDATE_PERMISSION_REQUIRED)
+                    }
+                },
+                onFailure = { error ->
+                    stateFlow.update { current ->
+                        current.copy(
+                            update = current.update.copy(
+                                downloading = false,
+                                message = error.message ?: "Download failed",
+                            ),
+                        )
+                    }
+                },
+            )
+        } finally {
+            updateMutex.unlock()
         }
-        downloaded.fold(
-            onSuccess = { apkFile ->
-                val outcome = withContext(Dispatchers.Main) {
-                    AppUpdater.installApk(appContext, apkFile)
-                }
-                stateFlow.update { current ->
-                    current.copy(
-                        update = current.update.copy(
-                            downloading = false,
-                            message = (outcome as? AppInstallOutcome.Failed)?.reason,
+    }
+
+    fun startDaemonUpdate() {
+        scope.launch { updateDaemon() }
+    }
+
+    suspend fun updateDaemon() {
+        if (!updateMutex.tryLock()) {
+            return
+        }
+        val acquiredBusy = busyCounter.incrementAndGet() == 1
+        if (acquiredBusy) {
+            stateFlow.update { current -> current.copy(busy = true) }
+        }
+        try {
+            val current = stateFlow.value
+            val release = current.update.latestRelease ?: return
+            if (!current.status.selfUpdateSupported) {
+                stateFlow.update { st ->
+                    st.copy(
+                        update = st.update.copy(
+                            message = "In-app daemon update is not supported on this installation",
                         ),
                     )
                 }
-                if (outcome is AppInstallOutcome.PermissionRequested) {
-                    publishFeedback(Feedback.UPDATE_PERMISSION_REQUIRED)
-                }
-            },
-            onFailure = { error ->
-                stateFlow.update { current ->
-                    current.copy(
-                        update = current.update.copy(
-                            downloading = false,
-                            message = error.message ?: "Download failed",
+                return
+            }
+            stateFlow.update { st ->
+                st.copy(update = st.update.copy(updatingDaemon = true, message = null))
+            }
+            val bundle = withContext(Dispatchers.IO) {
+                runCatching { AppUpdater.downloadVerifiedDaemonBundle(appContext, release) }
+            }.getOrElse { error ->
+                stateFlow.update { st ->
+                    st.copy(
+                        update = st.update.copy(
+                            updatingDaemon = false,
+                            message = error.message ?: "Daemon download failed",
                         ),
                     )
                 }
-            },
-        )
+                publishFeedback(Feedback.FAILED, error.message)
+                return
+            }
+            val result = try {
+                withContext(Dispatchers.IO) { client().selfUpdate(bundle.binaryFile, bundle.sigBytes) }
+            } finally {
+                runCatching { bundle.binaryFile.delete() }
+            }
+            result.fold(
+                onSuccess = { outcome ->
+                    controller.detach()
+                    preferences.edit { remove(KEY_SYNCED_CONTEXT_HASH) }
+                    LinuxContainerService.stopService(appContext)
+                    var restored = false
+                    for (attempt in 0 until DAEMON_RESTART_POLL_ATTEMPTS) {
+                        delay(DAEMON_RESTART_POLL_DELAY_MS)
+                        val probe = withContext(Dispatchers.IO) { client().status() }.getOrNull()
+                        if (probe != null && probe.version == outcome.version) {
+                            restored = true
+                            break
+                        }
+                    }
+                    refresh()
+                    val refreshed = stateFlow.value
+                    val verifiedUp = restored || (refreshed.reachable && refreshed.status.version == outcome.version)
+                    val latestVer = refreshed.update.latestRelease?.version
+                    val nowDaemonVer = refreshed.status.version
+                    val stillNeedsDaemon = latestVer != null && nowDaemonVer.isNotEmpty() &&
+                        AppUpdater.compareVersions(latestVer, nowDaemonVer) > 0
+                    stateFlow.update { st ->
+                        st.copy(
+                            tabs = listOf(PtySessionController.DEFAULT_SESSION),
+                            update = st.update.copy(
+                                updatingDaemon = false,
+                                daemonUpdateAvailable = if (verifiedUp) stillNeedsDaemon else st.update.daemonUpdateAvailable,
+                                message = if (verifiedUp) null else "Daemon restarted; waiting for reconnection",
+                            ),
+                        )
+                    }
+                    if (verifiedUp) {
+                        publishFeedback(Feedback.DAEMON_UPDATED, outcome.version)
+                    } else {
+                        publishFeedback(Feedback.FAILED, "daemon did not reconnect within 6s")
+                    }
+                },
+                onFailure = { error ->
+                    refresh()
+                    stateFlow.update { st ->
+                        st.copy(
+                            update = st.update.copy(
+                                updatingDaemon = false,
+                                message = error.message ?: "Daemon update failed",
+                            ),
+                        )
+                    }
+                    publishFeedback(Feedback.FAILED, error.message)
+                },
+            )
+        } finally {
+            stateFlow.update { current ->
+                if (current.update.updatingDaemon) {
+                    current.copy(update = current.update.copy(updatingDaemon = false))
+                } else {
+                    current
+                }
+            }
+            if (busyCounter.decrementAndGet() == 0) {
+                stateFlow.update { current -> current.copy(busy = false) }
+            }
+            updateMutex.unlock()
+        }
     }
 
     suspend fun replyToAsk(id: String, reply: String): Result<Unit> =
@@ -489,6 +662,12 @@ class LinuxRepository(context: Context) {
             }
         }
         val outcome = withContext(Dispatchers.IO) { client().killSession(name) }
+        if (outcome.isFailure) {
+            if (wasActive && stateFlow.value.status.isRunning) {
+                controller.attach(name, controller.currentCols(), controller.currentRows())
+            }
+            return outcome
+        }
         val updatedTabs = if (remaining.isEmpty()) listOf(nextSession) else remaining
         stateFlow.update { current ->
             current.copy(
@@ -549,20 +728,29 @@ class LinuxRepository(context: Context) {
         }
     }
 
-    fun markReachable(reachable: Boolean) {
+    fun markReachable(reachable: Boolean, upgradeRequired: Boolean = false) {
         stateFlow.update { current ->
-            if (current.reachable == reachable) current else current.copy(reachable = reachable)
+            val nextUpgrade = if (reachable) false else upgradeRequired
+            if (current.reachable == reachable && current.daemonUpgradeRequired == nextUpgrade) {
+                current
+            } else {
+                current.copy(reachable = reachable, daemonUpgradeRequired = nextUpgrade)
+            }
         }
     }
 
     private suspend fun <T> guarded(block: suspend () -> Result<T>): Result<T> {
-        stateFlow.update { current -> current.copy(busy = true) }
+        if (busyCounter.incrementAndGet() == 1) {
+            stateFlow.update { current -> current.copy(busy = true) }
+        }
         return try {
             val outcome = block()
             refresh()
             outcome
         } finally {
-            stateFlow.update { current -> current.copy(busy = false) }
+            if (busyCounter.decrementAndGet() == 0) {
+                stateFlow.update { current -> current.copy(busy = false) }
+            }
         }
     }
 
@@ -577,5 +765,7 @@ class LinuxRepository(context: Context) {
         const val KEY_USER_CONTEXT: String = "user_context"
         const val KEY_SYNCED_CONTEXT_HASH: String = "synced_context_hash"
         private const val CLIP_LABEL: String = "terminal"
+        private const val DAEMON_RESTART_POLL_ATTEMPTS: Int = 24
+        private const val DAEMON_RESTART_POLL_DELAY_MS: Long = 250L
     }
 }

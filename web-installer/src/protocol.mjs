@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 pockd Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+import { constantTimeEqualHex, hmacSha256Hex } from './sha256-stream.mjs';
+
 export const DEVICE_PATHS = Object.freeze({
   DAEMON: '/data/local/tmp/pockd',
   TOKEN: '/data/local/tmp/pockd.token',
@@ -14,6 +16,10 @@ export const DEVICE_PATHS = Object.freeze({
   STAGE_APK: '/data/local/tmp/pockd-install.apk',
   STAGE_DAEMON: '/data/local/tmp/pockd-stage-daemon',
   STAGE_ROOTFS_PART: '/data/local/tmp/pockd-stage-rootfs.img.part',
+  STAGE_TOKEN: '/data/local/tmp/pockd-stage-token',
+  ROOT_STAGE_DAEMON: '/data/local/tmp/pockd-state/stage-daemon',
+  ROOT_STAGE_ROOTFS_PART: '/data/local/tmp/pockd-state/stage-rootfs.img.part',
+  ROOT_STAGE_TOKEN: '/data/local/tmp/pockd-state/stage-token',
 });
 
 export const APP_PACKAGE = 'dev.nonbiri.pockd';
@@ -35,7 +41,15 @@ const ALLOWED_ROOTFS_ARGS = Object.freeze(new Set([
 const SAFE_PATH_RE = new RegExp('^/[A-Za-z0-9._/-]+$');
 const HEX_64_RE = /^[0-9a-f]{64}$/;
 const PORT_STR_RE = /^[1-9]\d{0,4}$/;
-const STAGE_PREFIX = '/data/local/tmp/pockd-';
+const MODE_RE = /^0[0-7]{3}$/;
+const OWNER_RE = /^[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+$/;
+const STAGE_PREFIXES = Object.freeze([
+  '/data/local/tmp/pockd-stage-',
+  '/data/local/tmp/pockd-install.apk',
+  `${DEVICE_PATHS.STATE_DIR}/stage-`,
+]);
+const SERVER_PROOF_LABEL = 'pockd-server-v1';
+const CLIENT_PROOF_LABEL = 'pockd-client-v1';
 
 export class ProtocolValidationError extends Error {
   constructor(message, code = 'PROTOCOL_VALIDATION_ERROR') {
@@ -275,9 +289,30 @@ export function parseDeviceStateProbe(text) {
 export function buildPrepareDirsCommand() {
   return [
     `mkdir -p ${DEVICE_PATHS.STATE_DIR} ${DEVICE_PATHS.ROOTFS_DIR} ${DEVICE_PATHS.SHARED_HOST}`,
-    `chmod 0771 ${DEVICE_PATHS.ROOTFS_DIR} >/dev/null 2>&1 || true`,
-    `chmod 0775 ${DEVICE_PATHS.SHARED_HOST} >/dev/null 2>&1 || true`,
-    `chown media_rw:media_rw ${DEVICE_PATHS.SHARED_HOST} >/dev/null 2>&1 || true`,
+    `chown root:root ${DEVICE_PATHS.STATE_DIR}`,
+    `chmod 0700 ${DEVICE_PATHS.STATE_DIR}`,
+    `rm -rf /data/local/tmp/pockd-stage-* ${DEVICE_PATHS.STATE_DIR}/stage-*`,
+    `{ chmod 0771 ${DEVICE_PATHS.ROOTFS_DIR} >/dev/null 2>&1 || true; }`,
+    `{ chmod 0775 ${DEVICE_PATHS.SHARED_HOST} >/dev/null 2>&1 || true; }`,
+    `{ chown media_rw:media_rw ${DEVICE_PATHS.SHARED_HOST} >/dev/null 2>&1 || true; }`,
+  ].join(' && ');
+}
+
+export function buildMoveToRootStageCommand(tmpStagePath, rootStagePath, mode, owner = 'root:root') {
+  const safeSrc = assertRemotePath(tmpStagePath);
+  const safeDst = assertRemotePath(rootStagePath);
+  if (typeof mode !== 'string' || !MODE_RE.test(mode)) {
+    throw new ProtocolValidationError(`Invalid file mode "${String(mode)}"`, 'INVALID_MODE');
+  }
+  if (typeof owner !== 'string' || !OWNER_RE.test(owner)) {
+    throw new ProtocolValidationError(`Invalid file owner "${String(owner)}"`, 'INVALID_OWNER');
+  }
+  const quotedSrc = escapeShellSingleQuoted(safeSrc);
+  const quotedDst = escapeShellSingleQuoted(safeDst);
+  return [
+    `mv -f ${quotedSrc} ${quotedDst}`,
+    `chown ${owner} ${quotedDst}`,
+    `chmod ${mode} ${quotedDst}`,
   ].join(' && ');
 }
 
@@ -289,7 +324,7 @@ export function buildInstallApkCommand(stagedApkPath = DEVICE_PATHS.STAGE_APK) {
 
 export function buildCleanupStagedPathCommand(remotePath) {
   const safePath = assertRemotePath(remotePath);
-  if (!safePath.startsWith(STAGE_PREFIX)) {
+  if (!STAGE_PREFIXES.some((prefix) => safePath.startsWith(prefix))) {
     throw new ProtocolValidationError(
       `Refusing to remove non-staging path "${safePath}"`,
       'UNSAFE_CLEANUP_PATH',
@@ -303,34 +338,106 @@ export function buildWhitelistAppCommand() {
 }
 
 export function buildStopDaemonCommand() {
-  return 'pkill -x pockd >/dev/null 2>&1 || true';
+  return 'pkill -TERM -x pockd >/dev/null 2>&1 || true';
+}
+
+export function buildStopControlPayload(token) {
+  const valid = assertToken(token);
+  return `AUTH ${valid}\nSTOP\n`;
+}
+
+export function buildStopDaemonGracefulCommand() {
+  return [
+    'svc="$(getprop init.svc.pockd 2>/dev/null || true)"',
+    'if [ "$svc" = "running" ] || [ "$svc" = "restarting" ]; then stop pockd >/dev/null 2>&1 || true; fi',
+    'pkill -TERM -x pockd >/dev/null 2>&1 || true',
+    'i=0; while [ "$i" -lt 30 ] && [ -n "$(pidof pockd 2>/dev/null || true)" ]; do sleep 0.5; i=$((i+1)); done',
+    'if [ -n "$(pidof pockd 2>/dev/null || true)" ]; then pkill -9 -x pockd >/dev/null 2>&1 || true; sleep 0.5; fi',
+  ].join('; ');
+}
+
+export function buildCheckRootfsUnmountedCommand() {
+  return [
+    `hit="$(grep -F '${DEVICE_PATHS.ROOTFS_IMAGE}' /proc/mounts /proc/self/mountinfo 2>/dev/null | head -n 1 || true)"`,
+    'if [ -n "$hit" ]; then printf "BUSY=%s\\n" "$hit"; exit 0; fi',
+    `hit="$(grep -F '${DEVICE_PATHS.ROOTFS_EXTRACTED}' /proc/mounts /proc/self/mountinfo 2>/dev/null | head -n 1 || true)"`,
+    'if [ -n "$hit" ]; then printf "BUSY=%s\\n" "$hit"; exit 0; fi',
+    `hit="$(grep -F '${DEVICE_PATHS.STATE_DIR}/root' /proc/mounts /proc/self/mountinfo 2>/dev/null | head -n 1 || true)"`,
+    'if [ -n "$hit" ]; then printf "BUSY=%s\\n" "$hit"; exit 0; fi',
+    `hit="$(grep -F '/data/misc/pockd/state/root' /proc/mounts /proc/self/mountinfo 2>/dev/null | head -n 1 || true)"`,
+    'if [ -n "$hit" ]; then printf "BUSY=%s\\n" "$hit"; exit 0; fi',
+    'for bf in /sys/block/loop*/loop/backing_file; do [ -r "$bf" ] || continue; val="$(cat "$bf" 2>/dev/null || true)"; case "$val" in ' +
+      `*'${DEVICE_PATHS.ROOTFS_IMAGE}'*) printf "BUSY=%s=%s\\n" "$bf" "$val"; exit 0;; esac; done`,
+    'printf "OK\\n"',
+  ].join('; ');
+}
+
+export function parseCheckRootfsUnmountedOutput(text) {
+  for (const rawLine of String(text ?? '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.startsWith('BUSY=')) {
+      return { ok: false, busy: line.slice(5).trim() || 'mounted' };
+    }
+    if (line === 'OK') {
+      return { ok: true, busy: '' };
+    }
+  }
+  return { ok: false, busy: 'unmount verification returned no status' };
+}
+
+export function buildVerifyFileSha256Command(remotePath) {
+  const safePath = assertRemotePath(remotePath);
+  return `sha256sum ${escapeShellSingleQuoted(safePath)} 2>/dev/null | awk '{print $1}'`;
+}
+
+export function parseFileSha256Output(text) {
+  const candidate = String(text ?? '').trim().split(/\s+/)[0]?.toLowerCase() ?? '';
+  return HEX_64_RE.test(candidate) ? candidate : '';
 }
 
 export function buildPromoteDaemonCommand(stagedPath = DEVICE_PATHS.STAGE_DAEMON) {
   const safeStaged = assertRemotePath(stagedPath);
   const quoted = escapeShellSingleQuoted(safeStaged);
   return [
-    'pkill -x pockd >/dev/null 2>&1 || true',
-    'i=0; while [ "$i" -lt 10 ] && [ -n "$(pidof pockd 2>/dev/null || true)" ]; do sleep 0.5; i=$((i+1)); done',
-    'if [ -n "$(pidof pockd 2>/dev/null || true)" ]; then pkill -9 -x pockd >/dev/null 2>&1 || true; sleep 0.5; fi',
-    `mv -f ${quoted} ${DEVICE_PATHS.DAEMON} && chown root:root ${DEVICE_PATHS.DAEMON} && chmod 0700 ${DEVICE_PATHS.DAEMON}`,
-  ].join('; ');
+    `chown root:root ${quoted}`,
+    `chmod 0700 ${quoted}`,
+    `mv -f ${quoted} ${DEVICE_PATHS.DAEMON}`,
+    `{ restorecon ${DEVICE_PATHS.DAEMON} >/dev/null 2>&1 || true; }`,
+  ].join(' && ');
 }
 
 export function buildPromoteRootfsCommand(stagedPath = DEVICE_PATHS.STAGE_ROOTFS_PART) {
   const safeStaged = assertRemotePath(stagedPath);
   const quoted = escapeShellSingleQuoted(safeStaged);
-  return `mv -f ${quoted} ${DEVICE_PATHS.ROOTFS_IMAGE} && chown root:root ${DEVICE_PATHS.ROOTFS_IMAGE} && chmod 0600 ${DEVICE_PATHS.ROOTFS_IMAGE}`;
+  return [
+    `chown root:root ${quoted}`,
+    `chmod 0600 ${quoted}`,
+    `mv -f ${quoted} ${DEVICE_PATHS.ROOTFS_IMAGE}`,
+    `{ restorecon ${DEVICE_PATHS.ROOTFS_IMAGE} >/dev/null 2>&1 || true; }`,
+  ].join(' && ');
+}
+
+export function buildPromoteTokenCommand(stagedPath = DEVICE_PATHS.STAGE_TOKEN) {
+  const safeStaged = assertRemotePath(stagedPath);
+  const quoted = escapeShellSingleQuoted(safeStaged);
+  return [
+    `chown root:root ${quoted}`,
+    `chmod 0600 ${quoted}`,
+    `mv -f ${quoted} ${DEVICE_PATHS.TOKEN}`,
+    `{ restorecon ${DEVICE_PATHS.TOKEN} >/dev/null 2>&1 || true; }`,
+  ].join(' && ');
 }
 
 export function buildWriteTokenCommand(token) {
   const valid = assertToken(token);
+  const tmp = `${DEVICE_PATHS.TOKEN}.tmp`;
   return [
-    `rm -f ${DEVICE_PATHS.TOKEN}`,
     'umask 077',
-    `printf '%s\\n' '${valid}' > ${DEVICE_PATHS.TOKEN}`,
-    `chown root:root ${DEVICE_PATHS.TOKEN}`,
-    `chmod 0600 ${DEVICE_PATHS.TOKEN}`,
+    `printf '%s\\n' '${valid}' > ${tmp}`,
+    `chown root:root ${tmp}`,
+    `chmod 0600 ${tmp}`,
+    `mv -f ${tmp} ${DEVICE_PATHS.TOKEN}`,
+    `{ restorecon ${DEVICE_PATHS.TOKEN} >/dev/null 2>&1 || true; }`,
   ].join(' && ');
 }
 
@@ -421,6 +528,87 @@ export function buildCheckSetsidCommand() {
   return 'command -v setsid >/dev/null 2>&1 && echo YES || echo NO';
 }
 
+export function generateNonceHex(cryptoObj = globalThis.crypto) {
+  return generateBearerTokenHex(cryptoObj);
+}
+
+export function buildAuthChallengeLine(clientNonce) {
+  const valid = assertToken(clientNonce);
+  return `AUTH_CHALLENGE ${valid}\n`;
+}
+
+export function parseAuthChallengeReply(text) {
+  const rawLines = String(text ?? '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (rawLines.length < 1) {
+    return {
+      ok: false,
+      serverNonce: '',
+      serverProof: '',
+      error: 'Empty CHALLENGE reply',
+    };
+  }
+  const line = rawLines[0];
+  const parts = line.split(/\s+/);
+  if (parts.length !== 3 || parts[0] !== 'CHALLENGE') {
+    return {
+      ok: false,
+      serverNonce: '',
+      serverProof: '',
+      error: `Expected CHALLENGE reply, got "${line}"`,
+    };
+  }
+  const serverNonce = parts[1].toLowerCase();
+  const serverProof = parts[2].toLowerCase();
+  if (!HEX_64_RE.test(serverNonce) || !HEX_64_RE.test(serverProof)) {
+    return {
+      ok: false,
+      serverNonce: '',
+      serverProof: '',
+      error: 'Malformed CHALLENGE nonce or proof',
+    };
+  }
+  return {
+    ok: true,
+    serverNonce,
+    serverProof,
+    error: '',
+  };
+}
+
+export function computeServerProofHex(token, clientNonce, serverNonce) {
+  const validToken = assertToken(token);
+  const validClient = assertToken(clientNonce);
+  const validServer = assertToken(serverNonce);
+  return hmacSha256Hex(validToken, `${SERVER_PROOF_LABEL}:${validClient}:${validServer}`);
+}
+
+export function computeClientProofHex(token, clientNonce, serverNonce) {
+  const validToken = assertToken(token);
+  const validClient = assertToken(clientNonce);
+  const validServer = assertToken(serverNonce);
+  return hmacSha256Hex(validToken, `${CLIENT_PROOF_LABEL}:${validClient}:${validServer}`);
+}
+
+export function verifyServerProof(token, clientNonce, serverNonce, serverProof) {
+  if (typeof serverProof !== 'string') {
+    return false;
+  }
+  const normalized = serverProof.trim().toLowerCase();
+  if (!HEX_64_RE.test(normalized)) {
+    return false;
+  }
+  const expected = computeServerProofHex(token, clientNonce, serverNonce);
+  return constantTimeEqualHex(expected, normalized);
+}
+
+export function buildAuthProofLine(clientProof) {
+  const valid = assertToken(clientProof);
+  return `AUTH_PROOF ${valid}\n`;
+}
+
 export function buildControlHandshakePayload(token) {
   const valid = assertToken(token);
   return `AUTH ${valid}\nPING\nSTATUS\n`;
@@ -499,9 +687,11 @@ export function parseControlHandshakeResponse(text) {
   };
 }
 
-export function buildPairBroadcastCommand(token) {
-  const valid = assertToken(token);
-  return `am broadcast -a ${PAIR_ACTION} -n ${PAIR_RECEIVER} --es ${PAIR_EXTRA} ${valid}`;
+export function buildPairBroadcastCommand(token = null) {
+  if (token !== null && token !== undefined) {
+    assertToken(token);
+  }
+  return `am broadcast --include-stopped-packages -a ${PAIR_ACTION} -n ${PAIR_RECEIVER} --es ${PAIR_EXTRA} "$(cat ${DEVICE_PATHS.TOKEN})"`;
 }
 
 export function parsePairBroadcastOutput(output) {

@@ -11,6 +11,7 @@
     <string name="status_host_pty">Host PTY</string>
     <string name="status_unpaired">Unpaired</string>
     <string name="status_offline">Offline</string>
+    <string name="status_update_daemon">Update daemon</string>
 
     <string name="cd_keep_awake">Keep awake</string>
     <string name="cd_quick_keys">Quick keys</string>
@@ -23,6 +24,7 @@
     <string name="cd_voice_input">Voice input</string>
 
     <string name="label_pid">PID</string>
+    <string name="label_fsck">Filesystem check</string>
     <string name="label_mode">Transport</string>
     <string name="label_sessions">Sessions</string>
     <string name="label_preferences">Preferences</string>
@@ -36,14 +38,28 @@
     <string name="label_osc52_clipboard">Terminal clipboard (OSC 52)</string>
     <string name="subtitle_osc52_clipboard">Allow foreground apps in container to copy</string>
     <string name="label_updates">Updates</string>
+    <string name="label_storage">Storage</string>
+    <string name="label_rootfs_usage">Container disk</string>
+    <string name="label_phone_storage_free">Phone storage free</string>
+    <string name="value_rootfs_usage">%1$s / %2$s (%3$s free)</string>
+    <string name="value_rootfs_image_unmeasured">%1$s image (usage measured on start)</string>
+    <string name="warning_rootfs_low_space" formatted="false">Low container disk space (under 10% free).</string>
+    <string name="banner_fsck_repaired_title">Filesystem repaired automatically</string>
+    <string name="banner_fsck_repaired_body">e2fsck fixed filesystem issues after an unexpected power loss.</string>
     <string name="label_versions">Installed</string>
     <string name="value_versions">App v%1$s · Daemon %2$s</string>
     <string name="label_include_prereleases">Include pre-releases</string>
-    <string name="subtitle_daemon_update_available">Daemon update %1$s available via WebUSB or install.sh</string>
+    <string name="subtitle_daemon_update_available">Daemon update %1$s also requires WebUSB or install.sh (keeps rootfs)</string>
+    <string name="subtitle_daemon_update_rom">Daemon %1$s updates with your ROM OTA or installer.</string>
+    <string name="subtitle_daemon_upgrade_required">Installed daemon is older than this app. Update via WebUSB or install.sh (keeps rootfs).</string>
     <string name="action_check_updates">Check GitHub releases</string>
     <string name="action_checking_updates">Checking…</string>
     <string name="action_install_update">Install %1$s</string>
     <string name="action_downloading_update">Verifying &amp; downloading…</string>
+    <string name="action_update_daemon">Update daemon %1$s</string>
+    <string name="action_updating_daemon">Updating daemon…</string>
+    <string name="action_expand_rootfs">Expand rootfs</string>
+    <string name="action_expand">Expand</string>
     <string name="label_font_size">Font size</string>
     <string name="label_agent_context">Agent context</string>
     <string name="context_summary_both">App + custom master prompt</string>
@@ -91,6 +107,12 @@
 
     <string name="dialog_new_session">New session</string>
     <string name="dialog_agent_context">Agent context</string>
+    <string name="dialog_expand_rootfs">Expand rootfs image</string>
+    <string name="body_expand_stop_required">Stop the container before expanding rootfs.img so e2fsck and resize2fs can run safely offline.</string>
+    <string name="body_expand_current">Current size: %1$s · Free on phone: %2$s</string>
+    <string name="body_expand_preview">New size: %1$s (cannot be shrunk later)</string>
+    <string name="body_expand_no_space">Not enough free space on phone storage (512 MB safety reserve required).</string>
+    <string name="chip_expand_option">+%1$d GB</string>
     <string name="hint_session" tools:ignore="TypographyDashes">a-z 0-9 . _ -</string>
     <string name="hint_token">Daemon token (64 hex)</string>
     <string name="hint_reply">Type reply…</string>
@@ -99,6 +121,10 @@
     <string name="empty_unpaired_body">Run the pockd installer or enter the daemon token.</string>
     <string name="empty_offline_title">Daemon offline</string>
     <string name="empty_offline_body">No response on %1$s.</string>
+    <string name="empty_upgrade_daemon_title">Daemon update required</string>
+    <string name="empty_upgrade_daemon_body">Your pockd daemon is older than this app. Update it via WebUSB installer or install.sh (your container files stay intact).</string>
+    <string name="empty_fsck_failed_title">Filesystem check failed</string>
+    <string name="empty_fsck_failed_body">e2fsck could not safely auto-repair rootfs.img. Check /data/local/tmp/pockd.log and repair via adb before starting.</string>
     <string name="empty_stopped_title">Container stopped</string>
     <string name="empty_stopped_body">No background activity or battery drain.</string>
     <string name="empty_detached_title">No active session</string>
@@ -124,6 +150,8 @@
     <string name="feedback_sudo_restart_required">Saved; restart container to apply.</string>
     <string name="feedback_update_up_to_date">Already up to date.</string>
     <string name="feedback_update_permission_required">Allow installing updates, then tap Install again.</string>
+    <string name="feedback_daemon_updated">Daemon updated to v%1$s.</string>
+    <string name="feedback_rootfs_resized">Rootfs expanded to %1$s.</string>
     <string name="feedback_failed">Failed: %1$s</string>
 
     <string name="channel_status_name">Container status</string>
@@ -135,6 +163,7 @@
     <string name="notification_stopped">Linux · Stopped</string>
     <string name="notification_unpaired">Linux · Unpaired</string>
     <string name="notification_offline">Linux · Offline</string>
+    <string name="notification_update_daemon">Linux · Update daemon</string>
     <string name="notification_keep_awake_on">Keep awake ON</string>
     <string name="notification_keep_awake_off">Keep awake off</string>
     <string name="notification_open_url_title">Page ready</string>

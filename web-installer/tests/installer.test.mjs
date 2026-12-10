@@ -13,7 +13,11 @@ import {
   detectRootStrategy,
   runInstallation,
 } from '../src/installer.mjs';
-import { DEVICE_PATHS } from '../src/protocol.mjs';
+import {
+  DEVICE_PATHS,
+  computeClientProofHex,
+  computeServerProofHex,
+} from '../src/protocol.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
@@ -59,6 +63,9 @@ function createMockAdbDevice({
   existingRootfsDir = false,
   daemonRunning = false,
   existingToken = '',
+  rootfsMounted = false,
+  corruptDeviceShaFor = '',
+  spoofServerProof = false,
   pingFailBeforeOk = 0,
   pairBroadcastReply = 'Broadcasting: Intent ...\nBroadcast completed: result=0\n',
   abortAfterSyncChunks = null,
@@ -71,6 +78,9 @@ function createMockAdbDevice({
     rootfsOriginalMarker: existingRootfsImg ? 'EXISTING-OWNER-CONTAINER' : null,
     daemonStarted: daemonRunning,
     daemonStartCmd: '',
+    stopTcpSent: false,
+    authProofSent: false,
+    rawTokenSentOverTcp: false,
     shellLog: [],
     syncLog: [],
     rootServiceCalls: 0,
@@ -143,12 +153,39 @@ function createMockAdbDevice({
           ].join('\n');
           return { stdout: out, stderr: '', output: out, exitCode: 0 };
         }
+        if (inner.includes(`mv -f '${DEVICE_PATHS.STAGE_TOKEN}' ${DEVICE_PATHS.TOKEN}`)) {
+          const staged = state.files.get(DEVICE_PATHS.STAGE_TOKEN);
+          assert.ok(staged, 'Expected staged token file before promote');
+          state.tokenContent = staged.toString('utf8').trim();
+          state.tokenMode = '600';
+          state.files.delete(DEVICE_PATHS.STAGE_TOKEN);
+          return { stdout: '', stderr: '', output: '', exitCode: 0 };
+        }
         if (inner.includes(`> ${DEVICE_PATHS.TOKEN}`)) {
           const match = /printf '%s\\n' '([0-9a-f]{64})'/.exec(inner);
           assert.ok(match, `Could not extract token write from ${inner}`);
           state.tokenContent = match[1];
           state.tokenMode = '600';
           return { stdout: '', stderr: '', output: '', exitCode: 0 };
+        }
+        if (inner.includes('/proc/mounts') && inner.includes('backing_file')) {
+          const out = rootfsMounted ? `BUSY=/dev/block/loop0 ${DEVICE_PATHS.ROOTFS_IMAGE}\n` : 'OK\n';
+          return { stdout: out, stderr: '', output: out, exitCode: 0 };
+        }
+        if (inner.includes('pkill -TERM -x pockd')) {
+          state.daemonStarted = false;
+          return { stdout: '', stderr: '', output: '', exitCode: 0 };
+        }
+        if (inner.startsWith('sha256sum ')) {
+          const match = /sha256sum '([^']+)'/.exec(inner);
+          assert.ok(match, `Could not parse sha256sum path from ${inner}`);
+          const targetPath = match[1];
+          const data = state.files.get(targetPath);
+          if (!data) {
+            return { stdout: '', stderr: 'No such file', output: 'No such file', exitCode: 1 };
+          }
+          const digest = corruptDeviceShaFor === targetPath ? '0'.repeat(64) : sha256Hex(data);
+          return { stdout: `${digest}\n`, stderr: '', output: `${digest}\n`, exitCode: 0 };
         }
         if (inner.startsWith('pm install -r ')) {
           state.files.delete(DEVICE_PATHS.STAGE_APK);
@@ -161,18 +198,32 @@ function createMockAdbDevice({
           }
           return { stdout: '', stderr: '', output: '', exitCode: 0 };
         }
-        if (inner.includes(`mv -f '${DEVICE_PATHS.STAGE_ROOTFS_PART}' ${DEVICE_PATHS.ROOTFS_IMAGE}`)) {
+        if (inner.includes(`mv -f '${DEVICE_PATHS.STAGE_ROOTFS_PART}' '${DEVICE_PATHS.ROOT_STAGE_ROOTFS_PART}'`)) {
           const staged = state.files.get(DEVICE_PATHS.STAGE_ROOTFS_PART);
-          assert.ok(staged, 'Expected staged rootfs .part file before promote');
-          state.files.set(DEVICE_PATHS.ROOTFS_IMAGE, staged);
+          assert.ok(staged, 'Expected tmp staged rootfs .part file before root stage move');
+          state.files.set(DEVICE_PATHS.ROOT_STAGE_ROOTFS_PART, staged);
           state.files.delete(DEVICE_PATHS.STAGE_ROOTFS_PART);
           return { stdout: '', stderr: '', output: '', exitCode: 0 };
         }
-        if (inner.includes(`mv -f '${DEVICE_PATHS.STAGE_DAEMON}' ${DEVICE_PATHS.DAEMON}`)) {
+        if (inner.includes(`mv -f '${DEVICE_PATHS.STAGE_DAEMON}' '${DEVICE_PATHS.ROOT_STAGE_DAEMON}'`)) {
           const staged = state.files.get(DEVICE_PATHS.STAGE_DAEMON);
-          assert.ok(staged, 'Expected staged daemon file before promote');
-          state.files.set(DEVICE_PATHS.DAEMON, staged);
+          assert.ok(staged, 'Expected tmp staged daemon file before root stage move');
+          state.files.set(DEVICE_PATHS.ROOT_STAGE_DAEMON, staged);
           state.files.delete(DEVICE_PATHS.STAGE_DAEMON);
+          return { stdout: '', stderr: '', output: '', exitCode: 0 };
+        }
+        if (inner.includes(`mv -f '${DEVICE_PATHS.ROOT_STAGE_ROOTFS_PART}' ${DEVICE_PATHS.ROOTFS_IMAGE}`)) {
+          const staged = state.files.get(DEVICE_PATHS.ROOT_STAGE_ROOTFS_PART);
+          assert.ok(staged, 'Expected root-staged rootfs .part file before promote');
+          state.files.set(DEVICE_PATHS.ROOTFS_IMAGE, staged);
+          state.files.delete(DEVICE_PATHS.ROOT_STAGE_ROOTFS_PART);
+          return { stdout: '', stderr: '', output: '', exitCode: 0 };
+        }
+        if (inner.includes(`mv -f '${DEVICE_PATHS.ROOT_STAGE_DAEMON}' ${DEVICE_PATHS.DAEMON}`)) {
+          const staged = state.files.get(DEVICE_PATHS.ROOT_STAGE_DAEMON);
+          assert.ok(staged, 'Expected root-staged daemon file before promote');
+          state.files.set(DEVICE_PATHS.DAEMON, staged);
+          state.files.delete(DEVICE_PATHS.ROOT_STAGE_DAEMON);
           return { stdout: '', stderr: '', output: '', exitCode: 0 };
         }
         if (inner.includes('MODE=%s')) {
@@ -233,29 +284,52 @@ function createMockAdbDevice({
         if (state.tcpAttempts <= pingFailBeforeOk) {
           throw new Error('connection refused');
         }
-        let sent = '';
+        const serverNonce = crypto.randomBytes(32).toString('hex');
+        let clientNonce = '';
+        let lastWrite = '';
         return {
           async writeText(text) {
-            sent += text;
+            if (state.tokenContent && text.includes(state.tokenContent)) {
+              state.rawTokenSentOverTcp = true;
+            }
+            lastWrite = text;
           },
           async readUntilLines() {
-            const expectedAuth = `AUTH ${state.tokenContent}\nPING\nSTATUS\n`;
-            if (sent !== expectedAuth) {
+            const chalMatch = /^AUTH_CHALLENGE ([0-9a-f]{64})\n$/.exec(lastWrite);
+            if (chalMatch) {
+              clientNonce = chalMatch[1];
+              const serverProof = spoofServerProof
+                ? '0'.repeat(64)
+                : computeServerProofHex(state.tokenContent, clientNonce, serverNonce);
+              return `CHALLENGE ${serverNonce} ${serverProof}\n`;
+            }
+            if (!clientNonce) {
               return 'ERR unauthorized\n';
             }
-            const isHostPty = state.daemonStartCmd.includes('--host-pty');
-            const distroMatch = /--distro\s+(debian|alpine)/.exec(state.daemonStartCmd);
-            const distro = distroMatch ? distroMatch[1] : 'debian';
-            const statusObj = {
-              state: isHostPty ? 'host-pty' : 'running',
-              distro,
-              rootfs: isHostPty ? '' : DEVICE_PATHS.ROOTFS_IMAGE,
-              keep_awake: false,
-              sessions: [],
-              pid: 8192,
-              uptime_sec: 1,
-            };
-            return `OK\nPONG\nOK ${JSON.stringify(statusObj)}\n`;
+            const expectedClientProof = computeClientProofHex(state.tokenContent, clientNonce, serverNonce);
+            if (lastWrite.startsWith('AUTH_PROOF ')) {
+              state.authProofSent = true;
+            }
+            if (lastWrite === `AUTH_PROOF ${expectedClientProof}\nSTOP\n`) {
+              state.stopTcpSent = true;
+              return 'OK\nOK stopping\n';
+            }
+            if (lastWrite === `AUTH_PROOF ${expectedClientProof}\nPING\nSTATUS\n`) {
+              const isHostPty = state.daemonStartCmd.includes('--host-pty');
+              const distroMatch = /--distro\s+(debian|alpine)/.exec(state.daemonStartCmd);
+              const distro = distroMatch ? distroMatch[1] : 'debian';
+              const statusObj = {
+                state: isHostPty ? 'host-pty' : 'running',
+                distro,
+                rootfs: isHostPty ? '' : DEVICE_PATHS.ROOTFS_IMAGE,
+                keep_awake: false,
+                sessions: [],
+                pid: 8192,
+                uptime_sec: 1,
+              };
+              return `OK\nPONG\nOK ${JSON.stringify(statusObj)}\n`;
+            }
+            return 'ERR unauthorized\n';
           },
           async close() {},
         };
@@ -388,6 +462,8 @@ test('E2E Flow A: adb-root install with root: reconnect, gzip rootfs, retry PING
   assert.equal(adb.state.files.get(DEVICE_PATHS.ROOTFS_IMAGE).equals(rawRootfs), true);
   assert.equal(adb.state.files.get(DEVICE_PATHS.DAEMON).equals(daemonBytes), true);
   assert.equal(adb.state.files.has(DEVICE_PATHS.STAGE_ROOTFS_PART), false);
+  assert.equal(adb.state.files.has(DEVICE_PATHS.ROOT_STAGE_ROOTFS_PART), false);
+  assert.equal(adb.state.rawTokenSentOverTcp, false);
   assert.equal(steps.get('pair'), 'done');
   for (const line of logs) {
     assert.equal(line.includes(res.token), false, 'Bearer token must never appear in diagnostic logs');
@@ -626,7 +702,7 @@ test('E2E Flow G & H: insufficient /data space blocks before upload; skip-app + 
 
   const existingTightAdb = createMockAdbDevice({
     uid: '0',
-    dataFreeKb: 3 * 1024 * 1024,
+    dataFreeKb: 2200 * 1024,
     existingRootfsImg: true,
     existingRootfsBytes: 2 * 1024 * 1024 * 1024,
   });
@@ -650,6 +726,127 @@ test('E2E Flow G & H: insufficient /data space blocks before upload; skip-app + 
     (err) => err.code === 'NO_SPACE',
   );
   assert.equal(existingTightAdb.state.syncLog.length, 0);
+
+  const runningMountedAdb = createMockAdbDevice({
+    uid: '0',
+    existingRootfsImg: true,
+    daemonRunning: true,
+    existingToken: 'b2c3d4e5'.repeat(8),
+    rootfsMounted: true,
+  });
+  await assert.rejects(
+    runInstallation({
+      adb: runningMountedAdb,
+      distro: 'debian',
+      rootfsMode: 'install',
+      skipApp: true,
+      startupDelayMs: 0,
+      verifyRetryDelayMs: 0,
+      artifacts: {
+        daemon: {
+          kind: 'local',
+          file: makeLocalBlob('pockd-arm64', Buffer.from('\x7fELF-daemon')),
+          filename: 'pockd-arm64',
+          rawBytes: 11,
+          compression: 'none',
+        },
+        rootfs: {
+          kind: 'local',
+          file: makeLocalBlob('rootfs-debian-arm64.img', Buffer.from('NEW-ROOTFS')),
+          filename: 'rootfs-debian-arm64.img',
+          rawBytes: 10,
+          compression: 'none',
+        },
+      },
+    }),
+    (err) => err.code === 'ROOTFS_STILL_MOUNTED',
+  );
+  assert.equal(runningMountedAdb.state.stopTcpSent, true);
+  assert.equal(runningMountedAdb.state.files.get(DEVICE_PATHS.ROOTFS_IMAGE).toString('utf8'), 'EXISTING-OWNER-CONTAINER');
+
+  const corruptShaAdb = createMockAdbDevice({
+    uid: '0',
+    existingRootfsImg: true,
+    corruptDeviceShaFor: DEVICE_PATHS.ROOT_STAGE_ROOTFS_PART,
+  });
+  await assert.rejects(
+    runInstallation({
+      adb: corruptShaAdb,
+      distro: 'debian',
+      rootfsMode: 'install',
+      skipApp: true,
+      startupDelayMs: 0,
+      verifyRetryDelayMs: 0,
+      artifacts: {
+        daemon: {
+          kind: 'local',
+          file: makeLocalBlob('pockd-arm64', Buffer.from('\x7fELF-daemon')),
+          filename: 'pockd-arm64',
+          rawBytes: 11,
+          compression: 'none',
+        },
+        rootfs: {
+          kind: 'local',
+          file: makeLocalBlob('rootfs-debian-arm64.img', Buffer.from('NEW-ROOTFS')),
+          filename: 'rootfs-debian-arm64.img',
+          rawBytes: 10,
+          compression: 'none',
+        },
+      },
+    }),
+    (err) => err.code === 'DEVICE_SHA256_MISMATCH',
+  );
+  assert.equal(corruptShaAdb.state.files.has(DEVICE_PATHS.STAGE_ROOTFS_PART), false);
+  assert.equal(corruptShaAdb.state.files.has(DEVICE_PATHS.ROOT_STAGE_ROOTFS_PART), false);
+  assert.equal(corruptShaAdb.state.files.get(DEVICE_PATHS.ROOTFS_IMAGE).toString('utf8'), 'EXISTING-OWNER-CONTAINER');
+
+  const spoofedAdb = createMockAdbDevice({
+    uid: '0',
+    existingRootfsImg: true,
+    daemonRunning: true,
+    existingToken: 'd4e5f607'.repeat(8),
+    spoofServerProof: true,
+  });
+  await assert.rejects(
+    runInstallation({
+      adb: spoofedAdb,
+      distro: 'debian',
+      rootfsMode: 'keep',
+      skipApp: true,
+      skipDaemon: true,
+      startupDelayMs: 0,
+      verifyRetryDelayMs: 0,
+    }),
+    (err) => err.code === 'SERVER_PROOF_MISMATCH',
+  );
+  assert.equal(spoofedAdb.state.authProofSent, false);
+  assert.equal(spoofedAdb.state.rawTokenSentOverTcp, false);
+
+  const conflictAdb = createMockAdbDevice({
+    uid: '0',
+    existingRootfsImg: true,
+    daemonRunning: true,
+    existingToken: 'c3d4e5f6'.repeat(8),
+  });
+  await assert.rejects(
+    runInstallation({
+      adb: conflictAdb,
+      distro: 'debian',
+      rootfsMode: 'install',
+      skipApp: true,
+      noRestart: true,
+      artifacts: {
+        rootfs: {
+          kind: 'local',
+          file: makeLocalBlob('rootfs-debian-arm64.img', Buffer.from('NEW-ROOTFS')),
+          filename: 'rootfs-debian-arm64.img',
+          rawBytes: 10,
+          compression: 'none',
+        },
+      },
+    }),
+    (err) => err.code === 'CONFLICTING_OPTIONS',
+  );
 
   const existingToken = 'a1b2c3d4'.repeat(8);
   const runningAdb = createMockAdbDevice({

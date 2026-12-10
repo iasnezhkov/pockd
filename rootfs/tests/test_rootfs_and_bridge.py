@@ -733,8 +733,9 @@ class ControlProtocolTests(unittest.TestCase):
         self.assertEqual(
             content,
             "nameserver 103.5.140.7\nnameserver 103.5.140.8\nnameserver 9.9.9.9\n"
-            "nameserver 8.8.8.8\noptions timeout:1 attempts:2\n",
+            "options timeout:1 attempts:2\n",
         )
+        self.assertNotIn("8.8.8.8", content)
         self.assertTrue(client.command("SYNC_DNS bogus").startswith("ERR "))
 
     def test_bridge_emit_shares_the_validator(self):
@@ -980,12 +981,51 @@ class RootfsPlanTests(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(directory, "important.txt")))
 
     def test_context_copy_skips_python_caches(self):
-        source = inspect.getsource(build_rootfs_module().prepare_context)
-        self.assertIn("ignore=COPY_IGNORE", source)
-        ignored = build_rootfs_module().COPY_IGNORE(
+        module = build_rootfs_module()
+        ignored = module.COPY_IGNORE(
             BIN_DIR, ["pockd_bridge.py", "__pycache__", "stale.pyc"]
         )
         self.assertEqual(sorted(ignored), ["__pycache__", "stale.pyc"])
+        expected_bins = sorted(
+            os.path.basename(src)
+            for src, _, _ in module.INSTALLED_FILES
+            if src.startswith("bin/")
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            plan = self.plan("--context", directory)
+            module.prepare_context(plan, quiet=True)
+            copied_bin = os.path.join(directory, "bin")
+            self.assertEqual(sorted(os.listdir(copied_bin)), expected_bins)
+            self.assertNotIn("__pycache__", os.listdir(copied_bin))
+
+    def test_ext4_packing_hardening_flags(self):
+        plan = self.plan("--distro", "debian")
+        pack = plan["mkimage_script"]
+        self.assertIn("E2FSPROGS_FAKE_TIME", pack)
+        self.assertIn("-m 1", pack)
+        self.assertIn("-e remount-ro", pack)
+        self.assertIn("^orphan_file", pack)
+        self.assertIn("tune2fs -c 0 -i 0", pack)
+        self.assertIn('chmod 1777 "$STAGE/dev/shm"', pack)
+
+    def test_bridge_hardening_rejects_bad_ports_and_control_chars(self):
+        def run_cli(tool, *args):
+            return subprocess.run(
+                [os.path.join(BIN_DIR, tool), *args],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+
+        res_port = run_cli("open-url", "--socket", "/nonexistent", "http://127.0.0.1:99999/")
+        self.assertEqual(res_port.returncode, EXIT_USAGE)
+        res_v6 = run_cli("open-url", "--socket", "/nonexistent", "http://[::1/")
+        self.assertEqual(res_v6.returncode, EXIT_USAGE)
+        res_wt = run_cli("open-url", "--socket", "/nonexistent", "--watch-port", "8080", "--watch-timeout", "9999")
+        self.assertEqual(res_wt.returncode, EXIT_USAGE)
+        res_bidi = run_cli("notify-android", "--socket", "/nonexistent", "hi\u202eevil")
+        self.assertEqual(res_bidi.returncode, EXIT_USAGE)
 
     def test_dry_run_creates_nothing(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1122,8 +1162,11 @@ class InstallScriptTests(unittest.TestCase):
             ["--root-method", "bogus"],
             ["--repo", "badrepo"],
             ["--version", "../evil"],
+            ["--version", ".."],
+            ["--version", "."],
             ["--rootfs-img", "a.img", "--rootfs-dir", "bdir"],
             ["--no-rootfs", "--rootfs-img", "a.img"],
+            ["--no-rootfs", "--replace-rootfs"],
             ["--unknown-flag"],
         ]:
             with self.subTest(arguments=arguments):
@@ -1137,6 +1180,218 @@ class InstallScriptTests(unittest.TestCase):
             stripped = line.strip()
             if stripped.startswith(("run_root ", "device ")):
                 self.assertNotIn("am start", stripped)
+
+    def test_mock_adb_decompress_gz_and_safety_gates(self):
+        import gzip
+        import hashlib
+        import hmac
+        import secrets
+        import stat
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = os.path.join(tmp, "bin")
+            device_fs = os.path.join(tmp, "device")
+            os.makedirs(fake_bin)
+            os.makedirs(device_fs)
+
+            raw_rootfs = b"POCKD-EXT4-MOCK" * 128
+            gz_path = os.path.join(tmp, "rootfs-debian-arm64.img.gz")
+            with gzip.open(gz_path, "wb") as gz:
+                gz.write(raw_rootfs)
+            daemon_path = os.path.join(tmp, "pockd-arm64")
+            with open(daemon_path, "wb") as fh:
+                fh.write(b"\x7fELF-MOCK-DAEMON")
+            os.chmod(daemon_path, 0o755)
+
+            tcp_trace = {"raw_token_seen": False, "mutual_ok": False}
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(4)
+            srv_port = srv.getsockname()[1]
+            stop_srv = threading.Event()
+
+            def serve_control():
+                srv.settimeout(0.2)
+                while not stop_srv.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    with conn:
+                        conn.settimeout(2)
+                        tok_path = os.path.join(device_fs, "token")
+                        expected = ""
+                        if os.path.isfile(tok_path):
+                            with open(tok_path, "r", encoding="utf-8") as tf:
+                                expected = tf.read().strip()
+                        first = conn.recv(4096).decode("utf-8", "replace")
+                        if expected and expected in first:
+                            tcp_trace["raw_token_seen"] = True
+                        parts = first.strip().split()
+                        if len(parts) == 2 and parts[0] == "AUTH_CHALLENGE":
+                            client_nonce = parts[1].lower()
+                            server_nonce = secrets.token_hex(32)
+                            server_proof = hmac.new(
+                                expected.encode("ascii"),
+                                f"pockd-server-v1:{client_nonce}:{server_nonce}".encode("ascii"),
+                                hashlib.sha256,
+                            ).hexdigest()
+                            conn.sendall(f"CHALLENGE {server_nonce} {server_proof}\n".encode("utf-8"))
+                            second = conn.recv(4096).decode("utf-8", "replace")
+                            if expected and expected in second:
+                                tcp_trace["raw_token_seen"] = True
+                            expected_client = hmac.new(
+                                expected.encode("ascii"),
+                                f"pockd-client-v1:{client_nonce}:{server_nonce}".encode("ascii"),
+                                hashlib.sha256,
+                            ).hexdigest()
+                            if second.startswith(f"AUTH_PROOF {expected_client}\nPING\nSTATUS\n"):
+                                tcp_trace["mutual_ok"] = True
+                                conn.sendall(b'OK\nPONG\nOK {"state":"running","distro":"debian","pid":42}\n')
+                                continue
+                        conn.sendall(b"ERR unauthorized\n")
+
+            thread = threading.Thread(target=serve_control, daemon=True)
+            thread.start()
+            self.addCleanup(lambda: (stop_srv.set(), srv.close()))
+
+            log_path = os.path.join(tmp, "adb.log")
+            mock_adb = os.path.join(fake_bin, "adb")
+            with open(mock_adb, "w", encoding="utf-8") as fh:
+                fh.write(
+                    f"""#!/usr/bin/env python3
+import hashlib, os, re, shutil, sys
+
+LOG = {log_path!r}
+DEV = {device_fs!r}
+SRV_PORT = {srv_port}
+
+args = sys.argv[1:]
+with open(LOG, "a", encoding="utf-8") as lf:
+    lf.write(" ".join(args) + "\\n")
+
+if args[0] == "get-state":
+    print("device")
+    sys.exit(0)
+if args[0] == "forward":
+    if args[1] == "--remove":
+        sys.exit(0)
+    print(SRV_PORT)
+    sys.exit(0)
+if args[0] == "push":
+    src, dst = args[1], args[2]
+    local_dst = os.path.join(DEV, os.path.basename(dst))
+    shutil.copyfile(src, local_dst)
+    sys.exit(0)
+if args[0] == "shell":
+    cmd = " ".join(args[1:])
+    if "getprop ro.product.cpu.abi" in cmd:
+        print("arm64-v8a")
+        sys.exit(0)
+    if cmd.strip() == "id -u":
+        print("0")
+        sys.exit(0)
+    if cmd.strip() == "df -k /data":
+        print("Filesystem 1K-blocks Used Available Use% Mounted on")
+        print("/dev/block/dm-0 60000000 10000000 50000000 17% /data")
+        sys.exit(0)
+    if "[ -f /data/misc/pockd/rootfs.img ]" in cmd:
+        sys.exit(0 if os.path.isfile(os.path.join(DEV, "rootfs.img")) else 1)
+    if "[ -d /data/misc/pockd/root ]" in cmd:
+        sys.exit(1)
+    if "pidof pockd" in cmd:
+        sys.exit(0)
+    if "sha256sum" in cmd:
+        m = re.search(r"sha256sum '([^']+)'", cmd)
+        p = os.path.join(DEV, os.path.basename(m.group(1)))
+        with open(p, "rb") as f:
+            print(hashlib.sha256(f.read()).hexdigest())
+        sys.exit(0)
+    if "mv -f '/data/local/tmp/pockd-stage-" in cmd or "mv -f '/data/local/tmp/pockd-state/stage-" in cmd:
+        m = re.search(r"mv -f '([^']+)' '([^']+)'", cmd)
+        shutil.move(os.path.join(DEV, os.path.basename(m.group(1))), os.path.join(DEV, os.path.basename(m.group(2))))
+        sys.exit(0)
+    if "umask 077; cat >" in cmd:
+        tok = sys.stdin.read().strip()
+        with open(os.path.join(DEV, "token"), "w", encoding="utf-8") as f:
+            f.write(tok + "\\n")
+        sys.exit(0)
+    if "stat -c %a /data/local/tmp/pockd.token" in cmd:
+        print("600")
+        sys.exit(0)
+    if "cat /data/local/tmp/pockd.token" in cmd and "am broadcast" not in cmd:
+        with open(os.path.join(DEV, "token"), "r", encoding="utf-8") as f:
+            print(f.read().strip())
+        sys.exit(0)
+    if "am broadcast" in cmd:
+        print("Broadcast completed: result=0")
+        sys.exit(0)
+    sys.exit(0)
+sys.exit(0)
+"""
+                )
+            os.chmod(mock_adb, stat.S_IRWXU)
+
+            env = os.environ.copy()
+            env["PATH"] = fake_bin + os.pathsep + env.get("PATH", "")
+            bash_bin = "/bin/bash" if os.path.isfile("/bin/bash") else "bash"
+            result = subprocess.run(
+                [
+                    bash_bin,
+                    INSTALL_SCRIPT,
+                    "--skip-app",
+                    "--daemon",
+                    daemon_path,
+                    "--rootfs-img",
+                    gz_path,
+                    "--root-method",
+                    "adb-root",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, EXIT_OK, result.stdout + result.stderr)
+            self.assertTrue(tcp_trace["mutual_ok"])
+            self.assertFalse(tcp_trace["raw_token_seen"])
+            with open(os.path.join(device_fs, "rootfs.img"), "rb") as fh:
+                self.assertEqual(fh.read(), raw_rootfs)
+            with open(os.path.join(device_fs, "token"), "r", encoding="utf-8") as fh:
+                tok = fh.read().strip()
+            with open(log_path, "r", encoding="utf-8") as fh:
+                adb_log = fh.read()
+            self.assertNotIn(tok, adb_log)
+            self.assertIn("$(cat /data/local/tmp/pockd.token)", adb_log)
+            self.assertIn("--include-stopped-packages", adb_log)
+            self.assertIn("chmod 0700 /data/local/tmp/pockd-state", adb_log)
+
+    def test_run_root_single_quote_escaping_bash32_compatible(self):
+        bash_bin = "/bin/bash" if os.path.isfile("/bin/bash") else "bash"
+        snippet = """
+set -euo pipefail
+ACTIVE_ROOT="su-dash-c"
+device() { printf '%s\\n' "$*"; }
+eval "$(sed -n '/^run_root() {/,/^}/p' "$1")"
+run_root "awk '{print \\$1}' '/data/local/tmp/pockd-state/stage-a'"
+"""
+        result = subprocess.run(
+            [bash_bin, "-c", snippet, "_", INSTALL_SCRIPT],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, EXIT_OK, result.stderr)
+        self.assertEqual(
+            result.stdout.strip(),
+            "shell su -c 'awk '\\''{print $1}'\\'' '\\''/data/local/tmp/pockd-state/stage-a'\\'''",
+        )
 
 
 if __name__ == "__main__":

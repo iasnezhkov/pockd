@@ -29,13 +29,29 @@
 #include "BridgeValidator.h"
 #include "ContainerRuntime.h"
 #include "DnsSync.h"
+#include "Ed25519.h"
 #include "MountPlan.h"
 #include "Protocol.h"
+#include "SelfUpdate.h"
 #include "TokenAuth.h"
+
+#ifdef __linux__
+#include <sys/syscall.h>
+
+extern char** environ;
+
+#ifndef AT_EMPTY_PATH
+#define AT_EMPTY_PATH 0x1000
+#endif
+#endif
 
 namespace pockd {
 
-inline constexpr const char* kDaemonVersion = "0.1.0";
+#ifndef POCKD_DAEMON_VERSION
+#define POCKD_DAEMON_VERSION "0.2.0-rc1"
+#endif
+
+inline constexpr const char* kDaemonVersion = POCKD_DAEMON_VERSION;
 inline constexpr int kDefaultTcpPort = 47351;
 inline constexpr std::size_t kMaxEventQueue = 512;
 inline constexpr int kSubscriberHeartbeatSeconds = 15;
@@ -44,60 +60,51 @@ inline constexpr int kAuthTimeoutMilliseconds = 5000;
 inline constexpr std::size_t kPtyChunkSize = 32768;
 inline constexpr std::size_t kMaxClients = 32;
 inline constexpr std::size_t kMaxUnauthClients = 8;
+inline constexpr std::size_t kMaxBridgeClients = 16;
 inline constexpr std::size_t kMaxPendingAsks = 16;
 inline constexpr int kPtyWriteTimeoutMilliseconds = 5000;
 inline constexpr int kClientWriteTimeoutMilliseconds = 5000;
+inline constexpr int kBridgeIdleTimeoutMilliseconds = 30000;
+inline constexpr std::size_t kPtyWriteQueueLimit = 2u * 1024u * 1024u;
 inline constexpr std::int64_t kFocusAppMinIntervalMs = 3000;
 inline constexpr std::int64_t kSessionsCacheMs = 2000;
+inline constexpr int kFocusLaunchBudgetMilliseconds = 5000;
+inline constexpr int kFocusShutdownGraceMilliseconds = 1000;
+inline constexpr int kUpdateRejectDrainMilliseconds = 250;
+inline constexpr std::size_t kUpdateRejectDrainBytes = 256u * 1024u;
 
-inline std::int64_t monotonicMilliseconds() {
-  struct timespec now {};
-#ifdef CLOCK_MONOTONIC
-  ::clock_gettime(CLOCK_MONOTONIC, &now);
-#else
-  ::clock_gettime(CLOCK_REALTIME, &now);
-#endif
-  return static_cast<std::int64_t>(now.tv_sec) * 1000 + now.tv_nsec / 1000000;
-}
+inline std::int64_t monotonicMilliseconds() { return monotonicMillisecondsNow(); }
 
-inline bool writeAllFdTimed(int fd, std::string_view data, int timeoutMilliseconds) {
-  std::size_t written = 0;
-  const std::int64_t deadline = monotonicMilliseconds() + timeoutMilliseconds;
-  while (written < data.size()) {
-    const ssize_t chunk = ::write(fd, data.data() + written, data.size() - written);
-    if (chunk > 0) {
-      written += static_cast<std::size_t>(chunk);
-      continue;
+class TokenBucket {
+ public:
+  TokenBucket(double burst, double refillPerSecond)
+      : capacity_(burst), available_(burst), refillPerSecond_(refillPerSecond) {}
+
+  bool tryConsume(std::int64_t nowMilliseconds) {
+    if (lastRefillMs_ == 0) {
+      lastRefillMs_ = nowMilliseconds;
     }
-    if (chunk == 0) {
-      return false;
-    }
-    if (errno == EINTR) {
-      continue;
-    }
-    if (errno != EAGAIN && errno != EWOULDBLOCK) {
-      return false;
-    }
-    const std::int64_t remaining = deadline - monotonicMilliseconds();
-    if (remaining <= 0) {
-      return false;
-    }
-    struct pollfd entry {};
-    entry.fd = fd;
-    entry.events = POLLOUT;
-    const int ready = ::poll(&entry, 1, static_cast<int>(remaining));
-    if (ready < 0) {
-      if (errno == EINTR) {
-        continue;
+    const std::int64_t elapsed = nowMilliseconds - lastRefillMs_;
+    if (elapsed > 0) {
+      available_ += (static_cast<double>(elapsed) / 1000.0) * refillPerSecond_;
+      if (available_ > capacity_) {
+        available_ = capacity_;
       }
+      lastRefillMs_ = nowMilliseconds;
+    }
+    if (available_ < 1.0) {
       return false;
     }
-    if (ready == 0 || (entry.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
-      return false;
-    }
+    available_ -= 1.0;
+    return true;
   }
-  return true;
-}
+
+ private:
+  double capacity_;
+  double available_;
+  double refillPerSecond_;
+  std::int64_t lastRefillMs_ = 0;
+};
 
 class EventBus {
  public:
@@ -144,17 +151,17 @@ class EventBus {
     }
 
     std::vector<std::string> drain() {
+      if (wakeRead_ >= 0) {
+        char scratch[64];
+        while (::read(wakeRead_, scratch, sizeof(scratch)) > 0) {
+        }
+      }
       std::vector<std::string> lines;
       {
         std::lock_guard<std::mutex> guard(mutex_);
         while (!queue_.empty()) {
           lines.push_back(std::move(queue_.front()));
           queue_.pop_front();
-        }
-      }
-      if (wakeRead_ >= 0) {
-        char scratch[64];
-        while (::read(wakeRead_, scratch, sizeof(scratch)) > 0) {
         }
       }
       return lines;
@@ -218,9 +225,14 @@ struct ServerConfig {
   std::string tokenFilePath;
   bool strictTokenMode = true;
   std::string bridgeSocketPath;
+  std::string lockFilePath;
+  std::string stateDir;
+  std::string updatePublicKeyHex = kReleaseUpdatePubKeyHex;
+  std::vector<std::string> originalArgs;
   bool autoStart = false;
   int authTimeoutMilliseconds = kAuthTimeoutMilliseconds;
   std::size_t maxClients = kMaxClients;
+  std::size_t maxBridgeClients = kMaxBridgeClients;
   RuntimeConfig runtime;
 };
 
@@ -239,7 +251,10 @@ class Daemon {
     phase_.store(config_.runtime.hostPtyMode ? DaemonPhase::kHostPty : DaemonPhase::kStopped);
   }
 
-  ~Daemon() { shutdown(); }
+  ~Daemon() {
+    shutdown();
+    closeVerifiedExeFd();
+  }
 
   Daemon(const Daemon&) = delete;
   Daemon& operator=(const Daemon&) = delete;
@@ -249,6 +264,17 @@ class Daemon {
       error = "a token file is required";
       return false;
     }
+    if (!SelfUpdate::decodeHexLower(config_.updatePublicKeyHex, updatePublicKey_,
+                                    sizeof(updatePublicKey_)) ||
+        !ed25519IsAcceptablePublicKey(updatePublicKey_)) {
+      error = "the daemon update public key is not a valid Ed25519 key";
+      return false;
+    }
+    selfExePath_ = SelfUpdate::resolveSelfExePath();
+    if (!config_.lockFilePath.empty() && !acquireSingletonLock(error)) {
+      return false;
+    }
+    SelfUpdate::pruneStaleStageFiles(config_.stateDir);
     const TokenAuth::LoadResult loaded =
         TokenAuth::loadFromFile(config_.tokenFilePath, config_.strictTokenMode);
     if (!loaded.ok) {
@@ -267,14 +293,22 @@ class Daemon {
     setNonBlocking(stopPipe_[0]);
     setNonBlocking(stopPipe_[1]);
     stopWriteFd_.store(stopPipe_[1]);
+    setSignalStopFd(stopPipe_[1]);
 
+    if (!config_.bridgeSocketPath.empty() && !bindBridge(error)) {
+      return false;
+    }
+    if (config_.autoStart) {
+      std::string startError;
+      if (!startContainer(startError)) {
+        error = startError;
+        return false;
+      }
+    }
     if (config_.enableTcp && !bindTcp(error)) {
       return false;
     }
     if (config_.enableUnix && !bindUnix(config_.unixPath, unixFd_, error)) {
-      return false;
-    }
-    if (!config_.bridgeSocketPath.empty() && !bindBridge(error)) {
       return false;
     }
     if (!config_.portFilePath.empty() && tcpFd_ >= 0) {
@@ -283,13 +317,7 @@ class Daemon {
         error = "cannot write port file " + config_.portFilePath;
         return false;
       }
-    }
-    if (config_.autoStart) {
-      std::string startError;
-      if (!startContainer(startError)) {
-        error = startError;
-        return false;
-      }
+      portFileWritten_ = true;
     }
     return true;
   }
@@ -373,6 +401,9 @@ class Daemon {
       reapThreads();
     }
     shutdown();
+    if (!pendingReexecPath_.empty()) {
+      return performReexec();
+    }
     return 0;
   }
 
@@ -384,21 +415,24 @@ class Daemon {
     closeListener(tcpFd_);
     closeListener(unixFd_);
     closeListener(bridgeFd_);
-    if (!config_.unixPath.empty() && !unixInherited_) {
+    if (unixBound_ && !config_.unixPath.empty() && !unixInherited_) {
       ::unlink(config_.unixPath.c_str());
     }
-    if (!config_.bridgeSocketPath.empty() && !bridgeInherited_) {
+    if (bridgeBound_ && !config_.bridgeSocketPath.empty() && !bridgeInherited_) {
       ::unlink(config_.bridgeSocketPath.c_str());
     }
-    if (!config_.portFilePath.empty()) {
+    if (portFileWritten_ && !config_.portFilePath.empty()) {
       ::unlink(config_.portFilePath.c_str());
     }
+    unixBound_ = false;
+    bridgeBound_ = false;
+    portFileWritten_ = false;
     cancelAllPendingAsks("cancelled");
     shutdownClients();
     joinThreads();
     {
       std::lock_guard<std::mutex> guard(runtimeMutex_);
-      runtime_.stop();
+      runtime_.stop(kUrgentStopGraceMilliseconds);
     }
     if (stopPipe_[0] >= 0) {
       ::close(stopPipe_[0]);
@@ -406,9 +440,12 @@ class Daemon {
     }
     if (stopPipe_[1] >= 0) {
       stopWriteFd_.store(-1);
+      clearSignalStopFd();
       ::close(stopPipe_[1]);
       stopPipe_[1] = -1;
     }
+    awaitFocusHelper();
+    releaseSingletonLock();
   }
 
   std::string statusJson() {
@@ -421,21 +458,36 @@ class Daemon {
     unsigned int containerUid = kDefaultContainerUid;
     std::vector<std::string> liveSessions;
     bool hasLiveSessions = false;
+    std::string fsckStatus = "none";
+    std::string fsckMessage;
+    ContainerRuntime::RootfsUsage usage;
+    bool directIo = false;
+    bool pidNamespace = false;
+    bool ipcNamespace = false;
+    bool utsNamespace = false;
+    bool hidepid = false;
     const std::int64_t nowMs = monotonicMilliseconds();
     {
       std::lock_guard<std::mutex> guard(runtimeMutex_);
-      const std::time_t started = runtime_.startedAt();
-      if (started > 0) {
-        const std::time_t now = std::time(nullptr);
-        uptime = now > started ? static_cast<std::int64_t>(now - started) : 0;
+      const bool isRunning = refreshRuntimeState();
+      const std::int64_t startedMs = runtime_.startedAtMonotonic();
+      if (startedMs > 0) {
+        uptime = nowMs > startedMs ? (nowMs - startedMs) / 1000 : 0;
       }
-      const bool isRunning = runtime_.running();
       pid = isRunning ? runtime_.containerPid() : 0;
       rootfs = runtime_.config().mount.rootfsPath;
       allowSudoConfigured = runtime_.allowSudo();
       activeAllowSudo = runtime_.activeAllowSudo();
       usedPivotRoot = runtime_.usedPivotRoot();
       containerUid = runtime_.config().containerUid;
+      fsckStatus = fsckStatusName(runtime_.fsckStatus());
+      fsckMessage = runtime_.fsckMessage();
+      usage = runtime_.rootfsUsage();
+      directIo = runtime_.directIoActive();
+      pidNamespace = runtime_.pidNamespaceActive();
+      ipcNamespace = runtime_.ipcNamespaceActive();
+      utsNamespace = runtime_.utsNamespaceActive();
+      hidepid = runtime_.hidepidActive();
       if (!config_.runtime.hostPtyMode && isRunning &&
           (nowMs - lastSessionsPollMs_ >= kSessionsCacheMs || lastSessionsPollMs_ == 0)) {
         hasLiveSessions = runtime_.listLiveSessions(liveSessions);
@@ -476,6 +528,32 @@ class Daemon {
     out.append(jsonBool(activeAllowSudo));
     out.append(",\"pivot_root\":");
     out.append(jsonBool(usedPivotRoot));
+    out.append(",\"pid_ns\":");
+    out.append(jsonBool(pidNamespace));
+    out.append(",\"ipc_ns\":");
+    out.append(jsonBool(ipcNamespace));
+    out.append(",\"uts_ns\":");
+    out.append(jsonBool(utsNamespace));
+    out.append(",\"hidepid\":");
+    out.append(jsonBool(hidepid));
+    out.append(",\"direct_io\":");
+    out.append(jsonBool(directIo));
+    out.append(",\"fsck_status\":");
+    out.append(jsonQuote(fsckStatus));
+    out.append(",\"fsck_message\":");
+    out.append(jsonQuote(fsckMessage));
+    out.append(",\"rootfs_total_bytes\":");
+    out.append(jsonNumber(usage.totalBytes));
+    out.append(",\"rootfs_used_bytes\":");
+    out.append(jsonNumber(usage.usedBytes));
+    out.append(",\"rootfs_free_bytes\":");
+    out.append(jsonNumber(usage.freeBytes));
+    out.append(",\"rootfs_image_bytes\":");
+    out.append(jsonNumber(usage.imageBytes));
+    out.append(",\"data_free_bytes\":");
+    out.append(jsonNumber(usage.dataFreeBytes));
+    out.append(",\"self_update_supported\":");
+    out.append(jsonBool(SelfUpdate::supported(config_.stateDir, selfExePath_)));
     out.append(",\"uid\":");
     out.append(jsonNumber(static_cast<std::int64_t>(containerUid)));
     out.append(",\"sessions\":");
@@ -493,7 +571,7 @@ class Daemon {
     bool hasLiveSessions = false;
     {
       std::lock_guard<std::mutex> guard(runtimeMutex_);
-      if (!config_.runtime.hostPtyMode && runtime_.running()) {
+      if (refreshRuntimeState() && !config_.runtime.hostPtyMode) {
         hasLiveSessions = runtime_.listLiveSessions(liveSessions);
       }
     }
@@ -602,6 +680,23 @@ class Daemon {
 
   static std::int64_t nowSeconds() { return static_cast<std::int64_t>(std::time(nullptr)); }
 
+  bool refreshRuntimeState() {
+    const bool isRunning = runtime_.running();
+    if (config_.runtime.hostPtyMode || isRunning) {
+      return isRunning;
+    }
+    const DaemonPhase current = phase_.load();
+    if (current == DaemonPhase::kRunning || current == DaemonPhase::kStarting) {
+      phase_.store(DaemonPhase::kStopped);
+      {
+        std::lock_guard<std::mutex> guard(sessionsMutex_);
+        sessions_.clear();
+      }
+      eventBus_.publish(buildStateEvent("stopped"));
+    }
+    return false;
+  }
+
   std::string phaseName() const {
     switch (phase_.load()) {
       case DaemonPhase::kStopped:
@@ -709,9 +804,15 @@ class Daemon {
     return out;
   }
 
-  static void launchLinuxActivityOnAndroid() {
-#ifdef __ANDROID__
-    std::thread([]() {
+  void launchLinuxActivityOnAndroid() {
+    if (focusInFlight_->exchange(true)) {
+      return;
+    }
+#ifndef __ANDROID__
+    focusInFlight_->store(false);
+#else
+    auto inFlight = focusInFlight_;
+    std::thread([inFlight]() {
       const char* argv[] = {
           "/system/bin/am",
           "start",
@@ -726,6 +827,8 @@ class Daemon {
       };
       const pid_t child = ::fork();
       if (child == 0) {
+        setProcessName("pockd-focus");
+        resetChildSignalDispositions();
         const int devnull = ::open("/dev/null", O_RDWR | O_CLOEXEC);
         if (devnull >= 0) {
           ::dup2(devnull, STDIN_FILENO);
@@ -741,9 +844,12 @@ class Daemon {
       }
       if (child > 0) {
         int status = 0;
-        while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {
+        if (!ContainerRuntime::reapChildBounded(child, status, kFocusLaunchBudgetMilliseconds)) {
+          ::kill(child, SIGKILL);
+          ContainerRuntime::reapChildBounded(child, status, 500);
         }
       }
+      inFlight->store(false);
     }).detach();
 #endif
   }
@@ -945,6 +1051,70 @@ class Daemon {
     return true;
   }
 
+  bool acquireSingletonLock(std::string& error) {
+    if (!ensureDirectory(parentDirectory(config_.lockFilePath), 0700)) {
+      error = "cannot create directory for " + config_.lockFilePath;
+      return false;
+    }
+    const int fd = ::open(config_.lockFilePath.c_str(),
+                          O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+      error = "cannot open lock file " + config_.lockFilePath + ": " + std::strerror(errno);
+      return false;
+    }
+    if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+      const int lockErrno = errno;
+      ::close(fd);
+      error = "another pockd instance already holds " + config_.lockFilePath + ": " +
+              std::strerror(lockErrno);
+      return false;
+    }
+    lockFd_ = fd;
+    const std::string line = std::to_string(static_cast<long>(::getpid())) + "\n";
+    if (::ftruncate(lockFd_, 0) == 0) {
+      const bool written = writeAllFd(lockFd_, line);
+      (void)written;
+    }
+    return true;
+  }
+
+  void releaseSingletonLock() {
+    if (lockFd_ >= 0) {
+      ::flock(lockFd_, LOCK_UN);
+      ::close(lockFd_);
+      lockFd_ = -1;
+    }
+  }
+
+  static int acceptSocket(int listenerFd) {
+#if defined(__linux__) && defined(SOCK_CLOEXEC)
+    const int accepted = ::accept4(listenerFd, nullptr, nullptr, SOCK_CLOEXEC);
+    if (accepted >= 0) {
+      return accepted;
+    }
+    if (errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP) {
+      return -1;
+    }
+#endif
+    const int fallback = ::accept(listenerFd, nullptr, nullptr);
+    if (fallback >= 0) {
+      setCloseOnExec(fallback);
+    }
+    return fallback;
+  }
+
+  static void refuseAndClose(int fd, const char* refusal) {
+    const std::size_t length = std::strlen(refusal);
+#ifdef MSG_DONTWAIT
+    const ssize_t ignored = ::send(fd, refusal, length, MSG_DONTWAIT);
+#else
+    const ssize_t ignored = ::send(fd, refusal, length, 0);
+#endif
+    (void)ignored;
+    ::shutdown(fd, SHUT_RDWR);
+    ::close(fd);
+  }
+
   static void closeListener(int& fd) {
     if (fd >= 0) {
       ::shutdown(fd, SHUT_RDWR);
@@ -953,12 +1123,29 @@ class Daemon {
     }
   }
 
+  static int createStreamSocket(int family) {
+#if defined(__linux__) && defined(SOCK_CLOEXEC)
+    const int fd = ::socket(family, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd >= 0) {
+      return fd;
+    }
+    if (errno != EINVAL && errno != EPROTONOSUPPORT) {
+      return -1;
+    }
+#endif
+    const int fallback = ::socket(family, SOCK_STREAM, 0);
+    if (fallback >= 0) {
+      setCloseOnExec(fallback);
+    }
+    return fallback;
+  }
+
   bool bindTcp(std::string& error) {
     if (config_.tcpPort < 0 || config_.tcpPort > 65535) {
       error = "invalid tcp port";
       return false;
     }
-    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    const int fd = createStreamSocket(AF_INET);
     if (fd < 0) {
       error = std::string("socket failed: ") + std::strerror(errno);
       return false;
@@ -1039,7 +1226,7 @@ class Daemon {
       error = "cannot create directory for " + path;
       return false;
     }
-    const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    const int fd = createStreamSocket(AF_UNIX);
     if (fd < 0) {
       error = std::string("socket AF_UNIX failed: ") + std::strerror(errno);
       return false;
@@ -1047,8 +1234,13 @@ class Daemon {
     ::unlink(path.c_str());
     address.sun_family = AF_UNIX;
     std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
-    if (::bind(fd, reinterpret_cast<struct sockaddr*>(&address), sizeof(address)) != 0) {
-      error = "bind " + path + " failed: " + std::strerror(errno);
+    const mode_t previousMask = ::umask(0077);
+    const int bindResult =
+        ::bind(fd, reinterpret_cast<struct sockaddr*>(&address), sizeof(address));
+    const int bindErrno = errno;
+    ::umask(previousMask);
+    if (bindResult != 0) {
+      error = "bind " + path + " failed: " + std::strerror(bindErrno);
       ::close(fd);
       return false;
     }
@@ -1070,13 +1262,18 @@ class Daemon {
   }
 
   bool bindUnix(const std::string& path, int& outFd, std::string& error) {
-    return bindUnixPath(path, outFd, 0660, error, &unixInherited_);
+    if (!bindUnixPath(path, outFd, 0660, error, &unixInherited_)) {
+      return false;
+    }
+    unixBound_ = true;
+    return true;
   }
 
   bool bindBridge(std::string& error) {
     if (!bindUnixPath(config_.bridgeSocketPath, bridgeFd_, 0660, error, &bridgeInherited_)) {
       return false;
     }
+    bridgeBound_ = true;
     if (bridgeInherited_) {
       return true;
     }
@@ -1095,14 +1292,19 @@ class Daemon {
     ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
   }
 
-  bool refuseWhenSaturated(int fd, const char* refusal) {
-    if (clientCount() < config_.maxClients) {
+  bool tryRegisterBridgeClient(int fd, std::uint64_t& clientId) {
+    std::lock_guard<std::mutex> guard(clientsMutex_);
+    if (bridgeClients_.size() >= config_.maxBridgeClients) {
       return false;
     }
-    writeAllFd(fd, refusal);
-    ::shutdown(fd, SHUT_RDWR);
-    ::close(fd);
+    clientId = nextClientId_++;
+    bridgeClients_[clientId] = fd;
     return true;
+  }
+
+  void unregisterBridgeClient(std::uint64_t id) {
+    std::lock_guard<std::mutex> guard(clientsMutex_);
+    bridgeClients_.erase(id);
   }
 
   bool tryRegisterUnauthClient(int fd, std::uint64_t& clientId) {
@@ -1127,7 +1329,7 @@ class Daemon {
   }
 
   void acceptControl(int listenerFd, bool unixPeer) {
-    const int fd = ::accept(listenerFd, nullptr, nullptr);
+    const int fd = acceptSocket(listenerFd);
     if (fd < 0) {
       return;
     }
@@ -1136,12 +1338,9 @@ class Daemon {
       ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
     }
     configureClientSocketTimeout(fd);
-    setCloseOnExec(fd);
     std::uint64_t clientId = 0;
     if (!tryRegisterUnauthClient(fd, clientId)) {
-      writeAllFd(fd, "ERR too many clients\n");
-      ::shutdown(fd, SHUT_RDWR);
-      ::close(fd);
+      refuseAndClose(fd, "ERR too many clients\n");
       return;
     }
     spawnThread([this, fd, unixPeer, clientId]() {
@@ -1152,28 +1351,21 @@ class Daemon {
   }
 
   void acceptBridge() {
-    const int fd = ::accept(bridgeFd_, nullptr, nullptr);
+    const int fd = acceptSocket(bridgeFd_);
     if (fd < 0) {
       return;
     }
     configureClientSocketTimeout(fd);
-    setCloseOnExec(fd);
-    if (refuseWhenSaturated(fd, "{\"ok\":false,\"error\":\"too many clients\"}\n")) {
+    std::uint64_t clientId = 0;
+    if (!tryRegisterBridgeClient(fd, clientId)) {
+      refuseAndClose(fd, "{\"ok\":false,\"error\":\"too many clients\"}\n");
       return;
     }
-    const std::uint64_t clientId = registerClient(fd);
     spawnThread([this, fd, clientId]() {
       handleBridgeClient(fd);
-      unregisterClient(clientId);
+      unregisterBridgeClient(clientId);
       ::close(fd);
     });
-  }
-
-  std::uint64_t registerClient(int fd) {
-    std::lock_guard<std::mutex> guard(clientsMutex_);
-    const std::uint64_t id = nextClientId_++;
-    clients_[id] = fd;
-    return id;
   }
 
   void unregisterClient(std::uint64_t id) {
@@ -1193,6 +1385,9 @@ class Daemon {
       ::shutdown(entry.second, SHUT_RDWR);
     }
     for (const auto& entry : clients_) {
+      ::shutdown(entry.second, SHUT_RDWR);
+    }
+    for (const auto& entry : bridgeClients_) {
       ::shutdown(entry.second, SHUT_RDWR);
     }
   }
@@ -1314,6 +1509,56 @@ class Daemon {
     }
   }
 
+  static std::string generateHexNonce(std::size_t byteCount) {
+    std::vector<unsigned char> raw(byteCount, 0);
+    const int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+      return std::string();
+    }
+    std::size_t total = 0;
+    while (total < raw.size()) {
+      const ssize_t received = ::read(fd, raw.data() + total, raw.size() - total);
+      if (received <= 0) {
+        if (received < 0 && errno == EINTR) {
+          continue;
+        }
+        break;
+      }
+      total += static_cast<std::size_t>(received);
+    }
+    ::close(fd);
+    if (total != raw.size()) {
+      return std::string();
+    }
+    return toHexLower(raw.data(), raw.size());
+  }
+
+  bool runMutualAuth(int fd, LineReader& reader, const std::string& clientNonceArgument) {
+    const std::string clientNonce = TokenAuth::normalize(clientNonceArgument);
+    if (!TokenAuth::isValidHexToken(clientNonce)) {
+      return false;
+    }
+    const std::string serverNonce = generateHexNonce(kSha256DigestSize);
+    if (serverNonce.size() != kTokenHexLength) {
+      return false;
+    }
+    const std::string serverProof =
+        TokenAuth::buildProof(token_, kServerProofLabel, clientNonce, serverNonce);
+    if (!writeAllFd(fd, "CHALLENGE " + serverNonce + " " + serverProof + "\n")) {
+      return false;
+    }
+    std::string proofLine;
+    if (!readLineWithTimeout(fd, reader, proofLine, config_.authTimeoutMilliseconds)) {
+      return false;
+    }
+    const ControlCommand proofCommand = parseControlCommand(proofLine);
+    if (proofCommand.verb != "AUTH_PROOF") {
+      return false;
+    }
+    return TokenAuth::verifyHmacProof(token_, kClientProofLabel, clientNonce, serverNonce,
+                                      proofCommand.argument);
+  }
+
   void handleControlClient(int fd, bool unixPeer, std::uint64_t clientId) {
     if (unixPeer && !checkPeerUid(fd, config_.allowedUid)) {
       writeAllFd(fd, "ERR unauthorized\n");
@@ -1326,7 +1571,15 @@ class Daemon {
       return;
     }
     const ControlCommand authCommand = parseControlCommand(line);
-    if (authCommand.verb != "AUTH" || !TokenAuth::verify(token_, authCommand.argument)) {
+    bool authenticated = false;
+    bool mutuallyAuthenticated = false;
+    if (authCommand.verb == "AUTH") {
+      authenticated = TokenAuth::verify(token_, authCommand.argument);
+    } else if (authCommand.verb == "AUTH_CHALLENGE") {
+      authenticated = runMutualAuth(fd, reader, authCommand.argument);
+      mutuallyAuthenticated = authenticated;
+    }
+    if (!authenticated) {
       writeAllFd(fd, "ERR unauthorized\n");
       return;
     }
@@ -1357,6 +1610,23 @@ class Daemon {
           return;
         }
         continue;
+      }
+      if (command.verb == "RESIZE_ROOTFS") {
+        std::string reply;
+        if (!handleResizeRootfs(command.argument, reply)) {
+          if (!writeAllFd(fd, "ERR " + sanitizeMessage(reply) + "\n")) {
+            return;
+          }
+          continue;
+        }
+        if (!writeAllFd(fd, "OK " + reply + "\n")) {
+          return;
+        }
+        continue;
+      }
+      if (command.verb == "SELF_UPDATE") {
+        handleSelfUpdate(fd, reader, command.argument, mutuallyAuthenticated);
+        return;
       }
       if (command.verb == "START") {
         std::string error;
@@ -1481,6 +1751,7 @@ class Daemon {
           continue;
         }
         bool configured = true;
+        bool activeAllowSudo = true;
         bool restartRequired = false;
         {
           std::lock_guard<std::mutex> guard(runtimeMutex_);
@@ -1490,10 +1761,12 @@ class Daemon {
             runtime_.setAllowSudo(false);
           }
           configured = runtime_.allowSudo();
+          activeAllowSudo = runtime_.activeAllowSudo();
           restartRequired = !config_.runtime.hostPtyMode && runtime_.running() &&
-                            (runtime_.activeAllowSudo() != configured);
+                            (activeAllowSudo != configured);
         }
         if (!writeAllFd(fd, "OK {\"allow_sudo\":" + jsonBool(configured) +
+                                ",\"active_allow_sudo\":" + jsonBool(activeAllowSudo) +
                                 ",\"restart_required\":" + jsonBool(restartRequired) + "}\n")) {
           return;
         }
@@ -1621,7 +1894,362 @@ class Daemon {
     return out;
   }
 
+  bool beginMutation() { return !mutationBusy_.exchange(true); }
+
+  void endMutation() { mutationBusy_.store(false); }
+
+  bool handleResizeRootfs(const std::string& argument, std::string& reply) {
+    const std::vector<std::string> words = splitWhitespace(argument);
+    std::uint32_t targetMegabytes = 0;
+    if (words.size() != 1 ||
+        !parseBoundedUnsigned(words[0], static_cast<std::uint32_t>(kMaxRootfsTargetMegabytes),
+                              targetMegabytes) ||
+        targetMegabytes == 0) {
+      reply = "expected RESIZE_ROOTFS <target_mb> from 1 to " +
+              std::to_string(kMaxRootfsTargetMegabytes);
+      return false;
+    }
+    if (!beginMutation()) {
+      reply = "another operation is in progress";
+      return false;
+    }
+    bool containerRunning = false;
+    {
+      std::lock_guard<std::mutex> guard(runtimeMutex_);
+      containerRunning = !config_.runtime.hostPtyMode && runtime_.running();
+    }
+    if (containerRunning) {
+      endMutation();
+      reply = "stop container before resizing rootfs";
+      return false;
+    }
+    const std::uint64_t targetBytes =
+        static_cast<std::uint64_t>(targetMegabytes) * 1024ull * 1024ull;
+    const ContainerRuntime::ResizeOutcome outcome = runtime_.resizeRootfsImage(targetBytes);
+    {
+      std::lock_guard<std::mutex> guard(runtimeMutex_);
+      runtime_.applyResizeOutcome(outcome);
+    }
+    endMutation();
+    if (!outcome.ok) {
+      reply = outcome.error;
+      return false;
+    }
+    reply = "{\"rootfs_total_bytes\":" + jsonNumber(outcome.totalBytes) +
+            ",\"rootfs_used_bytes\":-1,\"rootfs_free_bytes\":-1,\"rootfs_image_bytes\":" +
+            jsonNumber(outcome.imageBytes) + ",\"data_free_bytes\":" +
+            jsonNumber(outcome.dataFreeBytes) + "}";
+    return true;
+  }
+
+  static void rejectUpdateAndDrain(int fd, const std::string& message) {
+    writeAllFd(fd, "ERR " + message + "\n");
+    ::shutdown(fd, SHUT_WR);
+    const std::int64_t deadline = monotonicMilliseconds() + kUpdateRejectDrainMilliseconds;
+    std::size_t drained = 0;
+    while (drained < kUpdateRejectDrainBytes) {
+      const std::int64_t budget = deadline - monotonicMilliseconds();
+      if (budget <= 0 || !waitReadable(fd, static_cast<int>(budget))) {
+        return;
+      }
+      char scratch[16384];
+      const ssize_t received = ::read(fd, scratch, sizeof(scratch));
+      if (received > 0) {
+        drained += static_cast<std::size_t>(received);
+        continue;
+      }
+      if (received < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+        continue;
+      }
+      return;
+    }
+  }
+
+  void handleSelfUpdate(int fd, LineReader& reader, const std::string& argument,
+                        bool mutuallyAuthenticated) {
+    std::string pending = reader.takeRemainder();
+    if (!mutuallyAuthenticated) {
+      rejectUpdateAndDrain(fd, "mutual authentication required for self-update");
+      return;
+    }
+    const std::vector<std::string> words = splitWhitespace(argument);
+    std::uint32_t binarySize = 0;
+    std::uint32_t signatureSize = 0;
+    if (words.size() != 2 ||
+        !parseBoundedUnsigned(words[0], static_cast<std::uint32_t>(kMaxUpdateBinaryBytes),
+                              binarySize) ||
+        !parseBoundedUnsigned(words[1], static_cast<std::uint32_t>(kMaxUpdateSignatureBytes),
+                              signatureSize)) {
+      rejectUpdateAndDrain(fd,
+                           "expected SELF_UPDATE <binary_size> <sig_size> within the size limits");
+      return;
+    }
+    if (signatureSize < kMinUpdateSignatureBytes) {
+      rejectUpdateAndDrain(fd, "the update manifest size is out of range");
+      return;
+    }
+    if (static_cast<std::uint64_t>(binarySize) < SelfUpdate::minimumBinaryBytes()) {
+      rejectUpdateAndDrain(fd, "the update binary size is out of range");
+      return;
+    }
+    if (!SelfUpdate::supported(config_.stateDir, selfExePath_)) {
+      rejectUpdateAndDrain(fd, "self-update not supported on this installation");
+      return;
+    }
+    if (!beginMutation()) {
+      rejectUpdateAndDrain(fd, "another operation is in progress");
+      return;
+    }
+    std::string version;
+    std::string error;
+    bool streamAlive = true;
+    if (!runSelfUpdate(fd, pending, binarySize, signatureSize, version, error, streamAlive)) {
+      endMutation();
+      const std::string message = sanitizeMessage(error);
+      if (streamAlive) {
+        rejectUpdateAndDrain(fd, message);
+      } else {
+        writeAllFd(fd, "ERR " + message + "\n");
+      }
+      return;
+    }
+    writeAllFd(fd, "OK {\"version\":" + jsonQuote(version) + ",\"restarting\":true}\n");
+    pendingReexecPath_ = selfExePath_;
+    requestStop();
+  }
+
+  bool runSelfUpdate(int fd, std::string& pending, std::uint64_t binarySize,
+                     std::size_t signatureSize, std::string& version, std::string& error,
+                     bool& streamAlive) {
+    std::string manifestRaw;
+    if (!readExactFromClient(fd, pending, signatureSize, manifestRaw,
+                             kUpdateManifestReadTimeoutMilliseconds)) {
+      error = "cannot read the update manifest from the client";
+      streamAlive = false;
+      return false;
+    }
+    UpdateManifest manifest;
+    if (!SelfUpdate::parseManifest(manifestRaw, manifest, error)) {
+      return false;
+    }
+    if (manifest.arch != SelfUpdate::expectedArch()) {
+      error = "the update manifest targets arch " + manifest.arch + " instead of " +
+              SelfUpdate::expectedArch();
+      return false;
+    }
+    if (manifest.size != binarySize) {
+      error = "the update manifest declares " + std::to_string(manifest.size) +
+              " bytes instead of " + std::to_string(binarySize);
+      return false;
+    }
+    if (SelfUpdate::compareSemver(manifest.version, kDaemonVersion) <= 0) {
+      error = "the update version " + manifest.version + " is not newer than " + kDaemonVersion;
+      return false;
+    }
+    if (!ed25519Verify(updatePublicKey_, manifest.signedPayload, manifest.signature)) {
+      error = "the update manifest signature does not match the pinned release key";
+      return false;
+    }
+    std::string stagedPath;
+    int stagedFd = -1;
+    if (!SelfUpdate::createStagedFile(config_.stateDir, stagedPath, stagedFd, error)) {
+      return false;
+    }
+    const bool streamed =
+        streamUpdateBinary(fd, pending, binarySize, stagedFd, manifest, error, streamAlive);
+    ::close(stagedFd);
+    if (!streamed || !SelfUpdate::probeStagedBinary(stagedPath, manifest.version, error)) {
+      ::unlink(stagedPath.c_str());
+      return false;
+    }
+    stopContainer();
+    closeVerifiedExeFd();
+    if (!SelfUpdate::installStagedBinary(stagedPath, selfExePath_, config_.stateDir,
+                                         verifiedExeFd_, error)) {
+      ::unlink(stagedPath.c_str());
+      return false;
+    }
+    version = manifest.version;
+    return true;
+  }
+
+  bool streamUpdateBinary(int fd, std::string& pending, std::uint64_t binarySize, int stagedFd,
+                          const UpdateManifest& manifest, std::string& error, bool& streamAlive) {
+    Sha256 digest;
+    unsigned char head[kUpdateHeaderProbeBytes] = {0};
+    std::size_t headFilled = 0;
+    std::uint64_t remaining = binarySize;
+    const std::int64_t deadline = monotonicMilliseconds() + kUpdateStreamTimeoutMilliseconds;
+    while (remaining > 0) {
+      if (pending.empty()) {
+        const std::int64_t budget = deadline - monotonicMilliseconds();
+        if (budget <= 0 || !waitReadable(fd, static_cast<int>(budget))) {
+          error = "timed out while receiving the update binary";
+          streamAlive = false;
+          return false;
+        }
+        char buffer[65536];
+        const std::size_t want = remaining < sizeof(buffer) ? static_cast<std::size_t>(remaining)
+                                                            : sizeof(buffer);
+        const ssize_t received = ::read(fd, buffer, want);
+        if (received <= 0) {
+          if (received < 0 && errno == EINTR) {
+            continue;
+          }
+          error = "the client closed the connection while sending the update binary";
+          streamAlive = false;
+          return false;
+        }
+        pending.assign(buffer, static_cast<std::size_t>(received));
+      }
+      const std::size_t take = pending.size() < remaining ? pending.size()
+                                                          : static_cast<std::size_t>(remaining);
+      digest.update(pending.data(), take);
+      if (!writeAllFd(stagedFd, pending.data(), take)) {
+        error = std::string("cannot write the staged update binary: ") + std::strerror(errno);
+        return false;
+      }
+      if (headFilled < sizeof(head)) {
+        const std::size_t room = sizeof(head) - headFilled;
+        const std::size_t copy = take < room ? take : room;
+        std::memcpy(head + headFilled, pending.data(), copy);
+        headFilled += copy;
+      }
+      pending.erase(0, take);
+      remaining -= take;
+    }
+    unsigned char computed[kSha256DigestSize] = {0};
+    digest.finish(computed);
+    if (toHexLower(computed, sizeof(computed)) != manifest.sha256Hex) {
+      error = "the update binary does not match the sha256 in the manifest";
+      return false;
+    }
+    if (!SelfUpdate::hasExpectedExecutableHeader(head, headFilled)) {
+      error = "the update binary is not a native executable for this platform";
+      return false;
+    }
+    if (::fchmod(stagedFd, 0700) != 0) {
+      error = std::string("cannot make the staged update binary executable: ") +
+              std::strerror(errno);
+      return false;
+    }
+    if (::fsync(stagedFd) != 0) {
+      error = std::string("cannot flush the staged update binary: ") + std::strerror(errno);
+      return false;
+    }
+    return true;
+  }
+
+  bool readExactFromClient(int fd, std::string& pending, std::size_t count, std::string& out,
+                           int timeoutMilliseconds) {
+    out.clear();
+    out.reserve(count);
+    const std::int64_t deadline = monotonicMilliseconds() + timeoutMilliseconds;
+    while (out.size() < count) {
+      if (!pending.empty()) {
+        const std::size_t take = std::min(pending.size(), count - out.size());
+        out.append(pending, 0, take);
+        pending.erase(0, take);
+        continue;
+      }
+      const std::int64_t budget = deadline - monotonicMilliseconds();
+      if (budget <= 0 || !waitReadable(fd, static_cast<int>(budget))) {
+        return false;
+      }
+      char buffer[4096];
+      const std::size_t want = std::min(sizeof(buffer), count - out.size());
+      const ssize_t received = ::read(fd, buffer, want);
+      if (received <= 0) {
+        if (received < 0 && errno == EINTR) {
+          continue;
+        }
+        return false;
+      }
+      out.append(buffer, static_cast<std::size_t>(received));
+    }
+    return true;
+  }
+
+  void awaitFocusHelper() {
+    const int attempts = (kFocusLaunchBudgetMilliseconds + kFocusShutdownGraceMilliseconds) / 20;
+    for (int attempt = 0; attempt < attempts && focusInFlight_->load(); ++attempt) {
+      sleepMilliseconds(20);
+    }
+  }
+
+  void closeVerifiedExeFd() {
+    if (verifiedExeFd_ >= 0) {
+      ::close(verifiedExeFd_);
+      verifiedExeFd_ = -1;
+    }
+  }
+
+  void reconcileSudoArgument(std::vector<std::string>& storage) {
+    bool allowSudo = true;
+    {
+      std::lock_guard<std::mutex> guard(runtimeMutex_);
+      allowSudo = runtime_.allowSudo();
+    }
+    static const std::string kNoSudo = "--no-sudo";
+    if (allowSudo) {
+      storage.erase(std::remove(storage.begin(), storage.end(), kNoSudo), storage.end());
+      return;
+    }
+    for (const std::string& entry : storage) {
+      if (entry == kNoSudo) {
+        return;
+      }
+    }
+    storage.push_back(kNoSudo);
+  }
+
+  int performReexec() {
+    std::vector<std::string> storage = config_.originalArgs;
+    if (storage.empty()) {
+      storage.push_back(pendingReexecPath_);
+    }
+    reconcileSudoArgument(storage);
+    std::vector<char*> arguments;
+    arguments.reserve(storage.size() + 1);
+    for (std::string& entry : storage) {
+      arguments.push_back(&entry[0]);
+    }
+    arguments.push_back(nullptr);
+    std::fflush(stdout);
+    std::fflush(stderr);
+#ifdef __linux__
+    if (verifiedExeFd_ >= 0) {
+      ::syscall(SYS_execveat, verifiedExeFd_, "", arguments.data(), environ, AT_EMPTY_PATH);
+    } else {
+      errno = EBADF;
+    }
+#else
+    ::execv(pendingReexecPath_.c_str(), arguments.data());
+#endif
+    std::fprintf(stderr, "pockd: cannot restart %s after the update: %s\n",
+                 pendingReexecPath_.c_str(), std::strerror(errno));
+    closeVerifiedExeFd();
+    if (SelfUpdate::restorePreviousBinary(config_.stateDir, pendingReexecPath_)) {
+      std::fprintf(stderr, "pockd: rolled back to the previous binary at %s\n",
+                   pendingReexecPath_.c_str());
+      ::execv(pendingReexecPath_.c_str(), arguments.data());
+      std::fprintf(stderr, "pockd: cannot restart the rolled back binary: %s\n",
+                   std::strerror(errno));
+    }
+    return 1;
+  }
+
   bool startContainer(std::string& error) {
+    if (!beginMutation()) {
+      error = "another operation is in progress";
+      return false;
+    }
+    const bool started = startContainerUnderMutation(error);
+    endMutation();
+    return started;
+  }
+
+  bool startContainerUnderMutation(std::string& error) {
     std::lock_guard<std::mutex> guard(runtimeMutex_);
     if (config_.runtime.hostPtyMode) {
       phase_.store(DaemonPhase::kHostPty);
@@ -1664,7 +2292,7 @@ class Daemon {
 
   void runSubscriberLoop(int fd) {
     auto subscriber = eventBus_.subscribe();
-    std::int64_t lastHeartbeat = nowSeconds();
+    std::int64_t lastHeartbeatMs = monotonicMilliseconds();
     bool alive = true;
     while (alive && !stopRequested_.load()) {
       struct pollfd fds[2];
@@ -1697,9 +2325,9 @@ class Daemon {
           break;
         }
       }
-      const std::int64_t now = nowSeconds();
-      if (alive && now - lastHeartbeat >= kSubscriberHeartbeatSeconds) {
-        lastHeartbeat = now;
+      const std::int64_t nowMs = monotonicMilliseconds();
+      if (alive && nowMs - lastHeartbeatMs >= kSubscriberHeartbeatSeconds * 1000) {
+        lastHeartbeatMs = nowMs;
         if (!writeAllFd(fd, buildPingEvent() + "\n")) {
           break;
         }
@@ -1809,14 +2437,15 @@ class Daemon {
     setNonBlocking(session.masterFd);
     registerSession(request.session, request.cols, request.rows);
     std::string frameBuffer = std::move(initialBuffer);
-    std::int64_t lastHeartbeat = nowSeconds();
+    std::string ptyWriteQueue;
+    std::int64_t lastHeartbeatMs = monotonicMilliseconds();
     bool clientAlive = true;
     bool childAlive = true;
     std::int32_t exitCode = 0;
 
     while (clientAlive && !stopRequested_.load()) {
       bool decodeFailed = false;
-      while (true) {
+      while (ptyWriteQueue.size() < kPtyWriteQueueLimit) {
         Frame frame;
         const FrameDecodeStatus status = decodeFrame(frameBuffer, frame);
         if (status == FrameDecodeStatus::kNeedMore) {
@@ -1827,10 +2456,7 @@ class Daemon {
           break;
         }
         if (frame.type == FrameType::kData) {
-          if (!writeAllFdTimed(session.masterFd, frame.payload, kPtyWriteTimeoutMilliseconds)) {
-            clientAlive = false;
-            break;
-          }
+          ptyWriteQueue.append(frame.payload);
           continue;
         }
         if (frame.type == FrameType::kResize) {
@@ -1868,10 +2494,10 @@ class Daemon {
 
       struct pollfd fds[2];
       fds[0].fd = fd;
-      fds[0].events = POLLIN;
+      fds[0].events = ptyWriteQueue.size() >= kPtyWriteQueueLimit ? 0 : POLLIN;
       fds[0].revents = 0;
       fds[1].fd = session.masterFd;
-      fds[1].events = POLLIN;
+      fds[1].events = static_cast<short>(POLLIN | (ptyWriteQueue.empty() ? 0 : POLLOUT));
       fds[1].revents = 0;
       const int ready = ::poll(fds, 2, 1000);
       if (ready < 0) {
@@ -1879,6 +2505,17 @@ class Daemon {
           continue;
         }
         break;
+      }
+      if ((fds[1].revents & POLLOUT) != 0 && !ptyWriteQueue.empty()) {
+        const ssize_t written =
+            ::write(session.masterFd, ptyWriteQueue.data(), ptyWriteQueue.size());
+        if (written > 0) {
+          ptyWriteQueue.erase(0, static_cast<std::size_t>(written));
+        } else if (written == 0 ||
+                   (written < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+          childAlive = false;
+          break;
+        }
       }
       if ((fds[1].revents & POLLIN) != 0) {
         std::string chunk;
@@ -1911,9 +2548,9 @@ class Daemon {
         clientAlive = false;
         break;
       }
-      const std::int64_t now = nowSeconds();
-      if (now - lastHeartbeat >= kAttachHeartbeatSeconds) {
-        lastHeartbeat = now;
+      const std::int64_t nowMs = monotonicMilliseconds();
+      if (nowMs - lastHeartbeatMs >= kAttachHeartbeatSeconds * 1000) {
+        lastHeartbeatMs = nowMs;
         if (!writeAllFd(fd, encodeHeartbeatFrame())) {
           clientAlive = false;
           break;
@@ -1930,23 +2567,16 @@ class Daemon {
     if (session.pid > 0) {
       int status = 0;
       if (!childAlive) {
-        while (::waitpid(session.pid, &status, 0) < 0 && errno == EINTR) {
+        if (!ContainerRuntime::reapChildBounded(session.pid, status,
+                                                kPtyWriteTimeoutMilliseconds)) {
+          ::kill(session.pid, SIGKILL);
+          ContainerRuntime::reapChildBounded(session.pid, status, 1000);
         }
       } else {
         ::kill(session.pid, SIGHUP);
-        bool reaped = false;
-        for (int attempt = 0; attempt < 20; ++attempt) {
-          const pid_t result = ::waitpid(session.pid, &status, WNOHANG);
-          if (result == session.pid || (result < 0 && errno == ECHILD)) {
-            reaped = true;
-            break;
-          }
-          sleepMilliseconds(50);
-        }
-        if (!reaped) {
+        if (!ContainerRuntime::reapChildBounded(session.pid, status, 1000)) {
           ::kill(session.pid, SIGKILL);
-          while (::waitpid(session.pid, &status, 0) < 0 && errno == EINTR) {
-          }
+          ContainerRuntime::reapChildBounded(session.pid, status, 1000);
         }
       }
       if (WIFEXITED(status)) {
@@ -1967,11 +2597,33 @@ class Daemon {
     unregisterSession(request.session, !config_.runtime.hostPtyMode && childAlive);
   }
 
+  bool allowBridgeRequest(const BridgeRequest& request) {
+    if (request.command == BridgeCommand::kKeepAwake &&
+        request.keepAwakeAction == KeepAwakeAction::kStatus) {
+      return true;
+    }
+    const std::int64_t nowMs = monotonicMilliseconds();
+    std::lock_guard<std::mutex> guard(rateLimitMutex_);
+    switch (request.command) {
+      case BridgeCommand::kOpenUrl:
+        return openUrlBucket_.tryConsume(nowMs);
+      case BridgeCommand::kNotify:
+        return notifyBucket_.tryConsume(nowMs);
+      case BridgeCommand::kAsk:
+        return askBucket_.tryConsume(nowMs);
+      case BridgeCommand::kKeepAwake:
+        return keepAwakeBucket_.tryConsume(nowMs);
+      case BridgeCommand::kFocusApp:
+        return true;
+    }
+    return true;
+  }
+
   void handleBridgeClient(int fd) {
     LineReader reader(kJsonMaxLength);
     std::string line;
     while (!stopRequested_.load()) {
-      if (!readLineWithTimeout(fd, reader, line, -1)) {
+      if (!readLineWithTimeout(fd, reader, line, kBridgeIdleTimeoutMilliseconds)) {
         return;
       }
       const std::string_view trimmed = trimAscii(line);
@@ -1983,6 +2635,8 @@ class Daemon {
       std::string response;
       if (!BridgeValidator::parseRequest(trimmed, request, error)) {
         response = BridgeValidator::serializeFailure(sanitizeMessage(error));
+      } else if (!allowBridgeRequest(request)) {
+        response = BridgeValidator::serializeFailure("rate limit exceeded");
       } else if (request.command == BridgeCommand::kAsk) {
         bool peerClosed = false;
         handleAskRequest(fd, request, response, peerClosed);
@@ -2002,28 +2656,44 @@ class Daemon {
   ContainerRuntime runtime_;
   std::string bootNonce_;
   std::string token_;
+  std::string selfExePath_;
+  std::string pendingReexecPath_;
+  int verifiedExeFd_ = -1;
+  unsigned char updatePublicKey_[kEd25519PublicKeySize] = {0};
+  std::atomic<bool> mutationBusy_{false};
   EventBus eventBus_;
   std::atomic<DaemonPhase> phase_{DaemonPhase::kStopped};
   std::atomic<bool> keepAwake_{false};
   std::atomic<bool> stopRequested_{false};
   std::atomic<bool> shutdownDone_{false};
   std::atomic<int> stopWriteFd_{-1};
+  std::shared_ptr<std::atomic<bool>> focusInFlight_{std::make_shared<std::atomic<bool>>(false)};
   int tcpFd_ = -1;
   int unixFd_ = -1;
   int bridgeFd_ = -1;
+  int lockFd_ = -1;
   int boundTcpPort_ = 0;
   bool unixInherited_ = false;
   bool bridgeInherited_ = false;
+  bool unixBound_ = false;
+  bool bridgeBound_ = false;
+  bool portFileWritten_ = false;
   int stopPipe_[2] = {-1, -1};
   std::mutex runtimeMutex_;
   std::int64_t lastSessionsPollMs_ = 0;
   std::mutex focusMutex_;
   std::int64_t lastFocusAppMs_ = 0;
+  std::mutex rateLimitMutex_;
+  TokenBucket openUrlBucket_{3.0, 0.5};
+  TokenBucket notifyBucket_{5.0, 2.0};
+  TokenBucket askBucket_{3.0, 0.5};
+  TokenBucket keepAwakeBucket_{3.0, 1.0};
   std::mutex sessionsMutex_;
   std::map<std::string, SessionInfo> sessions_;
   std::mutex clientsMutex_;
   std::map<std::uint64_t, int> unauthClients_;
   std::map<std::uint64_t, int> clients_;
+  std::map<std::uint64_t, int> bridgeClients_;
   std::uint64_t nextClientId_ = 1;
   std::mutex pendingAsksMutex_;
   std::map<std::string, std::shared_ptr<PendingAsk>> pendingAsks_;

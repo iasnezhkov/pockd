@@ -26,12 +26,46 @@ Practical conventions:
 - When building local web previews, target a mobile screen (clean responsive dark layout), serve on `127.0.0.1`, and hand off via `notify-android` / `open-url`.
 """.trimIndent()
 
+    private const val MARKER_BEGIN = "<!-- pockd-context:start -->"
+    private const val MARKER_END = "<!-- pockd-context:end -->"
+
+    private fun sanitizeUserPrompt(raw: String): String {
+        val normalized = raw
+            .replace("\r\n", "\n")
+            .replace('\r', '\n')
+        val out = StringBuilder(normalized.length)
+        for (ch in normalized) {
+            val code = ch.code
+            if (ch == '\n' || ch == '\t') {
+                out.append(ch)
+                continue
+            }
+            if (code < 0x20 || code == 0x7F || code in 0x80..0x9F ||
+                code in 0x202A..0x202E || code in 0x2066..0x2069
+            ) {
+                continue
+            }
+            out.append(ch)
+        }
+        var cleaned = out.toString()
+        while (true) {
+            val next = cleaned
+                .replace(MARKER_BEGIN, "")
+                .replace(MARKER_END, "")
+            if (next == cleaned) {
+                break
+            }
+            cleaned = next
+        }
+        return cleaned.trim()
+    }
+
     fun compose(includeSystem: Boolean, userPrompt: String): String {
         val parts = mutableListOf<String>()
         if (includeSystem) {
             parts.add(DEFAULT_SYSTEM_PROMPT)
         }
-        val cleanUser = userPrompt.replace("\r\n", "\n").replace('\r', '\n').trim()
+        val cleanUser = sanitizeUserPrompt(userPrompt)
         if (cleanUser.isNotEmpty()) {
             parts.add("# User Master Prompt\n\n$cleanUser")
         }

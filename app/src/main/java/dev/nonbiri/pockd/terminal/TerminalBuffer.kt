@@ -89,30 +89,32 @@ class TerminalLine(cols: Int) {
     }
 
     fun shiftRight(column: Int, count: Int, fg: Int, bg: Int) {
-        if (count <= 0 || column >= codes.size) {
+        if (count <= 0 || column < 0 || column >= codes.size) {
             return
         }
+        val safeCount = count.coerceAtMost(codes.size - column)
         var target = codes.size - 1
-        while (target >= column + count) {
-            codes[target] = codes[target - count]
-            foreground[target] = foreground[target - count]
-            background[target] = background[target - count]
-            attributes[target] = attributes[target - count]
+        while (target >= column + safeCount) {
+            codes[target] = codes[target - safeCount]
+            foreground[target] = foreground[target - safeCount]
+            background[target] = background[target - safeCount]
+            attributes[target] = attributes[target - safeCount]
             target -= 1
         }
-        clear(column, (column + count).coerceAtMost(codes.size), fg, bg)
+        clear(column, column + safeCount, fg, bg)
     }
 
     fun shiftLeft(column: Int, count: Int, fg: Int, bg: Int) {
-        if (count <= 0 || column >= codes.size) {
+        if (count <= 0 || column < 0 || column >= codes.size) {
             return
         }
+        val safeCount = count.coerceAtMost(codes.size - column)
         var target = column
-        while (target + count < codes.size) {
-            codes[target] = codes[target + count]
-            foreground[target] = foreground[target + count]
-            background[target] = background[target + count]
-            attributes[target] = attributes[target + count]
+        while (target + safeCount < codes.size) {
+            codes[target] = codes[target + safeCount]
+            foreground[target] = foreground[target + safeCount]
+            background[target] = background[target + safeCount]
+            attributes[target] = attributes[target + safeCount]
             target += 1
         }
         clear(target, codes.size, fg, bg)
@@ -318,7 +320,11 @@ class TerminalBuffer(cols: Int = 80, rows: Int = 24, val scrollbackLimit: Int = 
 
     fun tab(count: Int = 1) {
         wrapPending = false
-        repeat(count.coerceAtLeast(1)) {
+        val limit = count.coerceIn(1, cols)
+        for (step in 0 until limit) {
+            if (cursorCol >= cols - 1) {
+                break
+            }
             var column = cursorCol + 1
             while (column < cols && !tabStops[column]) {
                 column += 1
@@ -330,7 +336,11 @@ class TerminalBuffer(cols: Int = 80, rows: Int = 24, val scrollbackLimit: Int = 
 
     fun backTab(count: Int = 1) {
         wrapPending = false
-        repeat(count.coerceAtLeast(1)) {
+        val limit = count.coerceIn(1, cols)
+        for (step in 0 until limit) {
+            if (cursorCol <= 0) {
+                break
+            }
             var column = cursorCol - 1
             while (column > 0 && !tabStops[column]) {
                 column -= 1
@@ -430,22 +440,41 @@ class TerminalBuffer(cols: Int = 80, rows: Int = 24, val scrollbackLimit: Int = 
     }
 
     fun scrollUp(count: Int) {
-        val amount = count.coerceIn(1, rows)
-        repeat(amount) {
-            val removed = lines.removeAt(scrollTop)
-            if (!alternateScreen && scrollTop == 0 && scrollBottom == rows - 1) {
+        val regionHeight = (scrollBottom - scrollTop + 1).coerceAtLeast(1)
+        val amount = count.coerceIn(1, regionHeight)
+        if (!alternateScreen && scrollTop == 0 && scrollBottom == rows - 1) {
+            repeat(amount) {
+                val removed = lines.removeAt(scrollTop)
                 pushScrollback(removed)
+                lines.add(scrollBottom, TerminalLine(cols))
             }
-            lines.add(scrollBottom, TerminalLine(cols))
+        } else if (amount >= regionHeight) {
+            for (row in scrollTop..scrollBottom) {
+                lines[row].clear(0, cols, TerminalColor.DEFAULT, TerminalColor.DEFAULT)
+            }
+        } else {
+            repeat(amount) {
+                val recycled = lines.removeAt(scrollTop)
+                recycled.clear(0, cols, TerminalColor.DEFAULT, TerminalColor.DEFAULT)
+                lines.add(scrollBottom, recycled)
+            }
         }
         touch()
     }
 
     fun scrollDown(count: Int) {
-        val amount = count.coerceIn(1, rows)
-        repeat(amount) {
-            lines.removeAt(scrollBottom)
-            lines.add(scrollTop, TerminalLine(cols))
+        val regionHeight = (scrollBottom - scrollTop + 1).coerceAtLeast(1)
+        val amount = count.coerceIn(1, regionHeight)
+        if (amount >= regionHeight) {
+            for (row in scrollTop..scrollBottom) {
+                lines[row].clear(0, cols, TerminalColor.DEFAULT, TerminalColor.DEFAULT)
+            }
+        } else {
+            repeat(amount) {
+                val recycled = lines.removeAt(scrollBottom)
+                recycled.clear(0, cols, TerminalColor.DEFAULT, TerminalColor.DEFAULT)
+                lines.add(scrollTop, recycled)
+            }
         }
         touch()
     }
@@ -454,10 +483,18 @@ class TerminalBuffer(cols: Int = 80, rows: Int = 24, val scrollbackLimit: Int = 
         if (cursorRow < scrollTop || cursorRow > scrollBottom) {
             return
         }
-        val amount = count.coerceIn(1, scrollBottom - cursorRow + 1)
-        repeat(amount) {
-            lines.removeAt(scrollBottom)
-            lines.add(cursorRow, TerminalLine(cols))
+        val span = scrollBottom - cursorRow + 1
+        val amount = count.coerceIn(1, span)
+        if (amount >= span) {
+            for (row in cursorRow..scrollBottom) {
+                lines[row].clear(0, cols, TerminalColor.DEFAULT, TerminalColor.DEFAULT)
+            }
+        } else {
+            repeat(amount) {
+                val recycled = lines.removeAt(scrollBottom)
+                recycled.clear(0, cols, TerminalColor.DEFAULT, TerminalColor.DEFAULT)
+                lines.add(cursorRow, recycled)
+            }
         }
         cursorCol = 0
         touch()
@@ -467,27 +504,35 @@ class TerminalBuffer(cols: Int = 80, rows: Int = 24, val scrollbackLimit: Int = 
         if (cursorRow < scrollTop || cursorRow > scrollBottom) {
             return
         }
-        val amount = count.coerceIn(1, scrollBottom - cursorRow + 1)
-        repeat(amount) {
-            lines.removeAt(cursorRow)
-            lines.add(scrollBottom, TerminalLine(cols))
+        val span = scrollBottom - cursorRow + 1
+        val amount = count.coerceIn(1, span)
+        if (amount >= span) {
+            for (row in cursorRow..scrollBottom) {
+                lines[row].clear(0, cols, TerminalColor.DEFAULT, TerminalColor.DEFAULT)
+            }
+        } else {
+            repeat(amount) {
+                val recycled = lines.removeAt(cursorRow)
+                recycled.clear(0, cols, TerminalColor.DEFAULT, TerminalColor.DEFAULT)
+                lines.add(scrollBottom, recycled)
+            }
         }
         cursorCol = 0
         touch()
     }
 
     fun insertChars(count: Int) {
-        lines[cursorRow].shiftRight(cursorCol, count.coerceAtLeast(1), currentForeground, currentBackground)
+        lines[cursorRow].shiftRight(cursorCol, count.coerceIn(1, cols), currentForeground, currentBackground)
         touch()
     }
 
     fun deleteChars(count: Int) {
-        lines[cursorRow].shiftLeft(cursorCol, count.coerceAtLeast(1), currentForeground, currentBackground)
+        lines[cursorRow].shiftLeft(cursorCol, count.coerceIn(1, cols), currentForeground, currentBackground)
         touch()
     }
 
     fun eraseChars(count: Int) {
-        val amount = count.coerceAtLeast(1)
+        val amount = count.coerceIn(1, (cols - cursorCol).coerceAtLeast(1))
         lines[cursorRow].clear(cursorCol, cursorCol + amount, currentForeground, currentBackground)
         touch()
     }

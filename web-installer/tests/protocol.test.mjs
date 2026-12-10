@@ -16,26 +16,42 @@ import {
   assertPort,
   assertRemotePath,
   assertToken,
+  buildAuthChallengeLine,
+  buildAuthProofLine,
+  buildCheckRootfsUnmountedCommand,
   buildCleanupStagedPathCommand,
   buildControlHandshakePayload,
   buildDaemonStartCommand,
   buildInstallApkCommand,
+  buildMoveToRootStageCommand,
   buildPairBroadcastCommand,
+  buildPrepareDirsCommand,
   buildPromoteDaemonCommand,
   buildPromoteRootfsCommand,
+  buildPromoteTokenCommand,
+  buildStopControlPayload,
+  buildStopDaemonGracefulCommand,
+  buildVerifyFileSha256Command,
   buildWriteTokenCommand,
   checkDataFreeSpace,
+  computeClientProofHex,
+  computeServerProofHex,
   escapeShellSingleQuoted,
   generateBearerTokenHex,
+  generateNonceHex,
   normalizeToken,
+  parseAuthChallengeReply,
+  parseCheckRootfsUnmountedOutput,
   parseControlHandshakeResponse,
   parseDeviceStateProbe,
   parseDfKilobytes,
+  parseFileSha256Output,
   parsePairBroadcastOutput,
   parsePreflightProps,
   parseVerifyTokenOutput,
   redactTokenInText,
   resolveRootfsLaunchArgs,
+  verifyServerProof,
   wrapRootCommand,
 } from '../src/protocol.mjs';
 
@@ -68,9 +84,22 @@ test('allowlist validation rejects distro, port, token, and path injection befor
   }
 
   assert.throws(() => buildCleanupStagedPathCommand(DEVICE_PATHS.ROOTFS_IMAGE), /Refusing to remove non-staging path/);
+  assert.throws(() => buildCleanupStagedPathCommand(DEVICE_PATHS.STATE_DIR), /Refusing to remove non-staging path/);
   assert.equal(
     buildCleanupStagedPathCommand(DEVICE_PATHS.STAGE_ROOTFS_PART),
     "rm -f '/data/local/tmp/pockd-stage-rootfs.img.part'",
+  );
+  assert.equal(
+    buildCleanupStagedPathCommand(DEVICE_PATHS.ROOT_STAGE_ROOTFS_PART),
+    "rm -f '/data/local/tmp/pockd-state/stage-rootfs.img.part'",
+  );
+  assert.equal(
+    buildMoveToRootStageCommand(DEVICE_PATHS.STAGE_DAEMON, DEVICE_PATHS.ROOT_STAGE_DAEMON, '0700', 'root:root'),
+    "mv -f '/data/local/tmp/pockd-stage-daemon' '/data/local/tmp/pockd-state/stage-daemon' && chown root:root '/data/local/tmp/pockd-state/stage-daemon' && chmod 0700 '/data/local/tmp/pockd-state/stage-daemon'",
+  );
+  assert.throws(
+    () => buildMoveToRootStageCommand(DEVICE_PATHS.STAGE_DAEMON, DEVICE_PATHS.ROOT_STAGE_DAEMON, '777', 'root:root'),
+    /Invalid file mode/,
   );
 
   assert.throws(
@@ -156,17 +185,50 @@ test('command builders match install.sh paths, flags, receiver, and never invoke
   const pairCmd = buildPairBroadcastCommand(SAMPLE_TOKEN);
   assert.equal(
     pairCmd,
-    `am broadcast -a ${PAIR_ACTION} -n ${PAIR_RECEIVER} --es ${PAIR_EXTRA} ${SAMPLE_TOKEN}`,
+    `am broadcast --include-stopped-packages -a ${PAIR_ACTION} -n ${PAIR_RECEIVER} --es ${PAIR_EXTRA} "$(cat ${DEVICE_PATHS.TOKEN})"`,
   );
+  assert.equal(pairCmd.includes(SAMPLE_TOKEN), false);
   assert.equal(pairCmd.includes('am start'), false);
 
+  const prepCmd = buildPrepareDirsCommand();
+  assert.ok(prepCmd.includes('chown root:root /data/local/tmp/pockd-state'));
+  assert.ok(prepCmd.includes('chmod 0700 /data/local/tmp/pockd-state'));
+  assert.ok(prepCmd.includes('rm -rf /data/local/tmp/pockd-stage-* /data/local/tmp/pockd-state/stage-*'));
+  assert.ok(prepCmd.includes('{ chmod 0771 /data/misc/pockd >/dev/null 2>&1 || true; }'));
   assert.ok(buildInstallApkCommand().includes("pm install -r '/data/local/tmp/pockd-install.apk'"));
   assert.equal(buildInstallApkCommand().includes(' -g '), false);
-  assert.ok(buildPromoteDaemonCommand().includes('pkill -x pockd'));
-  assert.ok(buildPromoteDaemonCommand().includes('pidof pockd'));
-  assert.ok(buildPromoteDaemonCommand().includes('chmod 0700 /data/local/tmp/pockd'));
-  assert.ok(buildPromoteRootfsCommand().includes('mv -f \'/data/local/tmp/pockd-stage-rootfs.img.part\' /data/misc/pockd/rootfs.img'));
-  assert.ok(buildPromoteRootfsCommand().includes('chmod 0600 /data/misc/pockd/rootfs.img'));
+
+  const stopCmd = buildStopDaemonGracefulCommand();
+  assert.ok(stopCmd.includes('init.svc.pockd'));
+  assert.ok(stopCmd.includes('pkill -TERM -x pockd'));
+  assert.ok(stopCmd.includes('pidof pockd'));
+  assert.equal(buildStopControlPayload(SAMPLE_TOKEN), `AUTH ${SAMPLE_TOKEN}\nSTOP\n`);
+
+  const unmountCmd = buildCheckRootfsUnmountedCommand();
+  assert.ok(unmountCmd.includes('/proc/mounts'));
+  assert.ok(unmountCmd.includes(`${DEVICE_PATHS.STATE_DIR}/root`));
+  assert.ok(unmountCmd.includes('/data/misc/pockd/state/root'));
+  assert.ok(unmountCmd.includes('/sys/block/loop*/loop/backing_file'));
+  assert.deepEqual(parseCheckRootfsUnmountedOutput('OK\n'), { ok: true, busy: '' });
+  assert.equal(parseCheckRootfsUnmountedOutput('BUSY=/dev/block/loop0 /data/misc/pockd/rootfs.img\n').ok, false);
+  assert.equal(parseCheckRootfsUnmountedOutput('').ok, false);
+
+  assert.ok(buildVerifyFileSha256Command(DEVICE_PATHS.STAGE_DAEMON).includes('sha256sum'));
+  assert.equal(parseFileSha256Output(`${SAMPLE_TOKEN}  /data/local/tmp/pockd-stage-daemon\n`), SAMPLE_TOKEN);
+  assert.equal(parseFileSha256Output('not-a-hash'), '');
+
+  const promoDaemon = buildPromoteDaemonCommand();
+  assert.ok(promoDaemon.indexOf('chmod 0700') < promoDaemon.indexOf('mv -f'));
+  assert.ok(promoDaemon.includes('restorecon /data/local/tmp/pockd'));
+
+  const promoRootfs = buildPromoteRootfsCommand();
+  assert.ok(promoRootfs.indexOf('chmod 0600') < promoRootfs.indexOf('mv -f'));
+  assert.ok(promoRootfs.includes("mv -f '/data/local/tmp/pockd-stage-rootfs.img.part' /data/misc/pockd/rootfs.img"));
+  assert.ok(promoRootfs.includes('restorecon /data/misc/pockd/rootfs.img'));
+
+  const promoToken = buildPromoteTokenCommand();
+  assert.ok(promoToken.indexOf('chmod 0600') < promoToken.indexOf('mv -f'));
+  assert.ok(promoToken.includes(`mv -f '${DEVICE_PATHS.STAGE_TOKEN}' ${DEVICE_PATHS.TOKEN}`));
   assert.equal(APP_PACKAGE, 'dev.nonbiri.pockd');
 });
 
@@ -251,6 +313,19 @@ test('AUTH / PING / STATUS parser, preflight parser, token verifier, pairing par
   const generated = generateBearerTokenHex();
   assert.equal(generated.length, 64);
   assert.equal(assertToken(generated), generated);
+
+  const cNonce = generateNonceHex();
+  const sNonce = generateNonceHex();
+  assert.equal(buildAuthChallengeLine(cNonce), `AUTH_CHALLENGE ${cNonce}\n`);
+  const sProof = computeServerProofHex(SAMPLE_TOKEN, cNonce, sNonce);
+  const cProof = computeClientProofHex(SAMPLE_TOKEN, cNonce, sNonce);
+  assert.notEqual(sProof, cProof);
+  assert.equal(buildAuthProofLine(cProof), `AUTH_PROOF ${cProof}\n`);
+  const parsedChal = parseAuthChallengeReply(`CHALLENGE ${sNonce} ${sProof}\n`);
+  assert.equal(parsedChal.ok, true);
+  assert.equal(verifyServerProof(SAMPLE_TOKEN, cNonce, parsedChal.serverNonce, parsedChal.serverProof), true);
+  assert.equal(verifyServerProof(SAMPLE_TOKEN, cNonce, parsedChal.serverNonce, cProof), false);
+  assert.equal(parseAuthChallengeReply('ERR unauthorized\n').ok, false);
 
   const redacted = redactTokenInText(
     `AUTH ${SAMPLE_TOKEN} --es dev.nonbiri.pockd.extra.TOKEN ${SAMPLE_TOKEN} printf '%s\\n' '${SAMPLE_TOKEN}' TOKEN=${SAMPLE_TOKEN}`,

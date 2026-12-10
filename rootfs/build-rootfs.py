@@ -174,6 +174,7 @@ set -eu
 WORK=/work
 STAGE="/tmp/pockd-stage"
 EPOCH="{epoch}"
+export E2FSPROGS_FAKE_TIME="$EPOCH"
 
 trap 'rm -rf "$STAGE"' EXIT
 rm -rf "$STAGE"
@@ -181,11 +182,13 @@ mkdir -p "$STAGE"
 tar -C "$STAGE" -xpf "$WORK/rootfs.tar"
 rm -f "$STAGE/.dockerenv"
 
+rm -f "$STAGE/etc/resolv.conf" "$STAGE/etc/hostname" "$STAGE/etc/hosts"
 printf 'nameserver 1.1.1.1\\nnameserver 8.8.8.8\\noptions timeout:2 attempts:2\\n' \\
   > "$STAGE/etc/resolv.conf"
 printf '{hostname}\\n' > "$STAGE/etc/hostname"
 printf '127.0.0.1 localhost {hostname}\\n::1 localhost ip6-localhost\\n' > "$STAGE/etc/hosts"
 mkdir -p "$STAGE/proc" "$STAGE/sys" "$STAGE/dev/pts" "$STAGE/dev/shm" "$STAGE/run/pockd"
+chmod 1777 "$STAGE/dev/shm"
 mkdir -p "$STAGE/home/{user}/shared"
 chown {uid}:{gid} "$STAGE/home/{user}/shared"
 
@@ -193,13 +196,17 @@ find "$STAGE" -depth -exec touch -h -d "@$EPOCH" {{}} +
 
 rm -f "$WORK/rootfs.img"
 truncate -s {size_bytes} "$WORK/rootfs.img"
-mke2fs -q -t ext4 -b {block_size} -I 256 -N {inodes} \\
+mke2fs -q -t ext4 -b {block_size} -I 256 -N {inodes} -m 1 -e remount-ro \\
   -L '{label}' -U '{uuid}' \\
   -E 'hash_seed={hash_seed},root_owner=0:0' \\
-  -O 'has_journal,^metadata_csum_seed' \\
+  -O 'has_journal,^metadata_csum_seed,^orphan_file' \\
   -d "$STAGE" -F "$WORK/rootfs.img" {blocks}
+tune2fs -c 0 -i 0 "$WORK/rootfs.img"
 e2fsck -fn "$WORK/rootfs.img"
 tune2fs -l "$WORK/rootfs.img"
+if [ -n "${{HOST_UID:-}}" ] && [ -n "${{HOST_GID:-}}" ]; then
+  chown "$HOST_UID:$HOST_GID" "$WORK/rootfs.img" || true
+fi
 """
 
 
@@ -345,6 +352,10 @@ def build_plan(arguments):
                 "--rm",
                 "--platform",
                 arguments.platform,
+                "--env",
+                "HOST_UID=%d" % os.getuid(),
+                "--env",
+                "HOST_GID=%d" % os.getgid(),
                 "--volume",
                 "%s:/work" % context_dir,
                 "--entrypoint",
@@ -449,15 +460,56 @@ def prepare_context(plan, quiet):
         json.dump(plan["manifest"], handle, indent=2, sort_keys=True)
         handle.write("\n")
 
-    shutil.copytree(
-        os.path.join(SCRIPT_DIR, "bin"), os.path.join(context_dir, "bin"), ignore=COPY_IGNORE
-    )
+    bin_dest = os.path.join(context_dir, "bin")
+    os.makedirs(bin_dest, exist_ok=True)
+    for rel_source, _, _ in INSTALLED_FILES:
+        if not rel_source.startswith("bin/"):
+            continue
+        name = os.path.basename(rel_source)
+        if name in COPY_IGNORE(os.path.join(SCRIPT_DIR, "bin"), [name]):
+            continue
+        shutil.copy2(os.path.join(SCRIPT_DIR, rel_source), os.path.join(bin_dest, name))
     os.makedirs(os.path.join(context_dir, "etc"), exist_ok=True)
     shutil.copy2(
         os.path.join(SCRIPT_DIR, "etc", "tmux.conf"), os.path.join(context_dir, "etc", "tmux.conf")
     )
     if not quiet:
         sys.stdout.write("prepared build context %s\n" % context_dir)
+
+
+def move_preserving_sparse(source, dest):
+    try:
+        os.replace(source, dest)
+        return
+    except OSError:
+        pass
+    tmp_dest = "%s.tmp.%d" % (dest, os.getpid())
+    total_size = os.path.getsize(source)
+    block_size = 1024 * 1024
+    zero_block = b"\x00" * block_size
+    try:
+        with open(source, "rb") as src, open(tmp_dest, "wb") as dst:
+            dst.truncate(total_size)
+            offset = 0
+            while True:
+                chunk = src.read(block_size)
+                if not chunk:
+                    break
+                if len(chunk) == block_size and chunk == zero_block:
+                    offset += len(chunk)
+                    continue
+                if any(chunk):
+                    dst.seek(offset)
+                    dst.write(chunk)
+                offset += len(chunk)
+            dst.flush()
+            os.fsync(dst.fileno())
+        os.replace(tmp_dest, dest)
+        os.remove(source)
+    except Exception:
+        if os.path.exists(tmp_dest):
+            os.remove(tmp_dest)
+        raise
 
 
 def collect_image(plan, quiet):
@@ -467,7 +519,7 @@ def collect_image(plan, quiet):
         sys.stderr.write("build-rootfs.py: %s was not produced\n" % produced)
         return False
     os.makedirs(os.path.dirname(output) or ".", exist_ok=True)
-    shutil.move(produced, output)
+    move_preserving_sparse(produced, output)
     exported_tar = os.path.join(plan["context_dir"], "rootfs.tar")
     if os.path.exists(exported_tar):
         os.remove(exported_tar)
@@ -487,28 +539,48 @@ def collect_image(plan, quiet):
 
 
 def run_steps(plan, quiet):
-    for step in plan["steps"]:
-        if step["kind"] == "local":
-            if step["name"] == "prepare-context":
-                prepare_context(plan, quiet)
-            elif step["name"] == "collect-image":
-                if not collect_image(plan, quiet):
-                    return EXIT_FAILED
-            continue
-        if not quiet:
-            sys.stdout.write("run %s\n" % " ".join(step["argv"]))
-        try:
-            completed = subprocess.run(step["argv"], check=False)
-        except OSError as error:
-            sys.stderr.write("build-rootfs.py: cannot run %s: %s\n" % (step["name"], error))
-            return EXIT_FAILED
-        if completed.returncode != 0 and not step.get("allow_failure"):
-            sys.stderr.write(
-                "build-rootfs.py: step %s failed with exit %d\n"
-                % (step["name"], completed.returncode)
+    created_container = False
+    try:
+        for step in plan["steps"]:
+            if step["kind"] == "local":
+                if step["name"] == "prepare-context":
+                    prepare_context(plan, quiet)
+                elif step["name"] == "collect-image":
+                    if not collect_image(plan, quiet):
+                        return EXIT_FAILED
+                continue
+            if not quiet:
+                sys.stdout.write("run %s\n" % " ".join(step["argv"]))
+            try:
+                completed = subprocess.run(step["argv"], check=False)
+            except OSError as error:
+                sys.stderr.write("build-rootfs.py: cannot run %s: %s\n" % (step["name"], error))
+                return EXIT_FAILED
+            if step["name"] == "create-container" and completed.returncode == 0:
+                created_container = True
+            elif step["name"] == "remove-container" and completed.returncode == 0:
+                created_container = False
+            if completed.returncode != 0 and not step.get("allow_failure"):
+                sys.stderr.write(
+                    "build-rootfs.py: step %s failed with exit %d\n"
+                    % (step["name"], completed.returncode)
+                )
+                return EXIT_FAILED
+        return EXIT_OK
+    finally:
+        if created_container:
+            subprocess.run(
+                [plan["docker"], "rm", "--force", plan["container_name"]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
             )
-            return EXIT_FAILED
-    return EXIT_OK
+        exported_tar = os.path.join(plan["context_dir"], "rootfs.tar")
+        if os.path.exists(exported_tar):
+            try:
+                os.remove(exported_tar)
+            except OSError:
+                pass
 
 
 def describe_plan(plan):

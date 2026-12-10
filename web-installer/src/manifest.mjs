@@ -42,11 +42,14 @@ export function validateAssetUrl(rawUrl, baseUrl = '') {
     throw new ManifestError('Asset URL must be a non-empty string', 'INVALID_URL');
   }
   const trimmed = rawUrl.trim();
+  if (trimmed.startsWith('//')) {
+    throw new ManifestError(`Disallowed protocol-relative asset URL "${trimmed}"`, 'UNSAFE_URL');
+  }
   let resolved;
   try {
     resolved = baseUrl ? new URL(trimmed, baseUrl) : new URL(trimmed);
   } catch {
-    if (trimmed.startsWith('./') || trimmed.startsWith('/')) {
+    if (trimmed.startsWith('./') || (trimmed.startsWith('/') && !trimmed.startsWith('//'))) {
       return {
         url: trimmed,
         corsWarning: false,
@@ -81,13 +84,21 @@ function validateAssetEntry(key, entry, { baseUrl = '', allowCompression = false
     throw new ManifestError(`Manifest asset "${key}" must be an object`, 'INVALID_ASSET');
   }
   const filename = String(entry.filename ?? '').trim();
-  if (!filename || !FILENAME_RE.test(filename)) {
+  if (!filename || filename === '.' || filename === '..' || !FILENAME_RE.test(filename)) {
     throw new ManifestError(`Manifest asset "${key}" has invalid filename "${filename}"`, 'INVALID_FILENAME');
   }
   const { url, corsWarning } = validateAssetUrl(entry.url, baseUrl);
   const shaRaw = String(entry.sha256 ?? '').trim();
   if (!SHA256_RE.test(shaRaw)) {
     throw new ManifestError(`Manifest asset "${key}" has invalid SHA-256 "${shaRaw}"`, 'INVALID_SHA256');
+  }
+  let rawSha256 = null;
+  if (entry.raw_sha256 !== undefined && entry.raw_sha256 !== null && String(entry.raw_sha256).trim() !== '') {
+    const rawShaStr = String(entry.raw_sha256).trim();
+    if (!SHA256_RE.test(rawShaStr)) {
+      throw new ManifestError(`Manifest asset "${key}" has invalid raw_sha256 "${rawShaStr}"`, 'INVALID_SHA256');
+    }
+    rawSha256 = rawShaStr.toLowerCase();
   }
   const rawBytes = validatePositiveInt(entry.raw_bytes, `assets.${key}.raw_bytes`);
   const compressedBytes =
@@ -113,6 +124,7 @@ function validateAssetEntry(key, entry, { baseUrl = '', allowCompression = false
     filename,
     url,
     sha256: shaRaw.toLowerCase(),
+    rawSha256,
     rawBytes,
     compressedBytes,
     compression,
@@ -125,7 +137,7 @@ export function validateManifest(raw, { baseUrl = '' } = {}) {
     throw new ManifestError('Release manifest must be a JSON object', 'INVALID_MANIFEST');
   }
   const version = String(raw.version ?? '').trim();
-  if (!version || !VERSION_RE.test(version)) {
+  if (!version || version === '.' || version === '..' || !VERSION_RE.test(version)) {
     throw new ManifestError(`Manifest has invalid version "${version}"`, 'INVALID_VERSION');
   }
   const assetsRaw = raw.assets;
@@ -137,6 +149,9 @@ export function validateManifest(raw, { baseUrl = '' } = {}) {
     throw new ManifestError(`Manifest APK filename "${apk.filename}" must end with .apk`, 'INVALID_FILENAME');
   }
   const daemon = validateAssetEntry('daemon', assetsRaw.daemon, { baseUrl, allowCompression: false });
+  const daemonSig = assetsRaw.daemon_sig
+    ? validateAssetEntry('daemon_sig', assetsRaw.daemon_sig, { baseUrl, allowCompression: false })
+    : null;
 
   const rootfsDebian = assetsRaw.rootfs_debian
     ? validateAssetEntry('rootfs_debian', assetsRaw.rootfs_debian, { baseUrl, allowCompression: true })
@@ -146,7 +161,7 @@ export function validateManifest(raw, { baseUrl = '' } = {}) {
     : null;
 
   const warnings = [];
-  for (const item of [apk, daemon, rootfsDebian, rootfsAlpine]) {
+  for (const item of [apk, daemon, daemonSig, rootfsDebian, rootfsAlpine]) {
     if (item && item.corsWarning) {
       warnings.push(
         `Asset "${item.filename}" points to github.com/releases/download which blocks browser CORS; mirror on R2 or use local file drop.`,
@@ -162,6 +177,7 @@ export function validateManifest(raw, { baseUrl = '' } = {}) {
     assets: {
       apk,
       daemon,
+      daemon_sig: daemonSig,
       rootfs_debian: rootfsDebian,
       rootfs_alpine: rootfsAlpine,
     },
@@ -302,6 +318,11 @@ export function classifyLocalFiles(fileList) {
       sha256SumsFile = file;
       continue;
     }
+    if (typeof file?.size === 'number' && file.size === 0) {
+      warnings.push(`Ignored empty 0-byte file "${name}".`);
+      ignored.push(name);
+      continue;
+    }
     if (lower.endsWith('.apk')) {
       apk = file;
       continue;
@@ -331,7 +352,9 @@ export function classifyLocalFiles(fileList) {
       (lower.includes('linuxd') || (lower.includes('pockd') && lower.includes('arm64'))) &&
       !lower.endsWith('.txt') &&
       !lower.endsWith('.md') &&
-      !lower.endsWith('.json')
+      !lower.endsWith('.json') &&
+      !lower.endsWith('.sig') &&
+      !lower.endsWith('.asc')
     ) {
       daemon = file;
       continue;
@@ -424,7 +447,8 @@ export function resolveArtifactPlan({
         filename: file.name,
         compressedBytes: file.size,
         rawBytes: compression === 'none' ? file.size : localFiles.rootfs.rawBytes || file.size,
-        rawBytesEstimated: compression !== 'none' && !localFiles.rootfs.rawBytes,
+        rawBytesEstimated:
+          compression !== 'none' && (Boolean(localFiles.rootfs.rawBytesEstimated) || !localFiles.rootfs.rawBytes),
         expectedSha256: checksumLookup(file.name),
         compression,
       };
@@ -440,6 +464,7 @@ export function resolveArtifactPlan({
           rawBytes: entry.rawBytes,
           rawBytesEstimated: false,
           expectedSha256: entry.sha256,
+          expectedRawSha256: entry.rawSha256 || null,
           compression: entry.compression,
         };
       }
@@ -451,4 +476,58 @@ export function resolveArtifactPlan({
     daemon: daemonSource,
     rootfs: rootfsSource,
   };
+}
+
+export async function peekZstdContentSize(blob) {
+  if (!blob || typeof blob.slice !== 'function' || (typeof blob.size === 'number' && blob.size < 6)) {
+    return null;
+  }
+  try {
+    const headBuf = await blob.slice(0, 18).arrayBuffer();
+    const bytes = new Uint8Array(headBuf);
+    if (bytes.byteLength < 6) {
+      return null;
+    }
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (view.getUint32(0, true) !== 0xfd2fb528) {
+      return null;
+    }
+    const fhd = bytes[4];
+    const fcsFlag = (fhd >>> 6) & 0x03;
+    const singleSegment = Boolean((fhd >>> 5) & 0x01);
+    const dictIdFlag = fhd & 0x03;
+    const dictIdBytes = dictIdFlag === 3 ? 4 : dictIdFlag;
+    const windowDescBytes = singleSegment ? 0 : 1;
+    const offset = 5 + windowDescBytes + dictIdBytes;
+    if (fcsFlag === 0) {
+      if (!singleSegment || offset + 1 > bytes.byteLength) {
+        return null;
+      }
+      return bytes[offset];
+    }
+    if (fcsFlag === 1) {
+      if (offset + 2 > bytes.byteLength) {
+        return null;
+      }
+      return view.getUint16(offset, true) + 256;
+    }
+    if (fcsFlag === 2) {
+      if (offset + 4 > bytes.byteLength) {
+        return null;
+      }
+      return view.getUint32(offset, true);
+    }
+    if (fcsFlag === 3) {
+      if (offset + 8 > bytes.byteLength) {
+        return null;
+      }
+      const lo = view.getUint32(offset, true);
+      const hi = view.getUint32(offset + 4, true);
+      const combined = hi * 4294967296 + lo;
+      return Number.isSafeInteger(combined) && combined > 0 ? combined : null;
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }

@@ -6,34 +6,45 @@ import {
   DEVICE_PATHS,
   assertDistro,
   assertPort,
+  buildAuthChallengeLine,
+  buildAuthProofLine,
+  buildCheckRootfsUnmountedCommand,
   buildCheckSetsidCommand,
   buildCleanupStagedPathCommand,
-  buildControlHandshakePayload,
   buildDaemonLogTailCommand,
   buildDaemonStartCommand,
   buildDataSpaceCommand,
   buildInstallApkCommand,
+  buildMoveToRootStageCommand,
   buildPairBroadcastCommand,
   buildPreflightCommand,
   buildPrepareDirsCommand,
   buildProbeDeviceStateCommand,
   buildPromoteDaemonCommand,
   buildPromoteRootfsCommand,
+  buildPromoteTokenCommand,
   buildReadTokenCommand,
+  buildStopDaemonGracefulCommand,
+  buildVerifyFileSha256Command,
   buildVerifyTokenCommand,
   buildWhitelistAppCommand,
-  buildWriteTokenCommand,
   checkDataFreeSpace,
+  computeClientProofHex,
   generateBearerTokenHex,
+  generateNonceHex,
   normalizeToken,
+  parseAuthChallengeReply,
+  parseCheckRootfsUnmountedOutput,
   parseControlHandshakeResponse,
   parseDeviceStateProbe,
   parseDfKilobytes,
+  parseFileSha256Output,
   parsePairBroadcastOutput,
   parsePreflightProps,
   parseVerifyTokenOutput,
   redactTokenInText,
   resolveRootfsLaunchArgs,
+  verifyServerProof,
   wrapRootCommand,
 } from './protocol.mjs';
 import { streamVerifiedArtifactToSink } from './streams.mjs';
@@ -267,10 +278,10 @@ export async function runInstallation({
     }
   };
 
-  const runRoot = async (cmd) => {
+  const runRoot = async (cmd, options = undefined) => {
     ensureNotAborted();
     const wrapped = wrapRootCommand(activeRootMode, cmd);
-    const res = await activeAdb.execShell(wrapped);
+    const res = options ? await activeAdb.execShell(wrapped, options) : await activeAdb.execShell(wrapped);
     return res;
   };
 
@@ -284,6 +295,77 @@ export async function runInstallation({
       }
       log(`[cleanup] removed staged file ${stagedPath}`);
     } catch {
+    }
+  };
+
+  const makeTextStream = (text) => {
+    const bytes = new TextEncoder().encode(text);
+    return new ReadableStream({
+      start(controller) {
+        controller.enqueue(bytes);
+        controller.close();
+      },
+    });
+  };
+
+  const verifyStagedFileSha256 = async (remotePath, expectedSha256, label, { timeoutMs = 60000 } = {}) => {
+    const res = await runRoot(buildVerifyFileSha256Command(remotePath), { timeoutMs });
+    const deviceSha = parseFileSha256Output(res.stdout ?? res.output ?? '');
+    if (!deviceSha || deviceSha !== expectedSha256.toLowerCase()) {
+      throw new InstallerError(
+        `On-device SHA-256 verification failed for ${label}: expected ${expectedSha256.toLowerCase()}, got ${deviceSha || 'empty'}`,
+        'DEVICE_SHA256_MISMATCH',
+      );
+    }
+  };
+
+  const runMutualAuthControl = async (token, commandsText, expectedReplyLines, { timeoutMs = 4000 } = {}) => {
+    const clientNonce = generateNonceHex(cryptoObj);
+    let sock = null;
+    try {
+      sock = await activeAdb.openTcpSocket(validPort, { timeoutMs: Math.max(timeoutMs, 5000) });
+      await sock.writeText(buildAuthChallengeLine(clientNonce));
+      const chalRaw = await sock.readUntilLines(1, { timeoutMs });
+      const chal = parseAuthChallengeReply(chalRaw);
+      if (!chal.ok) {
+        throw new InstallerError(`Daemon mutual auth challenge failed: ${chal.error}`, 'AUTH_CHALLENGE_FAILED');
+      }
+      if (!verifyServerProof(token, clientNonce, chal.serverNonce, chal.serverProof)) {
+        throw new InstallerError(
+          `Daemon server proof verification failed on 127.0.0.1:${validPort} (possible port squatter or token mismatch)`,
+          'SERVER_PROOF_MISMATCH',
+        );
+      }
+      const clientProof = computeClientProofHex(token, clientNonce, chal.serverNonce);
+      await sock.writeText(`${buildAuthProofLine(clientProof)}${commandsText}`);
+      return await sock.readUntilLines(expectedReplyLines, { timeoutMs });
+    } finally {
+      if (sock) {
+        await sock.close().catch(() => {});
+      }
+    }
+  };
+
+  const stopRunningDaemonGracefully = async () => {
+    try {
+      const readTokRes = await runRoot(buildReadTokenCommand());
+      const oldToken = normalizeToken(readTokRes.stdout ?? readTokRes.output ?? '');
+      log('[push] requesting graceful container STOP before stopping pockd');
+      await runMutualAuthControl(oldToken, 'STOP\n', 2, { timeoutMs: 10000 });
+    } catch {
+    }
+    log('[push] stopping running pockd gracefully');
+    await runRoot(buildStopDaemonGracefulCommand());
+  };
+
+  const ensureRootfsUnmounted = async () => {
+    const checkRes = await runRoot(buildCheckRootfsUnmountedCommand());
+    const parsed = parseCheckRootfsUnmountedOutput(checkRes.stdout ?? checkRes.output ?? '');
+    if (!parsed.ok) {
+      throw new InstallerError(
+        `Refusing to continue while ${DEVICE_PATHS.ROOTFS_IMAGE} is still mounted or loop-attached (${parsed.busy})`,
+        'ROOTFS_STILL_MOUNTED',
+      );
     }
   };
 
@@ -335,6 +417,12 @@ export async function runInstallation({
     }
 
     const needStart = !skipDaemon && !(deviceProbe.daemonRunning && noRestart);
+    if (rootfsMode === 'install' && deviceProbe.daemonRunning && !needStart) {
+      throw new InstallerError(
+        'Cannot replace rootfs while pockd is running with Skip daemon or No restart enabled.',
+        'CONFLICTING_OPTIONS',
+      );
+    }
     if (!skipApp && !artifacts.apk) {
       throw new InstallerError('Missing APK source (load a release manifest or drop a local .apk file, or check Skip APK).', 'MISSING_APK');
     }
@@ -345,11 +433,13 @@ export async function runInstallation({
       if (!artifacts.rootfs) {
         throw new InstallerError(`No rootfs image selected for ${validDistro}. Select a manifest with a rootfs asset, drop a local .img/.img.gz/.img.zst file, or choose "Keep existing rootfs".`, 'MISSING_ROOTFS');
       }
-      const estimatedRaw = artifacts.rootfs.rawBytes > 0
+      const estimatedRaw = artifacts.rootfs.rawBytes > 0 && !artifacts.rootfs.rawBytesEstimated
         ? artifacts.rootfs.rawBytes
-        : (artifacts.rootfs.compressedBytes || 0) * (artifacts.rootfs.compression === 'none' ? 1 : 3);
-      const existingPenalty = deviceProbe.hasRootfsImage ? (deviceProbe.rootfsImageBytes || 0) : 0;
-      const spaceCheck = checkDataFreeSpace(preflight.dataSpace.availableBytes, estimatedRaw + existingPenalty);
+        : Math.max(
+          artifacts.rootfs.rawBytes || 0,
+          (artifacts.rootfs.compressedBytes || 0) * (artifacts.rootfs.compression === 'none' ? 1 : 3),
+        );
+      const spaceCheck = checkDataFreeSpace(preflight.dataSpace.availableBytes, estimatedRaw);
       if (!spaceCheck.ok) {
         const needGiB = (spaceCheck.requiredBytes / (1024 * 1024 * 1024)).toFixed(2);
         const availGiB = (spaceCheck.availableBytes / (1024 * 1024 * 1024)).toFixed(2);
@@ -367,7 +457,7 @@ export async function runInstallation({
       setStep('apk', 'running', `Pushing & installing ${artifacts.apk.filename}`);
       let apkStaged = false;
       try {
-        await streamVerifiedArtifactToSink({
+        const apkVerify = await streamVerifiedArtifactToSink({
           source: artifacts.apk,
           fetchImpl,
           zstdFactory,
@@ -383,7 +473,8 @@ export async function runInstallation({
           },
         });
         ensureNotAborted();
-        const pmRes = await activeAdb.execShell(buildInstallApkCommand(DEVICE_PATHS.STAGE_APK));
+        await verifyStagedFileSha256(DEVICE_PATHS.STAGE_APK, apkVerify.rawSha256, artifacts.apk.filename);
+        const pmRes = await activeAdb.execShell(buildInstallApkCommand(DEVICE_PATHS.STAGE_APK), { timeoutMs: 90000 });
         const pmOut = String(pmRes.output ?? pmRes.stdout ?? '').trim();
         if (pmRes.exitCode !== 0 || !/Success/i.test(pmOut)) {
           throw new InstallerError(`APK installation failed: ${pmOut || `exit ${pmRes.exitCode}`}`, 'APK_INSTALL_FAILED');
@@ -409,9 +500,17 @@ export async function runInstallation({
         throw new InstallerError(`Failed to prepare device directories: ${prepRes.output || `exit ${prepRes.exitCode}`}`, 'PREPARE_DIRS_FAILED');
       }
 
+      if (deviceProbe.daemonRunning && (needStart || rootfsMode === 'install')) {
+        await stopRunningDaemonGracefully();
+      }
+      if (rootfsMode === 'install' || (needStart && (deviceProbe.hasRootfsImage || deviceProbe.hasRootfsDir))) {
+        await ensureRootfsUnmounted();
+      }
+
       if (rootfsMode === 'install') {
         log(`[push] streaming ${artifacts.rootfs.filename} (${artifacts.rootfs.compression}) -> ${DEVICE_PATHS.STAGE_ROOTFS_PART}`);
         let partWritten = false;
+        let rootPartWritten = false;
         try {
           const rootfsVerify = await streamVerifiedArtifactToSink({
             source: artifacts.rootfs,
@@ -429,20 +528,45 @@ export async function runInstallation({
             },
           });
           ensureNotAborted();
-          const promoRes = await runRoot(buildPromoteRootfsCommand(DEVICE_PATHS.STAGE_ROOTFS_PART));
+          const moveRootfsRes = await runRoot(
+            buildMoveToRootStageCommand(
+              DEVICE_PATHS.STAGE_ROOTFS_PART,
+              DEVICE_PATHS.ROOT_STAGE_ROOTFS_PART,
+              '0600',
+              'root:root',
+            ),
+          );
+          if (moveRootfsRes.exitCode !== 0) {
+            throw new InstallerError(
+              `Failed to move staged rootfs into root-owned state dir: ${moveRootfsRes.output || `exit ${moveRootfsRes.exitCode}`}`,
+              'STAGE_ROOTFS_FAILED',
+            );
+          }
+          partWritten = false;
+          rootPartWritten = true;
+          await verifyStagedFileSha256(
+            DEVICE_PATHS.ROOT_STAGE_ROOTFS_PART,
+            rootfsVerify.rawSha256,
+            artifacts.rootfs.filename,
+            { timeoutMs: 300000 },
+          );
+          const promoRes = await runRoot(buildPromoteRootfsCommand(DEVICE_PATHS.ROOT_STAGE_ROOTFS_PART));
           if (promoRes.exitCode !== 0) {
             throw new InstallerError(
               `Failed to promote rootfs image: ${promoRes.output || `exit ${promoRes.exitCode}`}`,
               'PROMOTE_ROOTFS_FAILED',
             );
           }
-          partWritten = false;
+          rootPartWritten = false;
           log(
             `[push] promoted rootfs to ${DEVICE_PATHS.ROOTFS_IMAGE} (sha256=${rootfsVerify.sha256.slice(0, 12)}..., ${rootfsVerify.decompressedBytes} bytes)`,
           );
         } catch (err) {
           if (partWritten) {
             await bestEffortCleanupStage(DEVICE_PATHS.STAGE_ROOTFS_PART);
+          }
+          if (rootPartWritten) {
+            await bestEffortCleanupStage(DEVICE_PATHS.ROOT_STAGE_ROOTFS_PART);
           }
           throw err;
         }
@@ -453,6 +577,7 @@ export async function runInstallation({
       if (needStart && !skipDaemon) {
         log(`[push] staging ${artifacts.daemon.filename} -> ${DEVICE_PATHS.STAGE_DAEMON}`);
         let daemonStaged = false;
+        let rootDaemonStaged = false;
         try {
           const daemonVerify = await streamVerifiedArtifactToSink({
             source: artifacts.daemon,
@@ -470,18 +595,42 @@ export async function runInstallation({
             },
           });
           ensureNotAborted();
-          const promoDaemon = await runRoot(buildPromoteDaemonCommand(DEVICE_PATHS.STAGE_DAEMON));
+          const moveDaemonRes = await runRoot(
+            buildMoveToRootStageCommand(
+              DEVICE_PATHS.STAGE_DAEMON,
+              DEVICE_PATHS.ROOT_STAGE_DAEMON,
+              '0700',
+              'root:root',
+            ),
+          );
+          if (moveDaemonRes.exitCode !== 0) {
+            throw new InstallerError(
+              `Failed to move staged daemon into root-owned state dir: ${moveDaemonRes.output || `exit ${moveDaemonRes.exitCode}`}`,
+              'STAGE_DAEMON_FAILED',
+            );
+          }
+          daemonStaged = false;
+          rootDaemonStaged = true;
+          await verifyStagedFileSha256(
+            DEVICE_PATHS.ROOT_STAGE_DAEMON,
+            daemonVerify.rawSha256,
+            artifacts.daemon.filename,
+          );
+          const promoDaemon = await runRoot(buildPromoteDaemonCommand(DEVICE_PATHS.ROOT_STAGE_DAEMON));
           if (promoDaemon.exitCode !== 0) {
             throw new InstallerError(
               `Failed to promote daemon binary: ${promoDaemon.output || `exit ${promoDaemon.exitCode}`}`,
               'PROMOTE_DAEMON_FAILED',
             );
           }
-          daemonStaged = false;
+          rootDaemonStaged = false;
           log(`[push] installed ${DEVICE_PATHS.DAEMON} (sha256=${daemonVerify.sha256.slice(0, 12)}...)`);
         } catch (err) {
           if (daemonStaged) {
             await bestEffortCleanupStage(DEVICE_PATHS.STAGE_DAEMON);
+          }
+          if (rootDaemonStaged) {
+            await bestEffortCleanupStage(DEVICE_PATHS.ROOT_STAGE_DAEMON);
           }
           throw err;
         }
@@ -505,9 +654,23 @@ export async function runInstallation({
     try {
       if (needStart) {
         activeToken = generateBearerTokenHex(cryptoObj);
-        const writeTokRes = await runRoot(buildWriteTokenCommand(activeToken));
-        if (writeTokRes.exitCode !== 0) {
-          throw new InstallerError('Failed to write bearer token file', 'TOKEN_WRITE_FAILED');
+        let tokenStaged = false;
+        try {
+          tokenStaged = true;
+          await activeAdb.syncPushStream(DEVICE_PATHS.STAGE_TOKEN, makeTextStream(`${activeToken}\n`), {
+            mode: 0o600,
+            signal,
+          });
+          const promoTokRes = await runRoot(buildPromoteTokenCommand(DEVICE_PATHS.STAGE_TOKEN));
+          if (promoTokRes.exitCode !== 0) {
+            throw new InstallerError('Failed to promote bearer token file', 'TOKEN_WRITE_FAILED');
+          }
+          tokenStaged = false;
+        } catch (err) {
+          if (tokenStaged) {
+            await bestEffortCleanupStage(DEVICE_PATHS.STAGE_TOKEN);
+          }
+          throw err;
         }
         const verifyTokRes = await runRoot(buildVerifyTokenCommand());
         const tokCheck = parseVerifyTokenOutput(verifyTokRes.stdout ?? verifyTokRes.output, activeToken);
@@ -525,7 +688,13 @@ export async function runInstallation({
           hasSetsid,
         });
         log(`[launch] starting pockd on 127.0.0.1:${validPort} (${launchPlan.launchMode})`);
-        await runRoot(startCmd);
+        const startRes = await runRoot(startCmd);
+        if (startRes.exitCode !== 0) {
+          throw new InstallerError(
+            `Failed to launch pockd daemon: ${startRes.output || `exit ${startRes.exitCode}`}`,
+            'DAEMON_START_FAILED',
+          );
+        }
         await sleepAbortable(startupDelayMs, signal);
       } else {
         const readTokRes = await runRoot(buildReadTokenCommand());
@@ -538,17 +707,14 @@ export async function runInstallation({
       throw err;
     }
 
-    setStep('verify', 'running', `Checking AUTH / PING / STATUS on tcp:${validPort}`);
+    setStep('verify', 'running', `Checking mutual AUTH / PING / STATUS on tcp:${validPort}`);
     let daemonStatus = null;
     try {
       let lastError = 'no response';
       for (let attempt = 1; attempt <= verifyAttempts; attempt += 1) {
         ensureNotAborted();
-        let sock = null;
         try {
-          sock = await activeAdb.openTcpSocket(validPort);
-          await sock.writeText(buildControlHandshakePayload(activeToken));
-          const reply = await sock.readUntilLines(3, { timeoutMs: 3000 });
+          const reply = await runMutualAuthControl(activeToken, 'PING\nSTATUS\n', 3, { timeoutMs: 3000 });
           const parsed = parseControlHandshakeResponse(reply);
           if (parsed.ok) {
             daemonStatus = parsed.status;
@@ -556,14 +722,10 @@ export async function runInstallation({
           }
           lastError = parsed.error;
         } catch (err) {
-          if (err?.name === 'AbortError') {
+          if (err?.name === 'AbortError' || err?.code === 'SERVER_PROOF_MISMATCH') {
             throw err;
           }
           lastError = err?.message || String(err);
-        } finally {
-          if (sock) {
-            await sock.close();
-          }
         }
         if (attempt < verifyAttempts) {
           await sleepAbortable(verifyRetryDelayMs, signal);
@@ -595,7 +757,7 @@ export async function runInstallation({
     setStep('pair', 'running', 'Sending DUMP-protected PairTokenReceiver broadcast');
     let pairing;
     try {
-      const pairRes = await runRoot(buildPairBroadcastCommand(activeToken));
+      const pairRes = await runRoot(buildPairBroadcastCommand());
       pairing = parsePairBroadcastOutput(pairRes.output ?? pairRes.stdout ?? '');
       log(`[pair] ${pairing.message}`);
       setStep('pair', 'done', pairing.status === 'completed' ? 'App paired (OLED untouched)' : 'Pairing sent (copy-token fallback available)');
@@ -617,7 +779,10 @@ export async function runInstallation({
       deviceProbe,
     };
   } catch (err) {
-    if (err?.code === 'MISSING_APK' || err?.code === 'MISSING_DAEMON' || err?.code === 'MISSING_ROOTFS' || err?.code === 'NO_SPACE') {
+    if (err && typeof err.message === 'string' && activeToken) {
+      err.message = redactTokenInText(err.message, activeToken);
+    }
+    if (err?.code === 'MISSING_APK' || err?.code === 'MISSING_DAEMON' || err?.code === 'MISSING_ROOTFS' || err?.code === 'NO_SPACE' || err?.code === 'CONFLICTING_OPTIONS') {
       setStep('plan', 'error', err.message);
     }
     throw err;

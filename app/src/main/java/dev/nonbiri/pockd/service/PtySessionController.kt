@@ -86,7 +86,7 @@ class PtySessionController(
         val myEpoch = attachEpoch.incrementAndGet()
         sessionFlow.value = session
         stateFlow.value = PtyState.Attaching
-        val queue = Channel<ByteArray>(Channel.UNLIMITED)
+        val queue = Channel<ByteArray>(OUTBOUND_CAPACITY)
         outbound = queue
         geometryFlow.value = TerminalGeometry(
             cols.coerceIn(MIN_COLS, ProtocolFrames.MAX_TERMINAL_COLS),
@@ -96,12 +96,17 @@ class PtySessionController(
             val requested = geometryFlow.value
             val safeCols = requested.cols
             val safeRows = requested.rows
+            var resetRevision = -1L
             synchronized(lock) {
+                if (attachEpoch.get() != myEpoch || !isActive) {
+                    return@launch
+                }
                 buffer.resize(safeCols, safeRows)
                 buffer.reset()
                 parser.reset()
+                resetRevision = buffer.revision
             }
-            revisionFlow.value = withBuffer { it.revision }
+            revisionFlow.value = resetRevision
             val opened = runCatching {
                 clientProvider().attach(session, safeCols, safeRows)
             }
@@ -123,43 +128,62 @@ class PtySessionController(
                 return@launch
             }
             attachment = active
-            val activeWriter = scope.launch(Dispatchers.IO) {
-                for (frame in queue) {
-                    if (attachEpoch.get() != myEpoch) {
-                        break
-                    }
-                    val written = runCatching { active.writeFrame(frame) }
-                    if (written.isFailure) {
-                        break
+            var activeWriter: Job? = null
+            try {
+                activeWriter = launch(Dispatchers.IO) {
+                    for (frame in queue) {
+                        if (attachEpoch.get() != myEpoch) {
+                            break
+                        }
+                        val written = runCatching { active.writeFrame(frame) }
+                        if (written.isFailure) {
+                            runCatching { active.close() }
+                            break
+                        }
                     }
                 }
-            }
-            writerJob = activeWriter
-            stateFlow.value = PtyState.Attached(session)
-            flushPendingGeometry(safeCols, safeRows)
-            var lastHeartbeat = System.currentTimeMillis()
-            try {
+                writerJob = activeWriter
+                stateFlow.value = PtyState.Attached(session)
+                flushPendingGeometry(safeCols, safeRows)
+                var lastHeartbeatSent = System.nanoTime() / 1_000_000L
+                var lastReceived = lastHeartbeatSent
                 while (isActive && attachEpoch.get() == myEpoch && attachment === active) {
                     val frame = active.nextFrame()
                     if (attachEpoch.get() != myEpoch || attachment !== active) {
                         break
                     }
+                    val now = System.nanoTime() / 1_000_000L
                     if (frame == null) {
-                        val now = System.currentTimeMillis()
-                        if (now - lastHeartbeat >= HEARTBEAT_INTERVAL_MS) {
-                            lastHeartbeat = now
+                        if (now - lastReceived >= IDLE_TIMEOUT_MS) {
+                            throw java.io.IOException("pty stream timed out")
+                        }
+                        if (now - lastHeartbeatSent >= HEARTBEAT_INTERVAL_MS) {
+                            lastHeartbeatSent = now
                             enqueue(ProtocolFrames.encodeHeartbeat())
                         }
                         continue
                     }
-                    lastHeartbeat = System.currentTimeMillis()
+                    lastReceived = now
+                    lastHeartbeatSent = now
                     when (frame.type) {
                         ProtocolFrames.TYPE_DATA -> {
                             if (attachEpoch.get() != myEpoch || attachment !== active) {
                                 break
                             }
-                            synchronized(lock) { parser.feed(frame.payload) }
-                            revisionFlow.value = withBuffer { it.revision }
+                            synchronized(lock) { parser.beginFrame() }
+                            var offset = 0
+                            while (offset < frame.payload.size) {
+                                if (attachEpoch.get() != myEpoch || attachment !== active) {
+                                    break
+                                }
+                                val slice = minOf(FEED_CHUNK_BYTES, frame.payload.size - offset)
+                                val rev = synchronized(lock) {
+                                    parser.feedSlice(frame.payload, offset, slice)
+                                    buffer.revision
+                                }
+                                revisionFlow.value = rev
+                                offset += slice
+                            }
                         }
 
                         ProtocolFrames.TYPE_HEARTBEAT -> Unit
@@ -193,7 +217,7 @@ class PtySessionController(
                         outbound = null
                     }
                 }
-                activeWriter.cancel()
+                activeWriter?.cancel()
                 queue.close()
                 withContext(NonCancellable) {
                     runCatching { active.close() }
@@ -226,7 +250,17 @@ class PtySessionController(
         if (payload.isEmpty()) {
             return
         }
-        enqueue(ProtocolFrames.encodeData(payload))
+        var offset = 0
+        while (offset < payload.size) {
+            val end = minOf(offset + SEND_CHUNK_BYTES, payload.size)
+            val chunk = if (offset == 0 && end == payload.size) {
+                payload
+            } else {
+                payload.copyOfRange(offset, end)
+            }
+            enqueue(ProtocolFrames.encodeData(chunk))
+            offset = end
+        }
     }
 
     fun sendText(text: String) {
@@ -316,7 +350,20 @@ class PtySessionController(
     }
 
     private fun enqueue(frame: ByteArray) {
-        outbound?.trySend(frame)
+        val queue = outbound ?: return
+        val result = queue.trySend(frame)
+        if (!result.isSuccess && !result.isClosed) {
+            queue.close()
+            if (outbound === queue) {
+                outbound = null
+            }
+            val current = attachment
+            attachment = null
+            if (current != null) {
+                scope.launch(Dispatchers.IO) { runCatching { current.close() } }
+            }
+            stateFlow.value = PtyState.Failed("terminal input backlog overflow")
+        }
     }
 
     companion object {
@@ -326,6 +373,10 @@ class PtySessionController(
         const val MIN_COLS: Int = 20
         const val MIN_ROWS: Int = 2
         const val HEARTBEAT_INTERVAL_MS: Long = 20000L
+        const val IDLE_TIMEOUT_MS: Long = 60000L
+        const val SEND_CHUNK_BYTES: Int = 32768
+        const val FEED_CHUNK_BYTES: Int = 8192
+        const val OUTBOUND_CAPACITY: Int = 256
         const val MAX_SCROLL_EVENTS_PER_GESTURE: Int = 8
 
         fun encodeTapInput(

@@ -21,7 +21,8 @@ object BrowserLauncher {
         if (!UrlPolicy.isAllowed(url)) {
             return null
         }
-        val intent = Intent(Intent.ACTION_VIEW, url.toUri())
+        val intent = Intent(Intent.ACTION_VIEW, url.toUri().normalizeScheme())
+        intent.addCategory(Intent.CATEGORY_BROWSABLE)
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         intent.addFlags(Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
         if (preferChrome) {

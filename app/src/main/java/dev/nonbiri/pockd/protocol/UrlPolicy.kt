@@ -59,16 +59,57 @@ object UrlPolicy {
         return null
     }
 
+    private fun isValidPort(portText: String): Boolean {
+        if (portText.isEmpty() || portText.length > 5 || !portText.all { it in '0'..'9' }) {
+            return false
+        }
+        val value = portText.toIntOrNull() ?: return false
+        return value in 1..65535
+    }
+
+    private fun isValidIpv6Literal(literal: String): Boolean {
+        if (literal.length < 2 || literal.length > 45 || !literal.contains(':')) {
+            return false
+        }
+        return literal.all { ch ->
+            ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F' || ch == ':' || ch == '.'
+        }
+    }
+
     private fun hasNonEmptyHost(authority: String): Boolean {
         if (authority.startsWith("[")) {
             val closing = authority.indexOf(']')
             if (closing < 2) {
                 return false
             }
+            if (!isValidIpv6Literal(authority.substring(1, closing))) {
+                return false
+            }
             val rest = authority.substring(closing + 1)
-            return rest.isEmpty() || rest.startsWith(":")
+            if (rest.isEmpty()) {
+                return true
+            }
+            if (!rest.startsWith(":")) {
+                return false
+            }
+            return isValidPort(rest.substring(1))
         }
-        return authority.substringBefore(':').isNotEmpty()
+        val colon = authority.indexOf(':')
+        val host = if (colon >= 0) {
+            val portPart = authority.substring(colon + 1)
+            if (portPart.contains(':') || !isValidPort(portPart)) {
+                return false
+            }
+            authority.substring(0, colon)
+        } else {
+            authority
+        }
+        if (host.isEmpty() || host.startsWith('.') || host.contains("..")) {
+            return false
+        }
+        return host.all { ch ->
+            ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '.' || ch == '-'
+        }
     }
 
     enum class Rejection {

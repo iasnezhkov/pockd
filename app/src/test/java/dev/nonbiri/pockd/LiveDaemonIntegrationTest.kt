@@ -18,6 +18,7 @@ import dev.nonbiri.pockd.protocol.DaemonClient
 import dev.nonbiri.pockd.protocol.DaemonEndpoint
 import dev.nonbiri.pockd.protocol.DaemonEvent
 import dev.nonbiri.pockd.protocol.DaemonStatus
+import dev.nonbiri.pockd.protocol.DaemonUpgradeRequiredException
 import dev.nonbiri.pockd.protocol.KeepAwakeAction
 import dev.nonbiri.pockd.protocol.ProtocolFrames
 import dev.nonbiri.pockd.protocol.TcpStreamFactory
@@ -93,6 +94,13 @@ class LiveDaemonIntegrationTest {
             assertTrue(status.isRunning)
             assertFalse(status.keepAwake)
             assertTrue(status.sessions.isEmpty())
+            assertTrue(status.version.isNotEmpty())
+            assertTrue(status.dataFreeBytes > 0L)
+            assertEquals("none", status.fsckStatus)
+            assertEquals("", status.fsckMessage)
+
+            val resizeInHostPty = client.resizeRootfs(4096L)
+            assertTrue(resizeInHostPty.isFailure)
 
             assertTrue(client.start().isSuccess)
             assertTrue(client.syncDns().isSuccess)
@@ -269,6 +277,223 @@ class LiveDaemonIntegrationTest {
             }
             workDir.toFile().deleteRecursively()
         }
+    }
+
+    @Test
+    fun mutualAuthRefusesSpoofedServerWithoutLeakingToken() {
+        val receivedLines = mutableListOf<String>()
+        val serverSocket = java.net.ServerSocket(0, 4, java.net.InetAddress.getByName("127.0.0.1"))
+        val serverThread = Thread {
+            try {
+                serverSocket.accept().use { conn ->
+                    conn.soTimeout = 3000
+                    val reader = conn.getInputStream().bufferedReader(Charsets.UTF_8)
+                    val first = reader.readLine()
+                    if (first != null) {
+                        receivedLines.add(first)
+                    }
+                    val fakeNonce = "a".repeat(64)
+                    val fakeProof = "b".repeat(64)
+                    conn.getOutputStream().write("CHALLENGE $fakeNonce $fakeProof\n".toByteArray(Charsets.UTF_8))
+                    conn.getOutputStream().flush()
+                    val second = runCatching { reader.readLine() }.getOrNull()
+                    if (second != null) {
+                        receivedLines.add(second)
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+        try {
+            val client = DaemonClient(
+                endpoint = DaemonEndpoint.Tcp(DaemonEndpoint.LOOPBACK_HOST, serverSocket.localPort),
+                tokenProvider = { TOKEN },
+                streamFactory = TcpStreamFactory,
+            )
+            val result = client.ping()
+            assertTrue(result.isFailure)
+            assertFalse(result.exceptionOrNull() is DaemonUpgradeRequiredException)
+            serverThread.join(3000)
+            assertEquals(1, receivedLines.size)
+            assertTrue(receivedLines[0].startsWith("AUTH_CHALLENGE "))
+            assertFalse(receivedLines[0].contains(TOKEN))
+        } finally {
+            serverSocket.close()
+        }
+    }
+
+    @Test
+    fun legacyDaemonRejectingAuthChallengeSignalsUpgradeRequired() {
+        val serverSocket = java.net.ServerSocket(0, 4, java.net.InetAddress.getByName("127.0.0.1"))
+        val serverThread = Thread {
+            try {
+                serverSocket.accept().use { conn ->
+                    conn.soTimeout = 3000
+                    val reader = conn.getInputStream().bufferedReader(Charsets.UTF_8)
+                    reader.readLine()
+                    conn.getOutputStream().write("ERR unauthorized\n".toByteArray(Charsets.UTF_8))
+                    conn.getOutputStream().flush()
+                }
+            } catch (_: Exception) {
+            }
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+        try {
+            val client = DaemonClient(
+                endpoint = DaemonEndpoint.Tcp(DaemonEndpoint.LOOPBACK_HOST, serverSocket.localPort),
+                tokenProvider = { TOKEN },
+                streamFactory = TcpStreamFactory,
+            )
+            val result = client.ping()
+            assertTrue(result.isFailure)
+            assertTrue(result.exceptionOrNull() is DaemonUpgradeRequiredException)
+            serverThread.join(3000)
+        } finally {
+            serverSocket.close()
+        }
+    }
+
+    @Test
+    fun selfUpdateClientStreamsManifestAndBinaryAndHandlesDaemonRejection() {
+        val binary = locateHostBinary() ?: return
+        val workDir = Files.createTempDirectory(Paths.get(TEMP_ROOT), "pockd-su-e2e")
+        val copiedBinary = workDir.resolve("pockd-host")
+        val tokenFile = workDir.resolve("daemon.token")
+        val portFile = workDir.resolve("port")
+        val bridgeSocket = workDir.resolve("bridge.sock")
+        val logFile = workDir.resolve("daemon.log")
+        val dummyBin = workDir.resolve("dummy.bin").toFile()
+
+        Files.copy(binary.toPath(), copiedBinary)
+        Files.setPosixFilePermissions(copiedBinary, PosixFilePermissions.fromString("rwxr-xr-x"))
+        Files.write(tokenFile, (TOKEN + "\n").toByteArray(Charsets.UTF_8))
+        Files.setPosixFilePermissions(tokenFile, PosixFilePermissions.fromString("rw-------"))
+        dummyBin.writeBytes(ByteArray(2 * 1024 * 1024) { 0x42 })
+
+        val process = ProcessBuilder(
+            copiedBinary.toAbsolutePath().toString(),
+            "--host-pty",
+            "--host-shell",
+            "/bin/sh",
+            "--tcp",
+            "0",
+            "--port-file",
+            portFile.toAbsolutePath().toString(),
+            "--token-file",
+            tokenFile.toAbsolutePath().toString(),
+            "--bridge-socket",
+            bridgeSocket.toAbsolutePath().toString(),
+            "--state-dir",
+            workDir.toAbsolutePath().toString(),
+        )
+            .redirectErrorStream(true)
+            .redirectOutput(logFile.toFile())
+            .start()
+
+        try {
+            val port = awaitPort(portFile, process)
+            val client = DaemonClient(
+                endpoint = DaemonEndpoint.Tcp(DaemonEndpoint.LOOPBACK_HOST, port),
+                tokenProvider = { TOKEN },
+                streamFactory = TcpStreamFactory,
+            )
+            awaitDaemon(client)
+            val status = client.status().getOrThrow()
+            assertTrue("writable copy sharing state-dir must support self-update", status.selfUpdateSupported)
+
+            val badManifest = "pockd-daemon-update-v1\nversion=0.0.1\narch=host\nsize=${dummyBin.length()}\n" +
+                "sha256=${"0".repeat(64)}\nsig=${"0".repeat(128)}\n"
+            val rejected = client.selfUpdate(dummyBin, badManifest.toByteArray(Charsets.US_ASCII))
+            assertTrue(rejected.isFailure)
+            val reason = rejected.exceptionOrNull()?.message.orEmpty()
+            assertTrue("expected daemon downgrade rejection, got: $reason", reason.contains("not newer"))
+            assertTrue("daemon must remain alive after rejected self-update", client.ping().isSuccess)
+        } finally {
+            process.destroy()
+            if (!process.waitFor(3, TimeUnit.SECONDS)) {
+                process.destroyForcibly()
+                process.waitFor(2, TimeUnit.SECONDS)
+            }
+            workDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun selfUpdateClientStreamsExactBytesAndParsesSuccessReply() {
+        val sigBytes = "pockd-daemon-update-v1\nsig=ok\n".toByteArray(Charsets.US_ASCII)
+        val binFile = Files.createTempFile("pockd-bin", ".bin").toFile()
+        val payload = ByteArray(40 * 1024) { index -> (index % 251).toByte() }
+        binFile.writeBytes(payload)
+        var capturedHeader = ""
+        var capturedBytes = ByteArray(0)
+
+        val serverSocket = java.net.ServerSocket(0, 4, java.net.InetAddress.getByName("127.0.0.1"))
+        val serverThread = Thread {
+            try {
+                serverSocket.accept().use { conn ->
+                    conn.soTimeout = 5000
+                    val input = conn.getInputStream()
+                    val output = conn.getOutputStream()
+                    val challengeLine = readLineFromStream(input)
+                    val clientNonce = challengeLine.removePrefix("AUTH_CHALLENGE ").trim()
+                    val serverNonce = "a".repeat(64)
+                    val serverProof = ProtocolFrames.hmacSha256Hex(
+                        TOKEN,
+                        "pockd-server-v1:$clientNonce:$serverNonce",
+                    )
+                    output.write("CHALLENGE $serverNonce $serverProof\n".toByteArray(Charsets.UTF_8))
+                    output.flush()
+                    readLineFromStream(input)
+                    output.write("OK\n".toByteArray(Charsets.UTF_8))
+                    output.flush()
+                    capturedHeader = readLineFromStream(input)
+                    val expectedTotal = sigBytes.size + payload.size
+                    val received = ByteArray(expectedTotal)
+                    var offset = 0
+                    while (offset < expectedTotal) {
+                        val n = input.read(received, offset, expectedTotal - offset)
+                        if (n <= 0) break
+                        offset += n
+                    }
+                    capturedBytes = received.copyOf(offset)
+                    output.write("OK {\"version\":\"0.2.0\",\"restarting\":true}\n".toByteArray(Charsets.UTF_8))
+                    output.flush()
+                }
+            } catch (_: Exception) {
+            }
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+        try {
+            val client = DaemonClient(
+                endpoint = DaemonEndpoint.Tcp(DaemonEndpoint.LOOPBACK_HOST, serverSocket.localPort),
+                tokenProvider = { TOKEN },
+                streamFactory = TcpStreamFactory,
+            )
+            val outcome = client.selfUpdate(binFile, sigBytes).getOrThrow()
+            serverThread.join(3000)
+            assertEquals("0.2.0", outcome.version)
+            assertTrue(outcome.restarting)
+            assertEquals("SELF_UPDATE ${payload.size} ${sigBytes.size}", capturedHeader)
+            assertEquals(sigBytes.size + payload.size, capturedBytes.size)
+            assertTrue((sigBytes + payload).contentEquals(capturedBytes))
+        } finally {
+            serverSocket.close()
+            binFile.delete()
+        }
+    }
+
+    private fun readLineFromStream(input: java.io.InputStream): String {
+        val out = java.io.ByteArrayOutputStream()
+        while (true) {
+            val b = input.read()
+            if (b < 0 || b == '\n'.code) break
+            if (b != '\r'.code) out.write(b)
+        }
+        return out.toString("UTF-8")
     }
 
     private fun locateHostBinary(): File? {

@@ -2,9 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 package dev.nonbiri.pockd.protocol
 
+import java.security.SecureRandom
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 import org.json.JSONObject
 
-class ProtocolException(message: String) : Exception(message)
+open class ProtocolException(message: String) : Exception(message)
+
+class DaemonUpgradeRequiredException(message: String) : ProtocolException(message)
 
 class PtyFrame(val type: Int, val payload: ByteArray) {
     fun text(): String = String(payload, Charsets.UTF_8)
@@ -41,6 +46,16 @@ data class DaemonStatus(
     val activeAllowSudo: Boolean = true,
     val pivotRoot: Boolean = false,
     val uid: Long = 6500L,
+    val fsckStatus: String = "none",
+    val fsckMessage: String = "",
+    val rootfsImageBytes: Long = 0L,
+    val rootfsTotalBytes: Long = 0L,
+    val rootfsUsedBytes: Long = -1L,
+    val rootfsFreeBytes: Long = -1L,
+    val dataFreeBytes: Long = -1L,
+    val selfUpdateSupported: Boolean = false,
+    val directIo: Boolean = false,
+    val pidNs: Boolean = false,
 ) {
     val isRunning: Boolean get() = state == STATE_RUNNING || state == STATE_HOST_PTY
 
@@ -63,7 +78,24 @@ data class DaemonStatus(
     }
 }
 
-data class SudoStatus(val allowSudo: Boolean, val restartRequired: Boolean)
+data class SudoStatus(
+    val allowSudo: Boolean,
+    val restartRequired: Boolean,
+    val activeAllowSudo: Boolean = allowSudo,
+)
+
+data class ResizeResult(
+    val rootfsImageBytes: Long = 0L,
+    val rootfsTotalBytes: Long,
+    val rootfsUsedBytes: Long,
+    val rootfsFreeBytes: Long,
+    val dataFreeBytes: Long,
+)
+
+data class SelfUpdateResult(
+    val version: String,
+    val restarting: Boolean,
+)
 
 data class SessionInfo(val name: String, val clients: Int, val cols: Int, val rows: Int)
 
@@ -144,9 +176,30 @@ object ProtocolFrames {
     const val MAX_CHOICE_BYTES: Int = 40
     const val MAX_REPLY_BYTES: Int = 500
     const val MAX_CONTEXT_BYTES: Int = 20000
+    const val MIN_RESIZE_MB: Long = 1L
+    const val MAX_RESIZE_MB: Long = 131072L
+    const val MAX_UPDATE_BINARY_BYTES: Long = 16L * 1024L * 1024L
+    const val MAX_UPDATE_SIG_BYTES: Int = 2048
 
+    private const val CONTEXT_MARKER_BEGIN = "<!-- pockd-context:start -->"
+    private const val CONTEXT_MARKER_END = "<!-- pockd-context:end -->"
+    private val NONCE_RANDOM = SecureRandom()
     private val SESSION_EXTRA = charArrayOf('.', '_', '-')
     private val TAG_EXTRA = charArrayOf('.', '_', '-', ':')
+
+    private fun isForbiddenControlOrBidi(ch: Char, allowNewline: Boolean, allowTabCr: Boolean = false): Boolean {
+        val code = ch.code
+        if (allowNewline && code == 0x0A) {
+            return false
+        }
+        if (allowTabCr && (code == 0x0D || code == 0x09)) {
+            return false
+        }
+        if (code < 0x20 || code == 0x7F || code in 0x80..0x9F) {
+            return true
+        }
+        return code in 0x202A..0x202E || code in 0x2066..0x2069
+    }
 
     fun encode(type: Int, payload: ByteArray): ByteArray {
         if (payload.size > MAX_PAYLOAD) {
@@ -223,14 +276,14 @@ object ProtocolFrames {
         if (bytes < 1 || bytes > MAX_TITLE_BYTES) {
             return false
         }
-        return title.none { it.code < 0x20 || it.code == 0x7F }
+        return title.none { isForbiddenControlOrBidi(it, allowNewline = false) }
     }
 
     fun isValidBody(body: String): Boolean {
         if (body.toByteArray(Charsets.UTF_8).size > MAX_BODY_BYTES) {
             return false
         }
-        return body.none { (it.code < 0x20 && it != '\n') || it.code == 0x7F }
+        return body.none { isForbiddenControlOrBidi(it, allowNewline = true) }
     }
 
     fun isValidChoice(choice: String): Boolean {
@@ -238,7 +291,7 @@ object ProtocolFrames {
         if (bytes < 1 || bytes > MAX_CHOICE_BYTES) {
             return false
         }
-        return choice.none { it.code < 0x20 || it.code == 0x7F }
+        return choice.none { isForbiddenControlOrBidi(it, allowNewline = false) }
     }
 
     fun isValidReply(reply: String): Boolean {
@@ -246,19 +299,69 @@ object ProtocolFrames {
         if (bytes < 1 || bytes > MAX_REPLY_BYTES) {
             return false
         }
-        return reply.none { (it.code < 0x20 && it != '\n') || it.code == 0x7F }
+        return reply.none { isForbiddenControlOrBidi(it, allowNewline = true) }
     }
 
     fun isValidContext(content: String): Boolean {
         if (content.toByteArray(Charsets.UTF_8).size > MAX_CONTEXT_BYTES) {
             return false
         }
-        return content.none {
-            (it.code < 0x20 && it != '\n' && it != '\r' && it != '\t') || it.code == 0x7F
+        if (content.contains(CONTEXT_MARKER_BEGIN) || content.contains(CONTEXT_MARKER_END)) {
+            return false
         }
+        return content.none { isForbiddenControlOrBidi(it, allowNewline = true, allowTabCr = true) }
     }
 
     fun authLine(token: String): String = "AUTH ${token.trim().lowercase()}\n"
+
+    fun generateNonceHex(): String {
+        val bytes = ByteArray(32)
+        NONCE_RANDOM.nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    fun authChallengeLine(clientNonceHex: String): String {
+        val clean = TokenStore.normalize(clientNonceHex)
+            ?: throw ProtocolException("invalid client nonce")
+        return "AUTH_CHALLENGE $clean\n"
+    }
+
+    fun authProofLine(clientProofHex: String): String {
+        val clean = TokenStore.normalize(clientProofHex)
+            ?: throw ProtocolException("invalid client proof")
+        return "AUTH_PROOF $clean\n"
+    }
+
+    fun parseChallengeReply(reply: String): Pair<String, String> {
+        val parts = reply.trim().split(Regex("\\s+"))
+        if (parts.size != 3 || parts[0] != "CHALLENGE") {
+            throw ProtocolException("unexpected challenge reply")
+        }
+        val serverNonce = TokenStore.normalize(parts[1])
+            ?: throw ProtocolException("invalid server nonce")
+        val serverProof = TokenStore.normalize(parts[2])
+            ?: throw ProtocolException("invalid server proof")
+        return serverNonce to serverProof
+    }
+
+    fun hmacSha256Hex(tokenHex: String, message: String): String {
+        val clean = TokenStore.normalize(tokenHex)
+            ?: throw ProtocolException("invalid token")
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(clean.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+        return mac.doFinal(message.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+    }
+
+    fun constantTimeEquals(left: String, right: String): Boolean {
+        val maxLen = maxOf(left.length, right.length)
+        var diff = left.length xor right.length
+        for (index in 0 until maxLen) {
+            val l = if (index < left.length) left[index].code else 0
+            val r = if (index < right.length) right[index].code else 0
+            diff = diff or (l xor r)
+        }
+        return diff == 0
+    }
 
     fun attachLine(session: String, cols: Int, rows: Int): String {
         if (!isValidSessionName(session)) {
@@ -282,7 +385,12 @@ object ProtocolFrames {
 
     fun keepAwakeLine(action: KeepAwakeAction): String = "KEEP_AWAKE ${action.wire}\n"
 
-    fun bridgeEmitLine(request: String): String = "BRIDGE_EMIT $request\n"
+    fun bridgeEmitLine(request: String): String {
+        if (request.contains('\n') || request.contains('\r')) {
+            throw ProtocolException("bridge request must be single line")
+        }
+        return "BRIDGE_EMIT $request\n"
+    }
 
     fun bridgeReplyLine(id: String, reply: String): String {
         if (!isValidTag(id)) {
@@ -361,6 +469,57 @@ object ProtocolFrames {
             activeAllowSudo = json.optBoolean("active_allow_sudo", json.optBoolean("allow_sudo", true)),
             pivotRoot = json.optBoolean("pivot_root", false),
             uid = json.optLong("uid", 6500L),
+            fsckStatus = json.optString("fsck_status", "none"),
+            fsckMessage = json.optString("fsck_message", ""),
+            rootfsImageBytes = json.optLong("rootfs_image_bytes", 0L),
+            rootfsTotalBytes = json.optLong("rootfs_total_bytes", 0L),
+            rootfsUsedBytes = json.optLong("rootfs_used_bytes", -1L),
+            rootfsFreeBytes = json.optLong("rootfs_free_bytes", -1L),
+            dataFreeBytes = json.optLong("data_free_bytes", -1L),
+            selfUpdateSupported = json.optBoolean("self_update_supported", false),
+            directIo = json.optBoolean("direct_io", false),
+            pidNs = json.optBoolean("pid_ns", false),
+        )
+    }
+
+    fun resizeRootfsLine(targetMb: Long): String {
+        if (targetMb < MIN_RESIZE_MB || targetMb > MAX_RESIZE_MB) {
+            throw ProtocolException("target_mb must be between $MIN_RESIZE_MB and $MAX_RESIZE_MB")
+        }
+        return "RESIZE_ROOTFS $targetMb\n"
+    }
+
+    fun parseResizeResult(reply: String): ResizeResult {
+        val json = jsonFromOkReply(reply)
+        val total = json.optLong("rootfs_total_bytes", 0L)
+        return ResizeResult(
+            rootfsImageBytes = json.optLong("rootfs_image_bytes", total),
+            rootfsTotalBytes = total,
+            rootfsUsedBytes = json.optLong("rootfs_used_bytes", -1L),
+            rootfsFreeBytes = json.optLong("rootfs_free_bytes", -1L),
+            dataFreeBytes = json.optLong("data_free_bytes", -1L),
+        )
+    }
+
+    fun selfUpdateLine(binarySize: Long, sigSize: Int): String {
+        if (binarySize <= 0L || binarySize > MAX_UPDATE_BINARY_BYTES) {
+            throw ProtocolException("update binary size out of range")
+        }
+        if (sigSize <= 0 || sigSize > MAX_UPDATE_SIG_BYTES) {
+            throw ProtocolException("update signature size out of range")
+        }
+        return "SELF_UPDATE $binarySize $sigSize\n"
+    }
+
+    fun parseSelfUpdateResult(reply: String): SelfUpdateResult {
+        val json = jsonFromOkReply(reply)
+        val version = json.optString("version", "").trim()
+        if (version.isEmpty()) {
+            throw ProtocolException("self-update reply missing version")
+        }
+        return SelfUpdateResult(
+            version = version,
+            restarting = json.optBoolean("restarting", false),
         )
     }
 
@@ -368,9 +527,11 @@ object ProtocolFrames {
 
     fun parseSetSudo(reply: String): SudoStatus {
         val json = jsonFromOkReply(reply)
+        val configured = json.optBoolean("allow_sudo", true)
         return SudoStatus(
-            allowSudo = json.optBoolean("allow_sudo", true),
+            allowSudo = configured,
             restartRequired = json.optBoolean("restart_required", false),
+            activeAllowSudo = json.optBoolean("active_allow_sudo", configured),
         )
     }
 
@@ -506,7 +667,7 @@ object ProtocolFrames {
     }
 }
 
-class FrameDecoder(private val capacity: Int = ProtocolFrames.HEADER_SIZE + ProtocolFrames.MAX_PAYLOAD) {
+class FrameDecoder(private val capacity: Int = ProtocolFrames.HEADER_SIZE + ProtocolFrames.MAX_PAYLOAD + 65536) {
     private var buffer = ByteArray(8192)
     private var size = 0
 
@@ -521,8 +682,8 @@ class FrameDecoder(private val capacity: Int = ProtocolFrames.HEADER_SIZE + Prot
         }
         if (size + length > buffer.size) {
             var grown = buffer.size
-            while (grown < size + length) {
-                grown *= 2
+            while (grown < size + length && grown < capacity) {
+                grown = (grown * 2).coerceAtMost(capacity)
             }
             buffer = buffer.copyOf(grown)
         }
@@ -552,10 +713,16 @@ class FrameDecoder(private val capacity: Int = ProtocolFrames.HEADER_SIZE + Prot
         val payload = buffer.copyOfRange(ProtocolFrames.HEADER_SIZE, total)
         buffer.copyInto(buffer, 0, total, size)
         size -= total
+        if (size == 0 && buffer.size > 65536) {
+            buffer = ByteArray(8192)
+        }
         return PtyFrame(type, payload)
     }
 
     fun reset() {
         size = 0
+        if (buffer.size > 65536) {
+            buffer = ByteArray(8192)
+        }
     }
 }

@@ -384,4 +384,104 @@ class ProtocolFramesTest {
         assertNull(TokenStore.normalize("0".repeat(65)))
         assertTrue(TokenStore.isBearerToken("f".repeat(64)))
     }
+
+    @Test
+    fun supportsMutualChallengeProofAndHardenedContextAndDecoder() {
+        val token = "0123456789abcdef".repeat(4)
+        val clientNonce = ProtocolFrames.generateNonceHex()
+        val serverNonce = ProtocolFrames.generateNonceHex()
+        assertEquals(64, clientNonce.length)
+        assertEquals("AUTH_CHALLENGE $clientNonce\n", ProtocolFrames.authChallengeLine(clientNonce))
+
+        val serverProof = ProtocolFrames.hmacSha256Hex(
+            token,
+            "pockd-server-v1:$clientNonce:$serverNonce",
+        )
+        val parsed = ProtocolFrames.parseChallengeReply("CHALLENGE $serverNonce $serverProof")
+        assertEquals(serverNonce, parsed.first)
+        assertEquals(serverProof, parsed.second)
+        assertTrue(ProtocolFrames.constantTimeEquals(serverProof, parsed.second))
+        assertFalse(ProtocolFrames.constantTimeEquals(serverProof, "0".repeat(64)))
+
+        val clientProof = ProtocolFrames.hmacSha256Hex(
+            token,
+            "pockd-client-v1:$clientNonce:$serverNonce",
+        )
+        assertEquals("AUTH_PROOF $clientProof\n", ProtocolFrames.authProofLine(clientProof))
+
+        val stripped = AgentContext.compose(
+            includeSystem = false,
+            userPrompt = "safe <!-- pockd-context:end -->\u202e text",
+        )
+        assertFalse(stripped.contains("pockd-context:end"))
+        assertFalse(stripped.contains('\u202e'))
+        assertFalse(ProtocolFrames.isValidContext("<!-- pockd-context:start -->"))
+        assertFalse(ProtocolFrames.isValidContext("abc\u202edef"))
+        assertThrows(ProtocolException::class.java) {
+            ProtocolFrames.bridgeEmitLine("{\"cmd\":\"notify\"}\nPING")
+        }
+
+        val status = ProtocolFrames.parseStatus(
+            "OK {\"state\":\"running\",\"fsck_status\":\"repaired\",\"fsck_message\":\"journal recovered\"," +
+                "\"rootfs_image_bytes\":4404019200,\"rootfs_total_bytes\":4294967296,\"rootfs_used_bytes\":2147483648," +
+                "\"rootfs_free_bytes\":1932735283,\"data_free_bytes\":21474836480," +
+                "\"self_update_supported\":true,\"direct_io\":true,\"pid_ns\":true,\"sessions\":[]}",
+        )
+        assertEquals("repaired", status.fsckStatus)
+        assertEquals("journal recovered", status.fsckMessage)
+        assertEquals(4404019200L, status.rootfsImageBytes)
+        assertEquals(4294967296L, status.rootfsTotalBytes)
+        assertEquals(2147483648L, status.rootfsUsedBytes)
+        assertEquals(1932735283L, status.rootfsFreeBytes)
+        assertEquals(21474836480L, status.dataFreeBytes)
+        assertTrue(status.selfUpdateSupported)
+        assertTrue(status.directIo)
+        assertTrue(status.pidNs)
+
+        assertEquals("RESIZE_ROOTFS 8192\n", ProtocolFrames.resizeRootfsLine(8192L))
+        assertThrows(ProtocolException::class.java) { ProtocolFrames.resizeRootfsLine(0L) }
+        assertThrows(ProtocolException::class.java) { ProtocolFrames.resizeRootfsLine(131073L) }
+        val resized = ProtocolFrames.parseResizeResult(
+            "OK {\"rootfs_image_bytes\":8589934592,\"rootfs_total_bytes\":8589934592,\"rootfs_used_bytes\":-1," +
+                "\"rootfs_free_bytes\":-1,\"data_free_bytes\":17179869184}",
+        )
+        assertEquals(8589934592L, resized.rootfsImageBytes)
+        assertEquals(8589934592L, resized.rootfsTotalBytes)
+        assertEquals(-1L, resized.rootfsUsedBytes)
+        assertEquals(-1L, resized.rootfsFreeBytes)
+        assertEquals(17179869184L, resized.dataFreeBytes)
+
+        assertEquals("SELF_UPDATE 1048576 231\n", ProtocolFrames.selfUpdateLine(1048576L, 231))
+        assertThrows(ProtocolException::class.java) { ProtocolFrames.selfUpdateLine(0L, 231) }
+        assertThrows(ProtocolException::class.java) {
+            ProtocolFrames.selfUpdateLine(ProtocolFrames.MAX_UPDATE_BINARY_BYTES + 1L, 231)
+        }
+        assertThrows(ProtocolException::class.java) { ProtocolFrames.selfUpdateLine(65536L, 0) }
+        assertThrows(ProtocolException::class.java) { ProtocolFrames.selfUpdateLine(65536L, 2049) }
+        val updated = ProtocolFrames.parseSelfUpdateResult("OK {\"version\":\"0.2.0\",\"restarting\":true}")
+        assertEquals("0.2.0", updated.version)
+        assertTrue(updated.restarting)
+        assertThrows(ProtocolException::class.java) {
+            ProtocolFrames.parseSelfUpdateResult("OK {\"restarting\":true}")
+        }
+
+        val sudo = ProtocolFrames.parseSetSudo(
+            "OK {\"allow_sudo\":false,\"active_allow_sudo\":true,\"restart_required\":true}",
+        )
+        assertFalse(sudo.allowSudo)
+        assertTrue(sudo.activeAllowSudo)
+        assertTrue(sudo.restartRequired)
+
+        val decoder = FrameDecoder()
+        val maxFrame = ProtocolFrames.encodeData(ByteArray(ProtocolFrames.MAX_PAYLOAD) { 0x41 })
+        val trailing = ProtocolFrames.encodeHeartbeat()
+        decoder.append(maxFrame + trailing)
+        val first = decoder.next()
+        val second = decoder.next()
+        assertNotNull(first)
+        assertEquals(ProtocolFrames.MAX_PAYLOAD, first!!.payload.size)
+        assertNotNull(second)
+        assertEquals(ProtocolFrames.TYPE_HEARTBEAT, second!!.type)
+        assertEquals(0, decoder.buffered)
+    }
 }

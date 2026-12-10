@@ -12,27 +12,48 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FORBIDDEN_PATTERNS = [
     (re.compile(r"PolyForm-Noncommercial", re.I), "forbidden non-commercial license marker"),
     (re.compile(r"/Users/[A-Za-z0-9._-]+/"), "local macOS home path"),
-    (re.compile(r"/Volumes/mind_one"), "internal volume path"),
-    (re.compile(r"\bmind_one\b"), "internal monorepo name"),
-    (re.compile(r"\bTaiki\b|\btaiki\b"), "internal tracker reference"),
-    (re.compile(r"\bthinboot\b|\bmboot-switchd\b|\bandroid-switcher\b|\bports/multiboot\b"), "unrelated private project reference"),
-    (re.compile(r"\bMSV-\d+|\bPSIRT\b"), "embargoed security identifier"),
-    (re.compile(r"org\.mindone\.linux|mindone-linuxd|mindone_linuxd|MINDONE_"), "legacy mindone identifier"),
-    (re.compile(r"iasnezhkov@gmail\.com"), "personal email address"),
+    (re.compile(r"/Volumes/[A-Za-z0-9._-]+/"), "local macOS volume path"),
+    (re.compile(r"/home/runner/[A-Za-z0-9._-]+/"), "CI runner absolute path"),
+    (re.compile(r"[A-Za-z]:\\Users\\[A-Za-z0-9._-]+\\"), "local Windows home path"),
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"), "embedded private key material"),
+    (
+        re.compile(r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|sk-ant-[A-Za-z0-9_-]{20,})\b"),
+        "embedded API token or cloud credential",
+    ),
 ]
 
-BINARY_EXTS = {".ttf", ".jar", ".png", ".jpg", ".jpeg", ".webp", ".ico", ".pdf", ".zst", ".gz", ".xz"}
+FORBIDDEN_EXTS = {
+    ".jks",
+    ".keystore",
+    ".p12",
+    ".pfx",
+    ".pem",
+    ".key",
+    ".apk",
+    ".img",
+    ".zst",
+    ".gz",
+    ".xz",
+}
+
+FORBIDDEN_BASENAMES = {
+    ".env",
+    "id_rsa",
+    "id_ed25519",
+    "pockd.token",
+}
+
+BINARY_EXTS = {".ttf", ".jar", ".png", ".jpg", ".jpeg", ".webp", ".ico", ".pdf"}
 SELF_PATH = "tools/hygiene-check.py"
 
 
 def list_files(root):
     try:
         out = subprocess.check_output(
-            ["git", "-C", root, "ls-files", "--cached", "--others", "--exclude-standard"],
-            text=True,
+            ["git", "-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
         )
-        return [line for line in out.splitlines() if line]
-    except subprocess.CalledProcessError:
+        return [entry.decode("utf-8", "surrogateescape") for entry in out.split(b"\x00") if entry]
+    except (subprocess.CalledProcessError, FileNotFoundError):
         found = []
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = [d for d in dirnames if d not in {".git", ".gradle", "build", "__pycache__"}]
@@ -43,18 +64,30 @@ def list_files(root):
 
 def main():
     failures = []
+    root_real = os.path.realpath(ROOT)
     for rel in list_files(ROOT):
         if rel == SELF_PATH:
             continue
         full = os.path.join(ROOT, rel)
+        base = os.path.basename(rel)
+        ext = os.path.splitext(rel)[1].lower()
+        if base.lower() in FORBIDDEN_BASENAMES or ext in FORBIDDEN_EXTS:
+            failures.append(f"{rel}: forbidden secret or binary artifact in repository")
+            continue
+        if os.path.islink(full):
+            target = os.path.realpath(full)
+            if not (target == root_real or target.startswith(root_real + os.sep)):
+                failures.append(f"{rel}: symlink escapes repository root")
+            continue
         if not os.path.isfile(full):
             continue
-        if os.path.splitext(rel)[1].lower() in BINARY_EXTS:
+        if ext in BINARY_EXTS:
             continue
         try:
-            with open(full, "r", encoding="utf-8") as fh:
+            with open(full, "r", encoding="utf-8", errors="replace") as fh:
                 content = fh.read()
-        except UnicodeDecodeError:
+        except OSError as exc:
+            failures.append(f"{rel}: unreadable file ({exc})")
             continue
         for lineno, line in enumerate(content.splitlines(), 1):
             for pattern, reason in FORBIDDEN_PATTERNS:

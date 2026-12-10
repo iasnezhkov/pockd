@@ -601,6 +601,7 @@ export class AdbClient {
     this.pendingRead = null;
     this.nextLocalId = 1;
     this.rxOverflow = new Uint8Array(0);
+    this.broken = false;
   }
 
   static async requestDevice({
@@ -638,6 +639,9 @@ export class AdbClient {
   }
 
   async readExact(length, timeoutMs = 0) {
+    if (this.broken) {
+      throw new AdbError('ADB USB transport was desynchronized; reconnect USB', 'TRANSPORT_BROKEN');
+    }
     if (length === 0) {
       return new Uint8Array(0);
     }
@@ -661,6 +665,10 @@ export class AdbClient {
       if (deadline > 0) {
         const left = deadline - Date.now();
         if (left <= 0) {
+          if (offset > 0) {
+            this.broken = true;
+            await this.close().catch(() => {});
+          }
           throw new AdbError(`ADB USB read timed out after ${timeoutMs} ms`, 'ADB_TIMEOUT');
         }
         let timerId = null;
@@ -675,6 +683,9 @@ export class AdbClient {
         } catch (err) {
           if (err?.code !== 'ADB_TIMEOUT') {
             this.pendingRead = null;
+          } else if (offset > 0) {
+            this.broken = true;
+            await this.close().catch(() => {});
           }
           throw err;
         } finally {
@@ -711,7 +722,18 @@ export class AdbClient {
         'BAD_PACKET_LENGTH',
       );
     }
-    const data = header.dataLength > 0 ? await this.readExact(header.dataLength, timeoutMs) : new Uint8Array(0);
+    let data = new Uint8Array(0);
+    if (header.dataLength > 0) {
+      try {
+        data = await this.readExact(header.dataLength, timeoutMs);
+      } catch (err) {
+        if (err?.code === 'ADB_TIMEOUT') {
+          this.broken = true;
+          await this.close().catch(() => {});
+        }
+        throw err;
+      }
+    }
     return { ...header, data };
   }
 
@@ -835,8 +857,11 @@ export class AdbClient {
         if (closed) {
           return null;
         }
-        while (true) {
+        while (!closed) {
           const pkt = await client.readPacket(chunkTimeoutMs);
+          if (closed) {
+            return null;
+          }
           if (pkt.arg1 !== localId) {
             continue;
           }
@@ -854,6 +879,7 @@ export class AdbClient {
             return null;
           }
         }
+        return null;
       },
       async close() {
         if (closed) {
@@ -925,7 +951,7 @@ export class AdbClient {
   }
 
   async execShellV1(command, { timeoutMs = 0 } = {}) {
-    const wrapped = `{ ${command}; }; __pockd_rc=$?; printf '\\n__POCKD_EXIT_%d__\\n' "$__pockd_rc"`;
+    const wrapped = `{\n${command}\n}; __pockd_rc=$?; printf '\\n__POCKD_EXIT_%d__\\n' "$__pockd_rc"`;
     const stream = await this.openStream(`shell:${wrapped}`, { timeoutMs });
     const chunks = [];
     try {
@@ -1036,7 +1062,8 @@ export class AdbClient {
       const replyId = decoder.decode(replyHeader.subarray(0, 4));
       const replyArg = new DataView(replyHeader.buffer, replyHeader.byteOffset + 4, 4).getUint32(0, true);
       if (replyId === 'FAIL') {
-        const msgBytes = replyArg > 0 ? await readSyncExact(replyArg) : new Uint8Array(0);
+        const msgLen = Math.min(replyArg, 65536);
+        const msgBytes = msgLen > 0 ? await readSyncExact(msgLen) : new Uint8Array(0);
         throw new AdbError(`ADB sync push failed for ${remotePath}: ${decoder.decode(msgBytes)}`, 'SYNC_FAIL');
       }
       if (replyId !== 'OKAY') {
@@ -1062,8 +1089,8 @@ export class AdbClient {
     }
   }
 
-  async openTcpSocket(port) {
-    const stream = await this.openStream(`tcp:${port}`);
+  async openTcpSocket(port, { timeoutMs = DEFAULT_ADB_IO_TIMEOUT_MS } = {}) {
+    const stream = await this.openStream(`tcp:${port}`, { timeoutMs });
     return {
       async writeText(text) {
         await stream.write(encoder.encode(text));
@@ -1071,38 +1098,38 @@ export class AdbClient {
       async write(bytes) {
         await stream.write(bytes);
       },
-      async readUntilLines(minLines = 3, { timeoutMs = 4000 } = {}) {
+      async readUntilLines(minLines = 3, { timeoutMs: readTimeoutMs = 4000 } = {}) {
         const chunks = [];
         let collected = '';
-        const deadline = Date.now() + timeoutMs;
-        let pendingRead = null;
-        while (Date.now() < deadline) {
-          const remaining = Math.max(50, deadline - Date.now());
-          if (!pendingRead) {
-            pendingRead = stream.readChunk();
-          }
-          let timerId = null;
-          const timeoutPromise = new Promise((resolve) => {
-            timerId = setTimeout(() => resolve('TIMEOUT'), remaining);
-          });
-          const chunk = await Promise.race([pendingRead, timeoutPromise]);
-          if (timerId !== null) {
-            clearTimeout(timerId);
-          }
-          if (chunk === 'TIMEOUT') {
-            await stream.close().catch(() => {});
-            await pendingRead.catch(() => {});
+        const deadline = Date.now() + readTimeoutMs;
+        while (true) {
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) {
             break;
           }
-          pendingRead = null;
+          let chunk;
+          try {
+            chunk = await stream.readChunk(remaining);
+          } catch (err) {
+            if (err?.code === 'ADB_TIMEOUT') {
+              break;
+            }
+            throw err;
+          }
           if (chunk === null) {
             break;
           }
           chunks.push(chunk);
           collected = decoder.decode(concatBytes(chunks));
-          const nonEmptyLines = collected.split(/\r?\n/).filter((l) => l.trim().length > 0);
-          if (nonEmptyLines.length >= minLines) {
-            break;
+          const lastNewline = collected.lastIndexOf('\n');
+          if (lastNewline >= 0) {
+            const completeLines = collected
+              .slice(0, lastNewline)
+              .split(/\r?\n/)
+              .filter((l) => l.trim().length > 0);
+            if (completeLines.length >= minLines) {
+              break;
+            }
           }
         }
         return collected;

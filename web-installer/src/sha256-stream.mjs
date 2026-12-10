@@ -158,6 +158,38 @@ export class Sha256Hasher {
   }
 }
 
+export function hmacSha256Hex(keyText, msgText) {
+  const enc = new TextEncoder();
+  const rawKey = enc.encode(String(keyText));
+  const msgBytes = enc.encode(String(msgText));
+  const blockKey = new Uint8Array(64);
+  if (rawKey.byteLength > 64) {
+    const hashed = new Sha256Hasher().update(rawKey).digestBytes();
+    blockKey.set(hashed, 0);
+  } else {
+    blockKey.set(rawKey, 0);
+  }
+  const ipad = new Uint8Array(64);
+  const opad = new Uint8Array(64);
+  for (let i = 0; i < 64; i += 1) {
+    ipad[i] = blockKey[i] ^ 0x36;
+    opad[i] = blockKey[i] ^ 0x5c;
+  }
+  const inner = new Sha256Hasher().update(ipad).update(msgBytes).digestBytes();
+  return new Sha256Hasher().update(opad).update(inner).digestHex();
+}
+
+export function constantTimeEqualHex(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length === 0 || a.length !== b.length) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
 export function createSha256TapStream({ onChunk = null, signal = undefined } = {}) {
   const hasher = new Sha256Hasher();
   let digest = null;

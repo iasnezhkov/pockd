@@ -18,17 +18,23 @@ on:
       publish_r2:
         description: Upload release artifacts and manifest to Cloudflare R2 mirror
         required: false
-        default: true
+        default: false
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -40,6 +46,7 @@ jobs:
           set -euo pipefail
           python3 tools/hygiene-check.py
           python3 -m unittest discover -s rootfs/tests -v
+          python3 -m py_compile rootfs/build-rootfs.py rootfs/bin/pockd_bridge.py rootfs/bin/open-url rootfs/bin/notify-android rootfs/bin/ask-android rootfs/bin/keep-awake tools/hygiene-check.py tools/sign-daemon.py web-installer/serve.py
           bash -n check.sh install.sh daemon/build-daemon.sh rootfs/bin/xdg-open
           cat install.sh | bash -s -- --help >/dev/null
           node --test web-installer/tests/*.test.mjs
@@ -49,6 +56,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -56,38 +65,70 @@ jobs:
           cache: gradle
       - name: Resolve release tag
         id: meta
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          TAG="$INPUT_TAG"
+          if ! [[ "$TAG" =~ ^v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+){0,7})?$ ]]; then
+            echo "ERROR: invalid release tag '$TAG'" >&2
+            exit 1
+          fi
+          printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
       - name: Build and verify pockd-arm64 daemon
         env:
+          TAG: ${{ steps.meta.outputs.tag }}
           POCKD_NDK_ROOT: ${{ env.ANDROID_NDK_LATEST_HOME }}
         run: |
           set -euo pipefail
-          bash daemon/build-daemon.sh
-      - name: Build signed release APK
+          if [ -n "${POCKD_UPDATE_PUBKEY_HEX:-}" ]; then
+            echo "ERROR: POCKD_UPDATE_PUBKEY_HEX must not be overridden during official release builds" >&2
+            exit 1
+          fi
+          POCKD_DAEMON_VERSION="${TAG#v}" bash daemon/build-daemon.sh
+      - name: Build signed release APK and sign daemon manifest
         env:
+          TAG: ${{ steps.meta.outputs.tag }}
           POCKD_KEYSTORE_BASE64: ${{ secrets.POCKD_KEYSTORE_BASE64 }}
           POCKD_KEYSTORE_PASSWORD: ${{ secrets.POCKD_KEYSTORE_PASSWORD }}
           POCKD_KEY_ALIAS: ${{ secrets.POCKD_KEY_ALIAS }}
           POCKD_KEY_PASSWORD: ${{ secrets.POCKD_KEY_PASSWORD }}
+          POCKD_DAEMON_ED25519_KEY_B64: ${{ secrets.POCKD_DAEMON_ED25519_KEY_B64 }}
         run: |
           set -euo pipefail
           if [ -z "${POCKD_KEYSTORE_BASE64:-}" ] || [ -z "${POCKD_KEYSTORE_PASSWORD:-}" ] || [ -z "${POCKD_KEY_ALIAS:-}" ] || [ -z "${POCKD_KEY_PASSWORD:-}" ]; then
             echo "ERROR: release signing secrets (POCKD_KEYSTORE_BASE64, POCKD_KEYSTORE_PASSWORD, POCKD_KEY_ALIAS, POCKD_KEY_PASSWORD) are required." >&2
             exit 1
           fi
+          if [ -z "${POCKD_DAEMON_ED25519_KEY_B64:-}" ]; then
+            echo "ERROR: POCKD_DAEMON_ED25519_KEY_B64 secret is required to sign pockd-arm64.sig." >&2
+            exit 1
+          fi
           KEYSTORE_PATH="$RUNNER_TEMP/pockd-release.jks"
+          DAEMON_KEY_PATH="$RUNNER_TEMP/pockd-daemon-ed25519.pem"
           printf '%s' "$POCKD_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
-          chmod 0600 "$KEYSTORE_PATH"
-          trap 'rm -f "$KEYSTORE_PATH"' EXIT
-          POCKD_KEYSTORE_PATH="$KEYSTORE_PATH" ./gradlew --console=plain --no-daemon :app:testDebugUnitTest :app:assembleRelease
+          printf '%s' "$POCKD_DAEMON_ED25519_KEY_B64" | base64 -d > "$DAEMON_KEY_PATH"
+          chmod 0600 "$KEYSTORE_PATH" "$DAEMON_KEY_PATH"
+          trap 'rm -f "$KEYSTORE_PATH" "$DAEMON_KEY_PATH"' EXIT
+          POCKD_HOST_BIN="$PWD/daemon/build/pockd-host" POCKD_KEYSTORE_PATH="$KEYSTORE_PATH" ./gradlew --console=plain --no-daemon :app:testDebugUnitTest :app:assembleRelease
+          test -f app/build/pockd-live-e2e.ok
           mkdir -p dist-bin
-          cp app/build/outputs/apk/release/app-release.apk "dist-bin/pockd-${{ steps.meta.outputs.tag }}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "dist-bin/pockd-${TAG}.apk"
           cp daemon/build/pockd-arm64 dist-bin/pockd-arm64
+          python3 tools/sign-daemon.py sign \
+            --key "$DAEMON_KEY_PATH" \
+            --binary dist-bin/pockd-arm64 \
+            --version "${TAG#v}" \
+            --arch arm64 \
+            --output dist-bin/pockd-arm64.sig
+          python3 tools/sign-daemon.py verify \
+            --binary dist-bin/pockd-arm64 \
+            --sig dist-bin/pockd-arm64.sig \
+            --header daemon/SelfUpdate.h \
+            --expected-version "${TAG#v}" \
+            --expected-arch arm64
           apksigner="$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort | tail -n 1)"
-          "$apksigner" verify --verbose "dist-bin/pockd-${{ steps.meta.outputs.tag }}.apk"
+          "$apksigner" verify --verbose "dist-bin/pockd-${TAG}.apk"
       - uses: actions/upload-artifact@v4
         with:
           name: binaries
@@ -106,6 +147,8 @@ jobs:
             size_mb: 1024
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -119,19 +162,23 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y e2fsprogs zstd
       - name: Build and compress rootfs image
+        env:
+          DISTRO: ${{ matrix.distro }}
+          SIZE_MB: ${{ matrix.size_mb }}
         run: |
           set -euo pipefail
           mkdir -p dist-rootfs
-          RAW_IMG="dist-rootfs/rootfs-${{ matrix.distro }}-arm64.img"
+          RAW_IMG="dist-rootfs/rootfs-${DISTRO}-arm64.img"
           ZST_IMG="${RAW_IMG}.zst"
-          python3 rootfs/build-rootfs.py --distro "${{ matrix.distro }}" --size-mb "${{ matrix.size_mb }}" --output "$RAW_IMG"
+          python3 rootfs/build-rootfs.py --distro "$DISTRO" --size-mb "$SIZE_MB" --output "$RAW_IMG"
           MANIFEST_CONTENT="$(debugfs -R 'cat /etc/pockd-rootfs.json' "$RAW_IMG")"
           if printf '%s' "$MANIFEST_CONTENT" | grep -Eq '(/home/runner|/Users/|/Volumes/)'; then
             echo "ERROR: host build path leaked into /etc/pockd-rootfs.json" >&2
             exit 1
           fi
           RAW_BYTES="$(stat -c %s "$RAW_IMG")"
-          printf '%s\n' "$RAW_BYTES" > "dist-rootfs/rootfs-${{ matrix.distro }}-arm64.raw_bytes"
+          printf '%s\n' "$RAW_BYTES" > "dist-rootfs/rootfs-${DISTRO}-arm64.raw_bytes"
+          sha256sum "$RAW_IMG" | awk '{print $1}' > "dist-rootfs/rootfs-${DISTRO}-arm64.raw_sha256"
           zstd -19 --long=27 -T0 --rm "$RAW_IMG" -o "$ZST_IMG"
       - uses: actions/upload-artifact@v4
         with:
@@ -141,31 +188,43 @@ jobs:
   publish:
     needs: [build-binaries, build-rootfs]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           path: release-staging
           merge-multiple: true
       - name: Resolve release metadata and generate SHA256SUMS + manifest.json
         id: release_meta
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          INPUT_PRERELEASE: ${{ github.event.inputs.prerelease || 'false' }}
         run: |
           set -euo pipefail
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          PRERELEASE="${{ github.event.inputs.prerelease || 'false' }}"
+          TAG="$INPUT_TAG"
+          if ! [[ "$TAG" =~ ^v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+){0,7})?$ ]]; then
+            echo "ERROR: invalid release tag '$TAG'" >&2
+            exit 1
+          fi
+          PRERELEASE="$INPUT_PRERELEASE"
           if [[ "$TAG" == *-* ]]; then
             PRERELEASE="true"
           fi
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+          printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
+          printf 'prerelease=%s\n' "$PRERELEASE" >> "$GITHUB_OUTPUT"
 
           mkdir -p release-out
           cp "release-staging/pockd-${TAG}.apk" release-out/
           cp release-staging/pockd-arm64 release-out/
+          cp release-staging/pockd-arm64.sig release-out/
           cp release-staging/rootfs-debian-arm64.img.zst release-out/
           cp release-staging/rootfs-alpine-arm64.img.zst release-out/
 
-          (cd release-out && sha256sum "pockd-${TAG}.apk" pockd-arm64 rootfs-debian-arm64.img.zst rootfs-alpine-arm64.img.zst > SHA256SUMS)
+          (cd release-out && sha256sum "pockd-${TAG}.apk" pockd-arm64 pockd-arm64.sig rootfs-debian-arm64.img.zst rootfs-alpine-arm64.img.zst > SHA256SUMS)
 
           python3 - "$TAG" "$PRERELEASE" <<'PY'
           import datetime
@@ -189,10 +248,13 @@ jobs:
 
           apk = out_dir / f"pockd-{tag}.apk"
           daemon = out_dir / "pockd-arm64"
+          daemon_sig = out_dir / "pockd-arm64.sig"
           deb = out_dir / "rootfs-debian-arm64.img.zst"
           alp = out_dir / "rootfs-alpine-arm64.img.zst"
           deb_raw = int((staging / "rootfs-debian-arm64.raw_bytes").read_text().strip())
           alp_raw = int((staging / "rootfs-alpine-arm64.raw_bytes").read_text().strip())
+          deb_raw_sha = (staging / "rootfs-debian-arm64.raw_sha256").read_text().strip().lower()
+          alp_raw_sha = (staging / "rootfs-alpine-arm64.raw_sha256").read_text().strip().lower()
           now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
           manifest = {
@@ -215,10 +277,18 @@ jobs:
                       "compressed_bytes": daemon.stat().st_size,
                       "raw_bytes": daemon.stat().st_size,
                   },
+                  "daemon_sig": {
+                      "filename": daemon_sig.name,
+                      "url": f"{base}/{daemon_sig.name}",
+                      "sha256": sha256_file(daemon_sig),
+                      "compressed_bytes": daemon_sig.stat().st_size,
+                      "raw_bytes": daemon_sig.stat().st_size,
+                  },
                   "rootfs_debian": {
                       "filename": deb.name,
                       "url": f"{base}/{deb.name}",
                       "sha256": sha256_file(deb),
+                      "raw_sha256": deb_raw_sha,
                       "compression": "zstd",
                       "compressed_bytes": deb.stat().st_size,
                       "raw_bytes": deb_raw,
@@ -227,6 +297,7 @@ jobs:
                       "filename": alp.name,
                       "url": f"{base}/{alp.name}",
                       "sha256": sha256_file(alp),
+                      "raw_sha256": alp_raw_sha,
                       "compression": "zstd",
                       "compressed_bytes": alp.stat().st_size,
                       "raw_bytes": alp_raw,
@@ -251,11 +322,12 @@ jobs:
       - name: Create Draft GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release_meta.outputs.tag }}
+          PRERELEASE: ${{ steps.release_meta.outputs.prerelease }}
         run: |
           set -euo pipefail
-          TAG="${{ steps.release_meta.outputs.tag }}"
           EXTRA_FLAGS=()
-          if [ "${{ steps.release_meta.outputs.prerelease }}" = "true" ]; then
+          if [ "$PRERELEASE" = "true" ]; then
             EXTRA_FLAGS+=(--prerelease)
           fi
           gh release create "$TAG" \
@@ -265,12 +337,13 @@ jobs:
             "${EXTRA_FLAGS[@]}" \
             "release-out/pockd-${TAG}.apk" \
             release-out/pockd-arm64 \
+            release-out/pockd-arm64.sig \
             release-out/rootfs-debian-arm64.img.zst \
             release-out/rootfs-alpine-arm64.img.zst \
             release-out/SHA256SUMS \
             release-out/manifest.json
       - name: Sync release artifacts and catalog to Cloudflare R2 mirror
-        if: ${{ github.event_name == 'push' || github.event.inputs.publish_r2 == 'true' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.publish_r2 == 'true' }}
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -279,22 +352,28 @@ jobs:
           AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          TAG: ${{ steps.release_meta.outputs.tag }}
+          PRERELEASE: ${{ steps.release_meta.outputs.prerelease }}
         run: |
           set -euo pipefail
           if [ -z "${AWS_ACCESS_KEY_ID:-}" ] || [ -z "${AWS_SECRET_ACCESS_KEY:-}" ] || [ -z "${R2_ENDPOINT:-}" ] || [ -z "${R2_BUCKET:-}" ]; then
-            echo "R2 mirror secrets not configured; skipping R2 sync"
-            exit 0
+            echo "ERROR: publish_r2=true requested, but R2 mirror secrets are missing" >&2
+            exit 1
           fi
-          TAG="${{ steps.release_meta.outputs.tag }}"
-          PRERELEASE="${{ steps.release_meta.outputs.prerelease }}"
-          for f in "pockd-${TAG}.apk" pockd-arm64 rootfs-debian-arm64.img.zst rootfs-alpine-arm64.img.zst SHA256SUMS manifest.json; do
+          for f in "pockd-${TAG}.apk" pockd-arm64 pockd-arm64.sig rootfs-debian-arm64.img.zst rootfs-alpine-arm64.img.zst SHA256SUMS manifest.json; do
             aws s3 cp "release-out/${f}" "s3://${R2_BUCKET}/pockd/${TAG}/${f}" \
               --endpoint-url "$R2_ENDPOINT" \
               --cache-control "public, max-age=31536000, immutable"
           done
           EXISTING_CATALOG="release-out/releases-existing.json"
-          if ! aws s3 cp "s3://${R2_BUCKET}/pockd/releases.json" "$EXISTING_CATALOG" --endpoint-url "$R2_ENDPOINT" 2>/dev/null; then
+          HEAD_ERR="$(aws s3api head-object --bucket "$R2_BUCKET" --key "pockd/releases.json" --endpoint-url "$R2_ENDPOINT" 2>&1 >/dev/null || true)"
+          if [ -z "$HEAD_ERR" ]; then
+            aws s3 cp "s3://${R2_BUCKET}/pockd/releases.json" "$EXISTING_CATALOG" --endpoint-url "$R2_ENDPOINT"
+          elif printf '%s' "$HEAD_ERR" | grep -Eq '(404|Not Found|NoSuchKey)'; then
             printf '{"schema":"pockd-releases-v1","latest":"","releases":[]}\n' > "$EXISTING_CATALOG"
+          else
+            echo "ERROR: failed to query existing R2 catalog: $HEAD_ERR" >&2
+            exit 1
           fi
           python3 - "$TAG" "$PRERELEASE" <<'PY'
           import json

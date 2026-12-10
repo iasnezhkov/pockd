@@ -317,6 +317,172 @@ void testTokenAuth(const std::string& workDir) {
              __LINE__);
 }
 
+void testHashing() {
+  gCurrentTest = "Hashing";
+
+  checkEqualString(pockd::sha256Hex(""),
+                   "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                   "sha256 empty vector", __FILE__, __LINE__);
+  checkEqualString(pockd::sha256Hex("abc"),
+                   "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                   "sha256 abc vector", __FILE__, __LINE__);
+  checkEqualString(
+      pockd::sha256Hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+      "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+      "sha256 multi block vector", __FILE__, __LINE__);
+  checkEqualString(pockd::sha256Hex(repeatString('a', 1000000)),
+                   "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0",
+                   "sha256 one million a vector", __FILE__, __LINE__);
+  checkEqualString(pockd::sha256Hex(repeatString('a', 55)),
+                   pockd::sha256Hex(repeatString('a', 55)), "sha256 is deterministic", __FILE__,
+                   __LINE__);
+  checkEqualInt(static_cast<long long>(pockd::sha256Hex("x").size()), 64, "sha256 hex length",
+                __FILE__, __LINE__);
+
+  checkEqualString(pockd::hmacSha256Hex(repeatString('\x0b', 20), "Hi There"),
+                   "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+                   "hmac rfc4231 case 1", __FILE__, __LINE__);
+  checkEqualString(pockd::hmacSha256Hex("Jefe", "what do ya want for nothing?"),
+                   "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+                   "hmac rfc4231 case 2", __FILE__, __LINE__);
+  checkEqualString(pockd::hmacSha256Hex(repeatString('\xaa', 20), repeatString('\xdd', 50)),
+                   "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe",
+                   "hmac rfc4231 case 3", __FILE__, __LINE__);
+  checkEqualString(
+      pockd::hmacSha256Hex(repeatString('\xaa', 131),
+                           "Test Using Larger Than Block-Size Key - Hash Key First"),
+      "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54",
+      "hmac rfc4231 case 6 with oversize key", __FILE__, __LINE__);
+
+  const std::string clientNonce = repeatString('1', 64);
+  const std::string serverNonce = repeatString('2', 64);
+  const std::string serverProof = pockd::TokenAuth::buildProof(
+      kTestToken, pockd::kServerProofLabel, clientNonce, serverNonce);
+  const std::string clientProof = pockd::TokenAuth::buildProof(
+      kTestToken, pockd::kClientProofLabel, clientNonce, serverNonce);
+  checkEqualInt(static_cast<long long>(serverProof.size()), 64, "server proof hex length",
+                __FILE__, __LINE__);
+  checkFalse(serverProof == clientProof, "server and client proofs are domain separated", __FILE__,
+             __LINE__);
+  checkTrue(pockd::TokenAuth::verifyHmacProof(kTestToken, pockd::kClientProofLabel, clientNonce,
+                                              serverNonce, clientProof),
+            "client proof verifies", __FILE__, __LINE__);
+  checkFalse(pockd::TokenAuth::verifyHmacProof(kTestToken, pockd::kClientProofLabel, clientNonce,
+                                               serverNonce, serverProof),
+             "server proof is not accepted as a client proof", __FILE__, __LINE__);
+  checkFalse(pockd::TokenAuth::verifyHmacProof(kTestToken, pockd::kClientProofLabel, clientNonce,
+                                               repeatString('3', 64), clientProof),
+             "proof is bound to the server nonce", __FILE__, __LINE__);
+  checkFalse(pockd::TokenAuth::verifyHmacProof(kTestToken, pockd::kClientProofLabel,
+                                               repeatString('4', 64), serverNonce, clientProof),
+             "proof is bound to the client nonce", __FILE__, __LINE__);
+  checkFalse(pockd::TokenAuth::verifyHmacProof(repeatString('f', 64), pockd::kClientProofLabel,
+                                               clientNonce, serverNonce, clientProof),
+             "proof is bound to the token", __FILE__, __LINE__);
+  checkFalse(pockd::TokenAuth::verifyHmacProof(kTestToken, pockd::kClientProofLabel, clientNonce,
+                                               serverNonce, "not-hex"),
+             "malformed proof rejected", __FILE__, __LINE__);
+}
+
+void testFsckRunner(const std::string& workDir) {
+  gCurrentTest = "Fsck";
+  using pockd::ContainerRuntime;
+  using pockd::FsckStatus;
+
+  checkTrue(ContainerRuntime::classifyE2fsckExit(true, 0, false, false) == FsckStatus::kClean,
+            "exit 0 is clean", __FILE__, __LINE__);
+  checkTrue(ContainerRuntime::classifyE2fsckExit(true, 1, false, false) == FsckStatus::kRepaired,
+            "exit 1 is repaired", __FILE__, __LINE__);
+  checkTrue(ContainerRuntime::classifyE2fsckExit(true, 2, false, false) == FsckStatus::kRepaired,
+            "exit 2 is repaired", __FILE__, __LINE__);
+  checkTrue(ContainerRuntime::classifyE2fsckExit(true, 3, false, false) == FsckStatus::kRepaired,
+            "exit 3 is repaired", __FILE__, __LINE__);
+  for (const int code : {4, 8, 16, 32, 128}) {
+    checkTrue(ContainerRuntime::classifyE2fsckExit(true, code, false, false) ==
+                  FsckStatus::kFailed,
+              "uncorrected exit code fails closed", __FILE__, __LINE__);
+  }
+  checkTrue(ContainerRuntime::classifyE2fsckExit(false, -1, true, false) == FsckStatus::kFailed,
+            "signal death fails closed", __FILE__, __LINE__);
+  checkTrue(ContainerRuntime::classifyE2fsckExit(false, -1, false, true) == FsckStatus::kFailed,
+            "timeout fails closed", __FILE__, __LINE__);
+
+  checkEqualString(pockd::fsckStatusName(FsckStatus::kNone), "none", "status name none", __FILE__,
+                   __LINE__);
+  checkEqualString(pockd::fsckStatusName(FsckStatus::kClean), "clean", "status name clean",
+                   __FILE__, __LINE__);
+  checkEqualString(pockd::fsckStatusName(FsckStatus::kRepaired), "repaired",
+                   "status name repaired", __FILE__, __LINE__);
+  checkEqualString(pockd::fsckStatusName(FsckStatus::kSkipped), "skipped", "status name skipped",
+                   __FILE__, __LINE__);
+  checkEqualString(pockd::fsckStatusName(FsckStatus::kFailed), "failed", "status name failed",
+                   __FILE__, __LINE__);
+
+  const std::string imagePath = workDir + "/fake-rootfs.img";
+  checkTrue(writeTextFile(imagePath, "not a real image\n", 0600), "write fake image", __FILE__,
+            __LINE__);
+
+  struct ExitCase {
+    int code;
+    FsckStatus expected;
+  };
+  static const ExitCase kCases[] = {
+      {0, FsckStatus::kClean},
+      {1, FsckStatus::kRepaired},
+      {2, FsckStatus::kRepaired},
+      {4, FsckStatus::kFailed},
+      {8, FsckStatus::kFailed},
+  };
+  for (const ExitCase& entry : kCases) {
+    const std::string scriptPath = workDir + "/fake-e2fsck-" + std::to_string(entry.code);
+    const std::string script = "#!/bin/sh\nprintf 'fake e2fsck %s\\n' \"$2\"\nexit " +
+                               std::to_string(entry.code) + "\n";
+    checkTrue(writeTextFile(scriptPath, script, 0755), "write fake e2fsck", __FILE__, __LINE__);
+    const ContainerRuntime::FsckOutcome outcome =
+        ContainerRuntime::runE2fsck(scriptPath, imagePath, 5000);
+    checkTrue(outcome.status == entry.expected,
+              (std::string("fake e2fsck exit ") + std::to_string(entry.code) + " classified")
+                  .c_str(),
+              __FILE__, __LINE__);
+    checkEqualInt(outcome.exitCode, entry.code, "fake e2fsck exit code captured", __FILE__,
+                  __LINE__);
+    checkFalse(outcome.timedOut, "fake e2fsck did not time out", __FILE__, __LINE__);
+    if (entry.expected == FsckStatus::kFailed) {
+      checkContains(outcome.diagnostic, "exit code", __FILE__, __LINE__);
+      checkContains(outcome.diagnostic, "fake e2fsck", __FILE__, __LINE__);
+    }
+  }
+
+  const std::string slowPath = workDir + "/fake-e2fsck-slow";
+  checkTrue(writeTextFile(slowPath, "#!/bin/sh\nsleep 5\nexit 0\n", 0755), "write slow e2fsck",
+            __FILE__, __LINE__);
+  const ContainerRuntime::FsckOutcome slow =
+      ContainerRuntime::runE2fsck(slowPath, imagePath, 300);
+  checkTrue(slow.timedOut, "slow e2fsck reports a timeout", __FILE__, __LINE__);
+  checkTrue(slow.status == FsckStatus::kFailed, "slow e2fsck fails closed", __FILE__, __LINE__);
+  checkContains(slow.diagnostic, "timed out", __FILE__, __LINE__);
+
+  const ContainerRuntime::FsckOutcome missing =
+      ContainerRuntime::runE2fsck(workDir + "/does-not-exist", imagePath, 1000);
+  checkTrue(missing.status == FsckStatus::kSkipped, "missing e2fsck is skipped", __FILE__,
+            __LINE__);
+  checkContains(missing.diagnostic, "absent", __FILE__, __LINE__);
+
+  const ContainerRuntime::FsckOutcome unconfigured =
+      ContainerRuntime::runE2fsck("", imagePath, 1000);
+  checkTrue(unconfigured.status == FsckStatus::kSkipped, "no e2fsck binary is skipped", __FILE__,
+            __LINE__);
+
+  checkEqualString(ContainerRuntime::locateE2fsck("/custom/e2fsck"), "/custom/e2fsck",
+                   "configured e2fsck path wins", __FILE__, __LINE__);
+
+  std::string spaceError;
+  std::string spaceWarning;
+  checkTrue(pockd::ContainerRuntime::checkHostFreeSpace(imagePath, spaceError, spaceWarning),
+            "free space preflight passes on the test filesystem", __FILE__, __LINE__);
+  checkTrue(spaceError.empty(), "no free space error", __FILE__, __LINE__);
+}
+
 void testJson() {
   gCurrentTest = "Json";
   using pockd::JsonParser;
@@ -363,6 +529,27 @@ void testJson() {
                    __LINE__);
   checkFalse(JsonParser::parse("[1,2", value, error), "unterminated array", __FILE__, __LINE__);
   checkFalse(JsonParser::parse("", value, error), "empty document", __FILE__, __LINE__);
+
+  const auto buildObjectWithKeys = [](std::size_t count) {
+    std::string out = "{";
+    for (std::size_t index = 0; index < count; ++index) {
+      if (index > 0) {
+        out.push_back(',');
+      }
+      out.append("\"k");
+      out.append(std::to_string(index));
+      out.append("\":1");
+    }
+    out.push_back('}');
+    return out;
+  };
+  checkTrue(JsonParser::parse(buildObjectWithKeys(64), value, error), "64 object members accepted",
+            __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(value.objectValue().size()), 64, "64 members parsed",
+                __FILE__, __LINE__);
+  checkFalse(JsonParser::parse(buildObjectWithKeys(65), value, error), "65 object members rejected",
+             __FILE__, __LINE__);
+  checkContains(error, "too many members", __FILE__, __LINE__);
 
   std::string deep;
   for (std::size_t index = 0; index < 64; ++index) {
@@ -430,6 +617,12 @@ void testBridgeValidator() {
              __LINE__);
   checkFalse(BridgeValidator::validateUrl("https://[]/x", error), "empty ipv6 literal", __FILE__,
              __LINE__);
+  checkFalse(BridgeValidator::validateUrl("https://bad_host.example/x", error),
+             "underscore in host", __FILE__, __LINE__);
+  checkFalse(BridgeValidator::validateUrl("https://bad%20host.example/x", error),
+             "percent in host", __FILE__, __LINE__);
+  checkFalse(BridgeValidator::validateUrl("https://bad~host.example/x", error),
+             "tilde in host", __FILE__, __LINE__);
   checkFalse(BridgeValidator::validateUrl("http://user@host:8080/x", error),
              "userinfo with host and port", __FILE__, __LINE__);
   const std::string longestUrl = "http://h/" + repeatString('a', 2048 - 9);
@@ -638,6 +831,76 @@ void testBridgeValidator() {
   checkFalse(BridgeValidator::parseSyncContext("{\"content\":\"ok\",\"extra\":1}", contextText,
                                                error),
              "sync context rejects unknown key", __FILE__, __LINE__);
+
+  checkTrue(BridgeValidator::parseRequest(
+                "{\"cmd\":\"notify\",\"title\":\"caf\\u00e9 \\u65e5\\u672c\"}", request, error),
+            "notify accepts valid utf-8", __FILE__, __LINE__);
+  checkFalse(BridgeValidator::parseRequest("{\"cmd\":\"notify\",\"title\":\"a\\u0085b\"}", request,
+                                           error),
+             "notify rejects a C1 control", __FILE__, __LINE__);
+  checkContains(error, "bidi", __FILE__, __LINE__);
+  checkFalse(BridgeValidator::parseRequest("{\"cmd\":\"notify\",\"title\":\"a\\u009fb\"}", request,
+                                           error),
+             "notify rejects the last C1 control", __FILE__, __LINE__);
+  for (const char* escape : {"\\u202a", "\\u202e", "\\u2066", "\\u2069"}) {
+    const std::string payload =
+        std::string("{\"cmd\":\"notify\",\"title\":\"a") + escape + "b\"}";
+    checkFalse(BridgeValidator::parseRequest(payload, request, error),
+               "notify rejects a bidi override or isolate", __FILE__, __LINE__);
+  }
+  checkTrue(BridgeValidator::parseRequest("{\"cmd\":\"notify\",\"title\":\"a\\u200eb\"}", request,
+                                          error),
+            "notify still accepts a plain left-to-right mark", __FILE__, __LINE__);
+  checkFalse(BridgeValidator::parseRequest(std::string("{\"cmd\":\"notify\",\"title\":\"a\xC3\"}"),
+                                           request, error),
+             "notify rejects a truncated utf-8 sequence", __FILE__, __LINE__);
+  checkContains(error, "UTF-8", __FILE__, __LINE__);
+  checkFalse(BridgeValidator::parseRequest(
+                 std::string("{\"cmd\":\"notify\",\"title\":\"a\xC0\xAF" "b\"}"), request, error),
+             "notify rejects an overlong utf-8 sequence", __FILE__, __LINE__);
+  checkFalse(BridgeValidator::parseRequest(
+                 std::string("{\"cmd\":\"notify\",\"title\":\"a\xED\xA0\x80\"}"), request, error),
+             "notify rejects a utf-8 encoded surrogate", __FILE__, __LINE__);
+  checkFalse(BridgeValidator::parseRequest(
+                 std::string("{\"cmd\":\"notify\",\"title\":\"a\x80\x80\"}"), request, error),
+             "notify rejects a stray continuation byte", __FILE__, __LINE__);
+
+  checkFalse(BridgeValidator::parseSyncContext(
+                 "{\"content\":\"before <!-- pockd-context:start --> after\"}", contextText, error),
+             "sync context rejects the start marker", __FILE__, __LINE__);
+  checkContains(error, "marker", __FILE__, __LINE__);
+  checkFalse(BridgeValidator::parseSyncContext(
+                 "{\"content\":\"before <!-- pockd-context:end --> after\"}", contextText, error),
+             "sync context rejects the end marker", __FILE__, __LINE__);
+  checkFalse(BridgeValidator::parseSyncContext("{\"content\":\"a\\u202eb\"}", contextText, error),
+             "sync context rejects a bidi override", __FILE__, __LINE__);
+  checkFalse(BridgeValidator::parseSyncContext(std::string("{\"content\":\"a\xC3\"}"), contextText,
+                                               error),
+             "sync context rejects invalid utf-8", __FILE__, __LINE__);
+  checkTrue(BridgeValidator::parseSyncContext("{\"content\":\"caf\\u00e9\\nnext\"}", contextText,
+                                              error),
+            "sync context accepts valid utf-8", __FILE__, __LINE__);
+
+  checkFalse(BridgeValidator::validateUrl("http://host:0/x", error), "port zero rejected", __FILE__,
+             __LINE__);
+  checkFalse(BridgeValidator::validateUrl("http://host:65536/x", error), "port overflow rejected",
+             __FILE__, __LINE__);
+  checkFalse(BridgeValidator::validateUrl("http://host:80x/x", error), "non numeric port rejected",
+             __FILE__, __LINE__);
+  checkFalse(BridgeValidator::validateUrl("http://host:/x", error), "empty port rejected", __FILE__,
+             __LINE__);
+  checkFalse(BridgeValidator::validateUrl("http://host:80:90/x", error), "double port rejected",
+             __FILE__, __LINE__);
+  checkFalse(BridgeValidator::validateUrl("http://-host/x", error), "leading hyphen host rejected",
+             __FILE__, __LINE__);
+  checkFalse(BridgeValidator::validateUrl("http://ho..st/x", error), "empty label rejected",
+             __FILE__, __LINE__);
+  checkFalse(BridgeValidator::validateUrl("http://[zzzz]/x", error), "bad ipv6 literal rejected",
+             __FILE__, __LINE__);
+  checkTrue(BridgeValidator::validateUrl("http://host:65535/x", error), "max port accepted",
+            __FILE__, __LINE__);
+  checkTrue(BridgeValidator::validateUrl("https://sub.example.co.uk/x", error),
+            "multi label host accepted", __FILE__, __LINE__);
 }
 
 void testProtocol() {
@@ -757,6 +1020,25 @@ void testProtocol() {
   checkFalse(reader.append(repeatString('x', 20).c_str(), 20), "overflow detected", __FILE__,
              __LINE__);
 
+  pockd::LineReader strictFirst(8);
+  checkFalse(strictFirst.append("0123456789\n", 11), "an oversize completed line is rejected",
+             __FILE__, __LINE__);
+  pockd::LineReader strictLater(8);
+  checkTrue(strictLater.append("short\n", 6), "a short line is accepted", __FILE__, __LINE__);
+  checkFalse(strictLater.append("0123456789abc\n", 14), "an oversize later line is rejected",
+             __FILE__, __LINE__);
+  pockd::LineReader strictHidden(8);
+  checkFalse(strictHidden.append("0123456789\nok", 13),
+             "an oversize line hidden before a short tail is rejected", __FILE__, __LINE__);
+  pockd::LineReader strictExact(8);
+  checkTrue(strictExact.append("01234567\n", 9), "a line of exactly the limit is accepted",
+            __FILE__, __LINE__);
+  pockd::LineReader strictSplit(8);
+  checkTrue(strictSplit.append("0123", 4), "a partial line below the limit is accepted", __FILE__,
+            __LINE__);
+  checkFalse(strictSplit.append("456789\n", 7), "a split line over the limit is rejected", __FILE__,
+             __LINE__);
+
   pockd::LineReader remainderReader(64);
   checkTrue(remainderReader.append("ATTACH main 80 24\n\x01\x00\x00\x00\x01Z", 24),
             "append attach and frame", __FILE__, __LINE__);
@@ -824,6 +1106,57 @@ void testDnsSync() {
   checkEqualString(DnsSync::formatResolvConf({}),
                    "nameserver 8.8.8.8\nnameserver 1.1.1.1\noptions timeout:1 attempts:2\n",
                    "resolv conf fallback", __FILE__, __LINE__);
+
+  checkTrue(DnsSync::isValidZoneId("wlan0"), "zone id wlan0", __FILE__, __LINE__);
+  checkTrue(DnsSync::isValidZoneId("eth_0.1-2"), "zone id charset", __FILE__, __LINE__);
+  checkFalse(DnsSync::isValidZoneId(""), "empty zone id", __FILE__, __LINE__);
+  checkTrue(DnsSync::isValidZoneId(repeatString('a', 15)), "15 byte zone id", __FILE__, __LINE__);
+  checkFalse(DnsSync::isValidZoneId(repeatString('a', 16)), "16 byte zone id", __FILE__, __LINE__);
+  checkFalse(DnsSync::isValidZoneId("wlan 0"), "zone id with space", __FILE__, __LINE__);
+  checkFalse(DnsSync::isValidZoneId("../etc"), "zone id with traversal", __FILE__, __LINE__);
+  checkFalse(DnsSync::isValidIpv6("fe80::1%wlan0;id"), "ipv6 zone command injection", __FILE__,
+             __LINE__);
+  checkFalse(DnsSync::isValidIpv6("fe80::1%wlan0 extra"), "ipv6 zone with space", __FILE__,
+             __LINE__);
+  checkFalse(DnsSync::isValidIpv6("fe80::1%/etc/passwd"), "ipv6 zone with slash", __FILE__,
+             __LINE__);
+  checkFalse(DnsSync::isValidIpv6("fe80::1%\nnameserver 1.2.3.4"), "ipv6 zone with newline",
+             __FILE__, __LINE__);
+  checkFalse(DnsSync::isValidIpv6("fe80::1%" + repeatString('z', 16)), "ipv6 zone too long",
+             __FILE__, __LINE__);
+  checkTrue(DnsSync::isValidIpv6("fe80::1%eth0"), "ipv6 zone still accepted", __FILE__, __LINE__);
+  checkFalse(DnsSync::isValidAddress("fe80::1%wlan0;id"), "injected zone is not a valid address",
+             __FILE__, __LINE__);
+
+  using pockd::ContainerRuntime;
+  std::vector<std::string> candidates =
+      ContainerRuntime::buildDnsCandidateList({"103.5.140.7"}, {"9.9.9.9"});
+  checkEqualInt(static_cast<long long>(candidates.size()), 2, "explicit plus system servers",
+                __FILE__, __LINE__);
+  checkEqualString(candidates[0], "103.5.140.7", "explicit server first", __FILE__, __LINE__);
+  bool paddedWithPublicResolver = false;
+  for (const std::string& candidate : candidates) {
+    if (candidate == DnsSync::kFallbackPrimary || candidate == DnsSync::kFallbackSecondary) {
+      paddedWithPublicResolver = true;
+    }
+  }
+  checkFalse(paddedWithPublicResolver, "explicit servers are not padded with public resolvers",
+             __FILE__, __LINE__);
+  checkEqualString(DnsSync::formatResolvConf(candidates),
+                   "nameserver 103.5.140.7\nnameserver 9.9.9.9\noptions timeout:1 attempts:2\n",
+                   "explicit resolv conf has no forced fallback", __FILE__, __LINE__);
+
+  candidates = ContainerRuntime::buildDnsCandidateList({}, {});
+  checkEqualInt(static_cast<long long>(candidates.size()), 2, "fallback pair when nothing is known",
+                __FILE__, __LINE__);
+  checkEqualString(candidates[0], DnsSync::kFallbackPrimary, "fallback primary", __FILE__,
+                   __LINE__);
+  candidates = ContainerRuntime::buildDnsCandidateList({"bogus"}, {"also-bogus"});
+  checkEqualString(candidates[0], DnsSync::kFallbackPrimary, "fallback when nothing is valid",
+                   __FILE__, __LINE__);
+  candidates = ContainerRuntime::buildDnsCandidateList({"fe80::1%wlan0;id"}, {});
+  checkEqualString(candidates[0], DnsSync::kFallbackPrimary,
+                   "an injected zone id never reaches resolv.conf", __FILE__, __LINE__);
 }
 
 void testMountPlan() {
@@ -955,6 +1288,17 @@ void testMountPlan() {
   checkFalse(MountPlan::isBindType(MountType::kDevPts), "devpts is not bind", __FILE__, __LINE__);
 
   checkFalse(entries[0].noSuid, "default rootfs allows sudo", __FILE__, __LINE__);
+  checkEqualString(entries[0].data, "errors=remount-ro",
+                   "ext4 rootfs remounts read-only on error", __FILE__, __LINE__);
+  checkTrue(entries[0].noDev, "ext4 rootfs is nodev", __FILE__, __LINE__);
+  checkTrue(entries[0].noAtime, "ext4 rootfs is noatime", __FILE__, __LINE__);
+  checkTrue(entries[7].noExec, "the bridge runtime directory is noexec", __FILE__, __LINE__);
+  checkTrue(entries[7].noSuid && entries[7].noDev, "the bridge runtime directory is nosuid nodev",
+            __FILE__, __LINE__);
+  checkTrue(directoryEntries[0].data.empty(), "a directory rootfs carries no ext4 options",
+            __FILE__, __LINE__);
+  checkEqualString(pockd::kExt4RootfsOptions, "errors=remount-ro", "ext4 option constant",
+                   __FILE__, __LINE__);
   checkEqualString(entries[1].data, "hidepid=2", "proc uses hidepid=2", __FILE__, __LINE__);
   for (const auto& entry : entries) {
     if (entry.label == "shared") {
@@ -988,10 +1332,21 @@ struct LiveFixture {
   std::string bridgePath;
   std::string resolvPath;
   std::string contextHome;
+  std::string imagePath;
   std::unique_ptr<pockd::Daemon> daemon;
   std::thread worker;
   int port = 0;
 };
+
+bool createSparseFile(const std::string& path, std::uint64_t bytes) {
+  const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  if (fd < 0) {
+    return false;
+  }
+  const bool ok = ::ftruncate(fd, static_cast<off_t>(bytes)) == 0;
+  ::close(fd);
+  return ok;
+}
 
 bool startLiveDaemon(LiveFixture& fixture) {
   fixture.workDir = makeTemporaryDirectory();
@@ -999,7 +1354,17 @@ bool startLiveDaemon(LiveFixture& fixture) {
   fixture.bridgePath = fixture.workDir + "/bridge.sock";
   fixture.resolvPath = fixture.workDir + "/resolv.conf";
   fixture.contextHome = fixture.workDir + "/home";
+  fixture.imagePath = fixture.workDir + "/rootfs.img";
   if (!writeTextFile(fixture.tokenPath, std::string(kTestToken) + "\n", 0600)) {
+    return false;
+  }
+  if (!createSparseFile(fixture.imagePath, 4ull * 1024ull * 1024ull)) {
+    return false;
+  }
+  const std::string mockE2fsck = fixture.workDir + "/mock-e2fsck";
+  const std::string mockResize2fs = fixture.workDir + "/mock-resize2fs";
+  if (!writeTextFile(mockE2fsck, "#!/bin/sh\nprintf 'pockd mock fsck clean\\n'\nexit 0\n", 0755) ||
+      !writeTextFile(mockResize2fs, "#!/bin/sh\nexit 0\n", 0755)) {
     return false;
   }
 
@@ -1018,9 +1383,11 @@ bool startLiveDaemon(LiveFixture& fixture) {
   config.runtime.contextHomePath = fixture.contextHome;
   config.runtime.dnsOverride = {"9.9.9.9", "9.9.9.9", "nonsense"};
   config.runtime.mount.mountPoint = fixture.workDir + "/root";
-  config.runtime.mount.rootfsPath = fixture.workDir + "/rootfs.img";
+  config.runtime.mount.rootfsPath = fixture.imagePath;
   config.runtime.mount.runtimeHostPath = fixture.workDir;
   config.runtime.mount.mountShared = false;
+  config.runtime.e2fsckPath = mockE2fsck;
+  config.runtime.resize2fsPath = mockResize2fs;
   config.authTimeoutMilliseconds = 1500;
 
   fixture.daemon = std::make_unique<pockd::Daemon>(config);
@@ -1141,7 +1508,7 @@ void testLiveControl(LiveFixture& fixture) {
   }
   checkEqualString(resolvContent,
                    "nameserver 103.5.140.7\nnameserver 103.5.140.8\nnameserver 9.9.9.9\n"
-                   "nameserver 8.8.8.8\noptions timeout:1 attempts:2\n",
+                   "options timeout:1 attempts:2\n",
                    "resolv args content", __FILE__, __LINE__);
 
   checkTrue(client.send("SYNC_DNS not-an-ip\n") && client.readLine(response, 3000),
@@ -1150,17 +1517,33 @@ void testLiveControl(LiveFixture& fixture) {
 
   checkTrue(client.send("STATUS\n") && client.readLine(response, 3000), "status version", __FILE__,
             __LINE__);
-  checkContains(response, "\"version\":\"0.1.0\"", __FILE__, __LINE__);
+  checkContains(response, std::string("\"version\":\"") + pockd::kDaemonVersion + "\"", __FILE__,
+                __LINE__);
   checkContains(response, "\"allow_sudo\":true", __FILE__, __LINE__);
   checkContains(response, "\"uid\":6500", __FILE__, __LINE__);
 
+  checkContains(response, "\"fsck_status\":\"none\"", __FILE__, __LINE__);
+  checkContains(response, "\"direct_io\":false", __FILE__, __LINE__);
+  checkContains(response, "\"pid_ns\":false", __FILE__, __LINE__);
+  pockd::JsonValue statusFields;
+  checkTrue(pockd::JsonParser::parse(response.substr(3), statusFields, jsonError),
+            "status json with isolation fields", __FILE__, __LINE__);
+  for (const char* key : {"pid_ns", "ipc_ns", "uts_ns", "hidepid", "direct_io", "fsck_status"}) {
+    checkTrue(statusFields.hasKey(key), (std::string("status has ") + key).c_str(), __FILE__,
+              __LINE__);
+  }
+
   checkTrue(client.send("SET_SUDO off\n") && client.readLine(response, 3000), "set sudo off",
             __FILE__, __LINE__);
-  checkEqualString(response, "OK {\"allow_sudo\":false,\"restart_required\":false}",
+  checkEqualString(response,
+                   "OK {\"allow_sudo\":false,\"active_allow_sudo\":true,"
+                   "\"restart_required\":false}",
                    "set sudo off reply", __FILE__, __LINE__);
   checkTrue(client.send("SET_SUDO on\n") && client.readLine(response, 3000), "set sudo on",
             __FILE__, __LINE__);
-  checkEqualString(response, "OK {\"allow_sudo\":true,\"restart_required\":false}",
+  checkEqualString(response,
+                   "OK {\"allow_sudo\":true,\"active_allow_sudo\":true,"
+                   "\"restart_required\":false}",
                    "set sudo on reply", __FILE__, __LINE__);
 
   checkTrue(client.send("SYNC_CONTEXT {\"content\":\"# pockd\\nUse ask-android\"}\n") &&
@@ -1404,6 +1787,380 @@ void testLiveBridge(LiveFixture& fixture) {
   subscriber.close();
 }
 
+bool requestChallenge(StreamClient& client, int port, const std::string& clientNonce,
+                      std::string& serverNonce, std::string& serverProof) {
+  serverNonce.clear();
+  serverProof.clear();
+  if (!client.connectTcp(port)) {
+    return false;
+  }
+  if (!client.send("AUTH_CHALLENGE " + clientNonce + "\n")) {
+    return false;
+  }
+  std::string response;
+  if (!client.readLine(response, 3000)) {
+    return false;
+  }
+  const std::vector<std::string> words = pockd::splitWhitespace(response);
+  if (words.size() != 3 || words[0] != "CHALLENGE") {
+    return false;
+  }
+  serverNonce = words[1];
+  serverProof = words[2];
+  return true;
+}
+
+void testLiveMutualAuth(LiveFixture& fixture) {
+  gCurrentTest = "MutualAuth";
+  const std::string clientNonce = repeatString('a', 64);
+  std::string response;
+
+  StreamClient client;
+  std::string serverNonce;
+  std::string serverProof;
+  checkTrue(requestChallenge(client, fixture.port, clientNonce, serverNonce, serverProof),
+            "daemon answers AUTH_CHALLENGE", __FILE__, __LINE__);
+  checkTrue(pockd::TokenAuth::isValidHexToken(serverNonce), "server nonce is 64 hex", __FILE__,
+            __LINE__);
+  checkTrue(pockd::TokenAuth::isValidHexToken(serverProof), "server proof is 64 hex", __FILE__,
+            __LINE__);
+  checkEqualString(serverProof,
+                   pockd::TokenAuth::buildProof(kTestToken, pockd::kServerProofLabel, clientNonce,
+                                                serverNonce),
+                   "server proves it holds the token", __FILE__, __LINE__);
+  checkFalse(serverProof == pockd::TokenAuth::buildProof(repeatString('b', 64),
+                                                         pockd::kServerProofLabel, clientNonce,
+                                                         serverNonce),
+             "a spoofed server proof does not verify", __FILE__, __LINE__);
+  const std::string clientProof = pockd::TokenAuth::buildProof(
+      kTestToken, pockd::kClientProofLabel, clientNonce, serverNonce);
+  checkTrue(client.send("AUTH_PROOF " + clientProof + "\n") && client.readLine(response, 3000),
+            "send client proof", __FILE__, __LINE__);
+  checkEqualString(response, "OK", "mutual auth accepted", __FILE__, __LINE__);
+  checkTrue(client.send("PING\n") && client.readLine(response, 3000), "ping after mutual auth",
+            __FILE__, __LINE__);
+  checkEqualString(response, "PONG", "mutual auth session works", __FILE__, __LINE__);
+  checkTrue(client.send("STATUS\n") && client.readLine(response, 3000), "status after mutual auth",
+            __FILE__, __LINE__);
+  checkTrue(response.rfind("OK ", 0) == 0, "status after mutual auth ok", __FILE__, __LINE__);
+  client.close();
+
+  StreamClient second;
+  std::string secondNonce;
+  std::string secondProof;
+  checkTrue(requestChallenge(second, fixture.port, clientNonce, secondNonce, secondProof),
+            "second challenge answered", __FILE__, __LINE__);
+  checkFalse(secondNonce == serverNonce, "the daemon issues a fresh server nonce per handshake",
+             __FILE__, __LINE__);
+  second.close();
+
+  StreamClient wrongProof;
+  std::string wrongNonce;
+  std::string wrongServerProof;
+  checkTrue(requestChallenge(wrongProof, fixture.port, clientNonce, wrongNonce, wrongServerProof),
+            "challenge for the wrong proof case", __FILE__, __LINE__);
+  checkTrue(wrongProof.send("AUTH_PROOF " + repeatString('f', 64) + "\n") &&
+                wrongProof.readLine(response, 3000),
+            "send a wrong client proof", __FILE__, __LINE__);
+  checkEqualString(response, "ERR unauthorized", "a wrong client proof is rejected", __FILE__,
+                   __LINE__);
+  wrongProof.close();
+
+  StreamClient replay;
+  std::string replayNonce;
+  std::string replayServerProof;
+  checkTrue(requestChallenge(replay, fixture.port, clientNonce, replayNonce, replayServerProof),
+            "challenge for the replay case", __FILE__, __LINE__);
+  checkTrue(replay.send("AUTH_PROOF " + clientProof + "\n") && replay.readLine(response, 3000),
+            "replay an old client proof", __FILE__, __LINE__);
+  checkEqualString(response, "ERR unauthorized", "a proof from a previous nonce is rejected",
+                   __FILE__, __LINE__);
+  replay.close();
+
+  StreamClient shortNonce;
+  checkTrue(shortNonce.connectTcp(fixture.port), "connect with a short nonce", __FILE__, __LINE__);
+  checkTrue(shortNonce.send("AUTH_CHALLENGE abc\n") && shortNonce.readLine(response, 3000),
+            "short nonce answered", __FILE__, __LINE__);
+  checkEqualString(response, "ERR unauthorized", "a malformed client nonce is rejected", __FILE__,
+                   __LINE__);
+  shortNonce.close();
+
+  StreamClient wrongVerb;
+  std::string verbNonce;
+  std::string verbProof;
+  checkTrue(requestChallenge(wrongVerb, fixture.port, clientNonce, verbNonce, verbProof),
+            "challenge for the wrong verb case", __FILE__, __LINE__);
+  checkTrue(wrongVerb.send("AUTH " + std::string(kTestToken) + "\n") &&
+                wrongVerb.readLine(response, 3000),
+            "plain AUTH inside a challenge", __FILE__, __LINE__);
+  checkEqualString(response, "ERR unauthorized",
+                   "the bearer token is not accepted in place of a proof", __FILE__, __LINE__);
+  wrongVerb.close();
+
+  StreamClient legacy;
+  checkTrue(authenticate(legacy, fixture.port, kTestToken, response),
+            "plain AUTH still works for the CLI", __FILE__, __LINE__);
+  checkEqualString(response, "OK", "legacy AUTH accepted", __FILE__, __LINE__);
+  legacy.close();
+}
+
+void testBridgeSaturation(LiveFixture& fixture) {
+  gCurrentTest = "BridgeSaturation";
+  std::vector<std::unique_ptr<StreamClient>> idle;
+  for (std::size_t index = 0; index < pockd::kMaxBridgeClients; ++index) {
+    auto bridge = std::make_unique<StreamClient>();
+    if (!bridge->connectUnix(fixture.bridgePath)) {
+      break;
+    }
+    idle.push_back(std::move(bridge));
+  }
+  checkEqualInt(static_cast<long long>(idle.size()),
+                static_cast<long long>(pockd::kMaxBridgeClients),
+                "every bridge slot can be taken by an idle container process", __FILE__, __LINE__);
+
+  std::string response;
+  StreamClient control;
+  checkTrue(authenticate(control, fixture.port, kTestToken, response),
+            "a control client still connects while the bridge is saturated", __FILE__, __LINE__);
+  checkEqualString(response, "OK", "control auth survives bridge saturation", __FILE__, __LINE__);
+  checkTrue(control.send("PING\n") && control.readLine(response, 3000),
+            "control ping while the bridge is saturated", __FILE__, __LINE__);
+  checkEqualString(response, "PONG", "control plane is never starved by bridge clients", __FILE__,
+                   __LINE__);
+  checkTrue(control.send("STATUS\n") && control.readLine(response, 3000),
+            "control status while the bridge is saturated", __FILE__, __LINE__);
+  checkTrue(response.rfind("OK ", 0) == 0, "status served under bridge saturation", __FILE__,
+            __LINE__);
+  control.close();
+
+  StreamClient overflow;
+  bool refused = false;
+  if (overflow.connectUnix(fixture.bridgePath)) {
+    if (overflow.readLine(response, 1500)) {
+      refused = response.find("too many clients") != std::string::npos;
+    }
+  }
+  checkTrue(refused, "the bridge refuses more than its own cap", __FILE__, __LINE__);
+  overflow.close();
+  idle.clear();
+}
+
+void testBridgeRateLimit(LiveFixture& fixture) {
+  gCurrentTest = "BridgeRateLimit";
+  StreamClient bridge;
+  checkTrue(bridge.connectUnix(fixture.bridgePath), "rate limit bridge connect", __FILE__,
+            __LINE__);
+
+  int accepted = 0;
+  int rejected = 0;
+  std::string rejection;
+  std::string response;
+  for (int attempt = 0; attempt < 12; ++attempt) {
+    if (!bridge.send("{\"cmd\":\"open_url\",\"url\":\"http://127.0.0.1:8777/burst\"}\n")) {
+      break;
+    }
+    if (!bridge.readLine(response, 3000)) {
+      break;
+    }
+    if (response.find("\"ok\":true") != std::string::npos) {
+      accepted += 1;
+      continue;
+    }
+    rejected += 1;
+    if (rejection.empty()) {
+      rejection = response;
+    }
+  }
+  checkTrue(accepted >= 1, "the first burst request is accepted", __FILE__, __LINE__);
+  checkTrue(accepted <= 6, "the burst is capped well below the request count", __FILE__, __LINE__);
+  checkTrue(rejected >= 4, "sustained open_url spam is throttled", __FILE__, __LINE__);
+  checkEqualString(rejection, "{\"ok\":false,\"error\":\"rate limit exceeded\"}",
+                   "rate limit rejection is clean json", __FILE__, __LINE__);
+  bridge.close();
+}
+
+void testDuplicateDaemonLock() {
+  gCurrentTest = "DuplicateDaemon";
+  const std::string workDir = makeTemporaryDirectory();
+  const std::string tokenPath = workDir + "/token";
+  const std::string unixPath = workDir + "/control.sock";
+  const std::string bridgePath = workDir + "/bridge.sock";
+  const std::string portPath = workDir + "/port";
+  const std::string lockPath = workDir + "/pockd.lock";
+  checkTrue(writeTextFile(tokenPath, std::string(kTestToken) + "\n", 0600),
+            "write duplicate test token", __FILE__, __LINE__);
+
+  pockd::ServerConfig config;
+  config.enableTcp = true;
+  config.tcpPort = 0;
+  config.enableUnix = true;
+  config.unixPath = unixPath;
+  config.tokenFilePath = tokenPath;
+  config.portFilePath = portPath;
+  config.bridgeSocketPath = bridgePath;
+  config.lockFilePath = lockPath;
+  config.runtime.hostPtyMode = true;
+  config.runtime.hostShell = "/bin/sh";
+  config.runtime.bridgeSocketHostPath = bridgePath;
+  config.runtime.resolvConfPath = workDir + "/resolv.conf";
+  config.runtime.contextHomePath = workDir + "/home";
+  config.runtime.mount.mountPoint = workDir + "/root";
+  config.runtime.mount.rootfsPath = workDir + "/rootfs.img";
+  config.runtime.mount.runtimeHostPath = workDir;
+  config.runtime.mount.mountShared = false;
+  config.authTimeoutMilliseconds = 1500;
+
+  auto live = std::make_unique<pockd::Daemon>(config);
+  std::string error;
+  checkTrue(live->initialize(error), "the first daemon initializes", __FILE__, __LINE__);
+  const int livePort = live->boundTcpPort();
+  std::thread worker([&live]() { live->run(); });
+
+  checkTrue(::access(unixPath.c_str(), F_OK) == 0, "live unix socket exists", __FILE__, __LINE__);
+  checkTrue(::access(bridgePath.c_str(), F_OK) == 0, "live bridge socket exists", __FILE__,
+            __LINE__);
+  checkTrue(::access(portPath.c_str(), F_OK) == 0, "live port file exists", __FILE__, __LINE__);
+
+  {
+    pockd::Daemon duplicate(config);
+    std::string duplicateError;
+    checkFalse(duplicate.initialize(duplicateError), "a duplicate daemon refuses to start",
+               __FILE__, __LINE__);
+    checkContains(duplicateError, lockPath, __FILE__, __LINE__);
+    checkContains(duplicateError, "already holds", __FILE__, __LINE__);
+  }
+
+  checkTrue(::access(unixPath.c_str(), F_OK) == 0,
+            "the failed duplicate did not unlink the live unix socket", __FILE__, __LINE__);
+  checkTrue(::access(bridgePath.c_str(), F_OK) == 0,
+            "the failed duplicate did not unlink the live bridge socket", __FILE__, __LINE__);
+  checkTrue(::access(portPath.c_str(), F_OK) == 0,
+            "the failed duplicate did not unlink the live port file", __FILE__, __LINE__);
+
+  std::string response;
+  StreamClient probe;
+  checkTrue(authenticate(probe, livePort, kTestToken, response),
+            "the live daemon still serves tcp after the duplicate failed", __FILE__, __LINE__);
+  checkEqualString(response, "OK", "live tcp auth still works", __FILE__, __LINE__);
+  checkTrue(probe.send("PING\n") && probe.readLine(response, 3000), "live tcp ping", __FILE__,
+            __LINE__);
+  checkEqualString(response, "PONG", "live tcp pong", __FILE__, __LINE__);
+  probe.close();
+
+  StreamClient unixProbe;
+  checkTrue(unixProbe.connectUnix(unixPath), "the live unix socket still accepts clients",
+            __FILE__, __LINE__);
+  checkTrue(unixProbe.send("AUTH " + std::string(kTestToken) + "\n") &&
+                unixProbe.readLine(response, 3000),
+            "live unix auth", __FILE__, __LINE__);
+  checkEqualString(response, "OK", "live unix auth accepted", __FILE__, __LINE__);
+  unixProbe.close();
+
+  StreamClient bridgeProbe;
+  checkTrue(bridgeProbe.connectUnix(bridgePath), "the live bridge socket still accepts clients",
+            __FILE__, __LINE__);
+  bridgeProbe.close();
+
+  live->requestStop();
+  if (worker.joinable()) {
+    worker.join();
+  }
+  live.reset();
+
+  checkTrue(::access(unixPath.c_str(), F_OK) != 0,
+            "the owning daemon unlinks its unix socket on shutdown", __FILE__, __LINE__);
+  checkTrue(::access(portPath.c_str(), F_OK) != 0,
+            "the owning daemon unlinks its port file on shutdown", __FILE__, __LINE__);
+
+  auto restarted = std::make_unique<pockd::Daemon>(config);
+  std::string restartError;
+  checkTrue(restarted->initialize(restartError),
+            "a new daemon can take the lock after a clean shutdown", __FILE__, __LINE__);
+  restarted->shutdown();
+  restarted.reset();
+
+  removeTree(workDir);
+}
+
+void testResizeSerialization() {
+  gCurrentTest = "ResizeSerialization";
+  const std::string workDir = makeTemporaryDirectory();
+  const std::string tokenPath = workDir + "/token";
+  const std::string imagePath = workDir + "/rootfs.img";
+  const std::string slowFsck = workDir + "/slow-e2fsck";
+  const std::string mockResize = workDir + "/mock-resize2fs";
+  checkTrue(writeTextFile(tokenPath, std::string(kTestToken) + "\n", 0600),
+            "write the serialization token", __FILE__, __LINE__);
+  checkTrue(createSparseFile(imagePath, 4ull * 1024ull * 1024ull),
+            "create the serialization image", __FILE__, __LINE__);
+  checkTrue(writeTextFile(slowFsck, "#!/bin/sh\nsleep 3\nexit 0\n", 0755), "write a slow e2fsck",
+            __FILE__, __LINE__);
+  checkTrue(writeTextFile(mockResize, "#!/bin/sh\nexit 0\n", 0755),
+            "write the serialization resize2fs", __FILE__, __LINE__);
+
+  pockd::ServerConfig config;
+  config.enableTcp = true;
+  config.tcpPort = 0;
+  config.tokenFilePath = tokenPath;
+  config.strictTokenMode = true;
+  config.runtime.hostPtyMode = true;
+  config.runtime.hostShell = "/bin/sh";
+  config.runtime.mount.mountPoint = workDir + "/root";
+  config.runtime.mount.rootfsPath = imagePath;
+  config.runtime.mount.runtimeHostPath = workDir;
+  config.runtime.mount.mountShared = false;
+  config.runtime.e2fsckPath = slowFsck;
+  config.runtime.resize2fsPath = mockResize;
+  config.authTimeoutMilliseconds = 1500;
+
+  auto daemon = std::make_unique<pockd::Daemon>(config);
+  std::string error;
+  checkTrue(daemon->initialize(error), "the serialization daemon initializes", __FILE__, __LINE__);
+  const int port = daemon->boundTcpPort();
+  std::thread worker([&daemon]() { daemon->run(); });
+
+  std::string response;
+  StreamClient first;
+  checkTrue(authenticate(first, port, kTestToken, response), "first client auth", __FILE__,
+            __LINE__);
+  checkTrue(first.send("RESIZE_ROOTFS 8\n"), "start a slow resize", __FILE__, __LINE__);
+  pockd::sleepMilliseconds(500);
+
+  StreamClient second;
+  checkTrue(authenticate(second, port, kTestToken, response), "second client auth", __FILE__,
+            __LINE__);
+  checkTrue(second.send("RESIZE_ROOTFS 12\n") && second.readLine(response, 3000),
+            "second resize answered", __FILE__, __LINE__);
+  checkEqualString(response, "ERR another operation is in progress",
+                   "a concurrent resize is refused", __FILE__, __LINE__);
+  checkTrue(second.send("START\n") && second.readLine(response, 3000), "start during a resize",
+            __FILE__, __LINE__);
+  checkEqualString(response, "ERR another operation is in progress",
+                   "START is refused during a resize", __FILE__, __LINE__);
+  checkTrue(second.send("STATUS\n") && second.readLine(response, 3000), "status during a resize",
+            __FILE__, __LINE__);
+  checkTrue(response.rfind("OK ", 0) == 0, "STATUS stays responsive during a resize", __FILE__,
+            __LINE__);
+
+  checkTrue(first.readLine(response, 20000), "the slow resize answers", __FILE__, __LINE__);
+  checkTrue(response.rfind("OK ", 0) == 0, "the serialized resize succeeds", __FILE__, __LINE__);
+  checkContains(response, "\"rootfs_total_bytes\":8388608", __FILE__, __LINE__);
+  checkTrue(second.send("RESIZE_ROOTFS 12\n") && second.readLine(response, 20000),
+            "a later resize answers", __FILE__, __LINE__);
+  checkTrue(response.rfind("OK ", 0) == 0, "the lock is released after a resize", __FILE__,
+            __LINE__);
+  checkContains(response, "\"rootfs_total_bytes\":12582912", __FILE__, __LINE__);
+  first.close();
+  second.close();
+
+  daemon->requestStop();
+  if (worker.joinable()) {
+    worker.join();
+  }
+  daemon.reset();
+  removeTree(workDir);
+}
+
 void testLiveAttach(LiveFixture& fixture) {
   gCurrentTest = "LiveAttach";
   std::string response;
@@ -1572,6 +2329,714 @@ void testClientCap(LiveFixture& fixture) {
   checkTrue(recovered, "the daemon accepts clients again after the burst", __FILE__, __LINE__);
 }
 
+void testLiveRootfsStatus(LiveFixture& fixture) {
+  gCurrentTest = "LiveRootfsStatus";
+  std::string response;
+  std::string jsonError;
+  pockd::JsonValue status;
+
+  StreamClient client;
+  checkTrue(authenticate(client, fixture.port, kTestToken, response), "rootfs status auth",
+            __FILE__, __LINE__);
+
+  checkTrue(client.send("STATUS\n") && client.readLine(response, 3000), "status before resize",
+            __FILE__, __LINE__);
+  checkTrue(pockd::JsonParser::parse(response.substr(3), status, jsonError), "status parses",
+            __FILE__, __LINE__);
+  for (const char* key : {"rootfs_total_bytes", "rootfs_used_bytes", "rootfs_free_bytes",
+                          "rootfs_image_bytes", "data_free_bytes", "fsck_status", "fsck_message",
+                          "self_update_supported"}) {
+    checkTrue(status.hasKey(key), (std::string("status has ") + key).c_str(), __FILE__, __LINE__);
+  }
+  checkEqualInt(static_cast<long long>(status.find("rootfs_total_bytes")->numberValue()),
+                4ll * 1024 * 1024, "the stopped image reports its file size", __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(status.find("rootfs_image_bytes")->numberValue()),
+                4ll * 1024 * 1024, "status reports the image file size", __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(status.find("rootfs_used_bytes")->numberValue()), -1,
+                "used bytes are unknown until the rootfs is mounted", __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(status.find("rootfs_free_bytes")->numberValue()), -1,
+                "free bytes are unknown until the rootfs is mounted", __FILE__, __LINE__);
+  checkTrue(status.find("data_free_bytes")->numberValue() > 0, "data free bytes are measured",
+            __FILE__, __LINE__);
+  checkEqualString(status.find("fsck_message")->stringValue(), "",
+                   "no fsck message before any check", __FILE__, __LINE__);
+  checkFalse(status.find("self_update_supported")->boolValue(),
+             "self-update is unsupported without a state directory", __FILE__, __LINE__);
+
+  checkTrue(client.send("RESIZE_ROOTFS\n") && client.readLine(response, 3000),
+            "resize without an argument", __FILE__, __LINE__);
+  checkContains(response, "ERR expected RESIZE_ROOTFS <target_mb>", __FILE__, __LINE__);
+  checkTrue(client.send("RESIZE_ROOTFS 0\n") && client.readLine(response, 3000), "resize to zero",
+            __FILE__, __LINE__);
+  checkContains(response, "ERR expected RESIZE_ROOTFS <target_mb>", __FILE__, __LINE__);
+  checkTrue(client.send("RESIZE_ROOTFS 131073\n") && client.readLine(response, 3000),
+            "resize above the cap", __FILE__, __LINE__);
+  checkContains(response, "ERR expected RESIZE_ROOTFS <target_mb>", __FILE__, __LINE__);
+  checkTrue(client.send("RESIZE_ROOTFS 8 9\n") && client.readLine(response, 3000),
+            "resize with two arguments", __FILE__, __LINE__);
+  checkContains(response, "ERR expected RESIZE_ROOTFS <target_mb>", __FILE__, __LINE__);
+  checkTrue(client.send("RESIZE_ROOTFS twelve\n") && client.readLine(response, 3000),
+            "resize with a word", __FILE__, __LINE__);
+  checkContains(response, "ERR expected RESIZE_ROOTFS <target_mb>", __FILE__, __LINE__);
+  checkTrue(client.send("RESIZE_ROOTFS 2\n") && client.readLine(response, 3000), "resize smaller",
+            __FILE__, __LINE__);
+  checkContains(response, "ERR shrinking rootfs is not supported", __FILE__, __LINE__);
+  checkTrue(client.send("RESIZE_ROOTFS 4\n") && client.readLine(response, 3000),
+            "resize to the current size", __FILE__, __LINE__);
+  checkContains(response, "ERR shrinking rootfs is not supported", __FILE__, __LINE__);
+
+  checkTrue(client.send("RESIZE_ROOTFS 8\n") && client.readLine(response, 10000), "resize to 8 MiB",
+            __FILE__, __LINE__);
+  checkTrue(response.rfind("OK ", 0) == 0, "resize succeeded", __FILE__, __LINE__);
+  pockd::JsonValue resized;
+  checkTrue(pockd::JsonParser::parse(response.substr(3), resized, jsonError),
+            "resize reply is json", __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(resized.find("rootfs_total_bytes")->numberValue()),
+                8ll * 1024 * 1024, "resize reply reports the new total", __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(resized.find("rootfs_used_bytes")->numberValue()), -1,
+                "resize reply invalidates used bytes", __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(resized.find("rootfs_free_bytes")->numberValue()), -1,
+                "resize reply invalidates free bytes", __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(resized.find("rootfs_image_bytes")->numberValue()),
+                8ll * 1024 * 1024, "resize reply reports the grown image size", __FILE__, __LINE__);
+  checkTrue(resized.find("data_free_bytes")->numberValue() > 0,
+            "resize reply refreshes the data free bytes", __FILE__, __LINE__);
+
+  struct stat imageInfo {};
+  checkTrue(::stat(fixture.imagePath.c_str(), &imageInfo) == 0, "the resized image exists",
+            __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(imageInfo.st_size), 8ll * 1024 * 1024,
+                "the image file grew on disk", __FILE__, __LINE__);
+
+  checkTrue(client.send("STATUS\n") && client.readLine(response, 3000), "status after resize",
+            __FILE__, __LINE__);
+  checkTrue(pockd::JsonParser::parse(response.substr(3), status, jsonError),
+            "status after resize parses", __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(status.find("rootfs_total_bytes")->numberValue()),
+                8ll * 1024 * 1024, "status reports the resized total", __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(status.find("rootfs_image_bytes")->numberValue()),
+                8ll * 1024 * 1024, "status reports the resized image size", __FILE__, __LINE__);
+  checkEqualString(status.find("fsck_status")->stringValue(), "clean",
+                   "the resize recorded a clean check", __FILE__, __LINE__);
+  checkEqualString(status.find("fsck_message")->stringValue(), "pockd mock fsck clean",
+                   "the resize recorded the check output", __FILE__, __LINE__);
+
+  checkTrue(client.send("SELF_UPDATE 65536 200\n") && client.readLine(response, 3000),
+            "self-update over a legacy session", __FILE__, __LINE__);
+  checkEqualString(response, "ERR mutual authentication required for self-update",
+                   "legacy auth cannot self-update", __FILE__, __LINE__);
+  client.close();
+
+  StreamClient mutual;
+  std::string serverNonce;
+  std::string serverProof;
+  const std::string clientNonce = repeatString('c', 64);
+  checkTrue(requestChallenge(mutual, fixture.port, clientNonce, serverNonce, serverProof),
+            "mutual challenge for self-update", __FILE__, __LINE__);
+  checkTrue(mutual.send("AUTH_PROOF " +
+                        pockd::TokenAuth::buildProof(kTestToken, pockd::kClientProofLabel,
+                                                     clientNonce, serverNonce) + "\n") &&
+                mutual.readLine(response, 3000),
+            "mutual auth for self-update", __FILE__, __LINE__);
+  checkEqualString(response, "OK", "mutual auth accepted for self-update", __FILE__, __LINE__);
+  checkTrue(mutual.send("SELF_UPDATE 65536 200\n") && mutual.readLine(response, 3000),
+            "self-update without a state directory", __FILE__, __LINE__);
+  checkEqualString(response, "ERR self-update not supported on this installation",
+                   "an unsupported installation refuses before reading any bytes", __FILE__,
+                   __LINE__);
+  mutual.close();
+}
+
+std::string findExecutable(const char* name) {
+  static const char* const kDirectories[] = {"/usr/bin", "/bin", "/usr/local/bin",
+                                             "/opt/homebrew/bin", "/usr/sbin", "/sbin"};
+  for (const char* directory : kDirectories) {
+    const std::string candidate = std::string(directory) + "/" + name;
+    if (::access(candidate.c_str(), X_OK) == 0) {
+      return candidate;
+    }
+  }
+  return std::string();
+}
+
+int runCapturedCommand(const std::vector<std::string>& arguments, std::string& output,
+                       const std::string& preferredToolDirectory = std::string()) {
+  output.clear();
+  if (arguments.empty()) {
+    return -1;
+  }
+  int outputPipe[2] = {-1, -1};
+  if (!pockd::createCloseOnExecPipe(outputPipe)) {
+    return -1;
+  }
+  std::string searchPath = "/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin";
+  if (!preferredToolDirectory.empty()) {
+    searchPath = preferredToolDirectory + ":" + searchPath;
+  }
+  pockd::ExecSpec spec;
+  spec.setProgram(arguments[0]);
+  spec.setArguments(arguments);
+  spec.setEnvironment({"PATH=" + searchPath, "LANG=C", "LC_ALL=C", "HOME=/tmp"});
+  spec.finalize();
+  const pid_t child = ::fork();
+  if (child < 0) {
+    ::close(outputPipe[0]);
+    ::close(outputPipe[1]);
+    return -1;
+  }
+  if (child == 0) {
+    ::close(outputPipe[0]);
+    const int devNull = ::open("/dev/null", O_RDONLY);
+    if (devNull >= 0) {
+      ::dup2(devNull, STDIN_FILENO);
+      if (devNull > STDERR_FILENO) {
+        ::close(devNull);
+      }
+    }
+    ::dup2(outputPipe[1], STDOUT_FILENO);
+    ::dup2(outputPipe[1], STDERR_FILENO);
+    if (outputPipe[1] > STDERR_FILENO) {
+      ::close(outputPipe[1]);
+    }
+    ::execve(spec.program(), spec.argv(), spec.envp());
+    ::_exit(127);
+  }
+  ::close(outputPipe[1]);
+  char buffer[4096];
+  while (true) {
+    const ssize_t received = ::read(outputPipe[0], buffer, sizeof(buffer));
+    if (received > 0) {
+      output.append(buffer, static_cast<std::size_t>(received));
+      continue;
+    }
+    if (received < 0 && errno == EINTR) {
+      continue;
+    }
+    break;
+  }
+  ::close(outputPipe[0]);
+  int status = 0;
+  while (::waitpid(child, &status, 0) < 0) {
+    if (errno != EINTR) {
+      return -1;
+    }
+  }
+  return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+std::string findEd25519Openssl(const std::string& workDir) {
+  static const char* const kDirectories[] = {"/opt/homebrew/bin", "/usr/local/bin", "/usr/bin",
+                                             "/bin", "/opt/homebrew/opt/openssl@3/bin"};
+  const std::string probePath = workDir + "/openssl-probe.pem";
+  for (const char* directory : kDirectories) {
+    const std::string candidate = std::string(directory) + "/openssl";
+    if (::access(candidate.c_str(), X_OK) != 0) {
+      continue;
+    }
+    ::unlink(probePath.c_str());
+    std::string output;
+    const int code = runCapturedCommand(
+        {candidate, "genpkey", "-algorithm", "ed25519", "-out", probePath}, output);
+    const bool usable = code == 0 && ::access(probePath.c_str(), R_OK) == 0;
+    ::unlink(probePath.c_str());
+    if (usable) {
+      return candidate;
+    }
+  }
+  return std::string();
+}
+
+bool readWholeFile(const std::string& path, std::string& out) {
+  out.clear();
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) {
+    return false;
+  }
+  char buffer[65536];
+  while (true) {
+    const ssize_t received = ::read(fd, buffer, sizeof(buffer));
+    if (received > 0) {
+      out.append(buffer, static_cast<std::size_t>(received));
+      continue;
+    }
+    if (received < 0 && errno == EINTR) {
+      continue;
+    }
+    break;
+  }
+  ::close(fd);
+  return true;
+}
+
+bool copyBinaryFile(const std::string& source, const std::string& destination, mode_t mode) {
+  std::string content;
+  if (!readWholeFile(source, content) || content.empty()) {
+    return false;
+  }
+  const int fd = ::open(destination.c_str(), O_WRONLY | O_CREAT | O_TRUNC, mode);
+  if (fd < 0) {
+    return false;
+  }
+  const bool ok = pockd::writeAllFd(fd, content) && ::fsync(fd) == 0;
+  ::close(fd);
+  return ok && ::chmod(destination.c_str(), mode) == 0;
+}
+
+int findFreeLoopbackPort() {
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) {
+    return 0;
+  }
+  struct sockaddr_in address {};
+  address.sin_family = AF_INET;
+  address.sin_port = 0;
+  if (::inet_pton(AF_INET, "127.0.0.1", &address.sin_addr) != 1 ||
+      ::bind(fd, reinterpret_cast<struct sockaddr*>(&address), sizeof(address)) != 0) {
+    ::close(fd);
+    return 0;
+  }
+  struct sockaddr_in actual {};
+  socklen_t length = sizeof(actual);
+  int port = 0;
+  if (::getsockname(fd, reinterpret_cast<struct sockaddr*>(&actual), &length) == 0) {
+    port = static_cast<int>(ntohs(actual.sin_port));
+  }
+  ::close(fd);
+  return port;
+}
+
+bool waitForAuthenticatedSession(StreamClient& client, int port, int timeoutMilliseconds) {
+  const std::int64_t deadline = pockd::monotonicMillisecondsNow() + timeoutMilliseconds;
+  while (pockd::monotonicMillisecondsNow() < deadline) {
+    std::string response;
+    if (authenticate(client, port, kTestToken, response) && response == "OK") {
+      return true;
+    }
+    client.close();
+    pockd::sleepMilliseconds(100);
+  }
+  return false;
+}
+
+bool openMutualSession(StreamClient& client, int port) {
+  const std::string clientNonce = repeatString('d', 64);
+  std::string serverNonce;
+  std::string serverProof;
+  if (!requestChallenge(client, port, clientNonce, serverNonce, serverProof)) {
+    return false;
+  }
+  const std::string clientProof = pockd::TokenAuth::buildProof(
+      kTestToken, pockd::kClientProofLabel, clientNonce, serverNonce);
+  std::string response;
+  return client.send("AUTH_PROOF " + clientProof + "\n") && client.readLine(response, 3000) &&
+         response == "OK";
+}
+
+bool awaitStreamEnd(int fd, int timeoutMilliseconds, bool& cleanEof) {
+  cleanEof = false;
+  const std::int64_t deadline = pockd::monotonicMillisecondsNow() + timeoutMilliseconds;
+  while (pockd::monotonicMillisecondsNow() < deadline) {
+    struct pollfd entry {};
+    entry.fd = fd;
+    entry.events = POLLIN;
+    const int ready = ::poll(&entry, 1, 200);
+    if (ready < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return false;
+    }
+    if (ready == 0) {
+      continue;
+    }
+    char scratch[4096];
+    const ssize_t received = ::read(fd, scratch, sizeof(scratch));
+    if (received > 0) {
+      continue;
+    }
+    if (received == 0) {
+      cleanEof = true;
+      return true;
+    }
+    if (errno == EINTR) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+bool sendSelfUpdate(StreamClient& client, const std::string& manifest, const std::string& binary,
+                    bool includeBinary, std::string& response) {
+  const std::string header = "SELF_UPDATE " + std::to_string(binary.size()) + " " +
+                             std::to_string(manifest.size()) + "\n";
+  if (!client.send(header) || !client.send(manifest)) {
+    return client.readLine(response, 15000);
+  }
+  if (includeBinary && !client.send(binary)) {
+    return client.readLine(response, 15000);
+  }
+  return client.readLine(response, 20000);
+}
+
+void testLiveSelfUpdate() {
+  gCurrentTest = "LiveSelfUpdate";
+
+  const char* daemonBinaryEnv = ::getenv("POCKD_TEST_DAEMON_BINARY");
+  const char* updateBinaryEnv = ::getenv("POCKD_TEST_UPDATE_BINARY");
+  const char* signToolEnv = ::getenv("POCKD_TEST_SIGN_TOOL");
+  const std::string python = findExecutable("python3");
+  if (daemonBinaryEnv == nullptr || updateBinaryEnv == nullptr || signToolEnv == nullptr ||
+      python.empty() || ::access(signToolEnv, R_OK) != 0 ||
+      ::access(daemonBinaryEnv, X_OK) != 0 || ::access(updateBinaryEnv, X_OK) != 0) {
+    std::fprintf(stdout,
+                 "SKIP [LiveSelfUpdate] needs POCKD_TEST_DAEMON_BINARY, "
+                 "POCKD_TEST_UPDATE_BINARY, POCKD_TEST_SIGN_TOOL and python3\n");
+    return;
+  }
+  if (pockd::SelfUpdate::compareSemver("9.9.9", pockd::kDaemonVersion) <= 0) {
+    std::fprintf(stdout, "SKIP [LiveSelfUpdate] the compiled version already exceeds 9.9.9\n");
+    return;
+  }
+
+  const std::string workDir = makeTemporaryDirectory();
+  const std::string openssl = findEd25519Openssl(workDir);
+  if (openssl.empty()) {
+    std::fprintf(stdout, "SKIP [LiveSelfUpdate] no openssl build with Ed25519 support found\n");
+    removeTree(workDir);
+    return;
+  }
+  const std::string opensslDirectory = pockd::parentDirectory(openssl);
+  const std::string binDir = workDir + "/bin";
+  const std::string stateDir = workDir + "/state";
+  const std::string livePath = binDir + "/pockd";
+  const std::string tokenPath = workDir + "/token";
+  const std::string portPath = workDir + "/port";
+  const std::string logPath = workDir + "/daemon.log";
+  const std::string keyPath = workDir + "/update-key.pem";
+  const std::string pubKeyPath = workDir + "/update-key.hex";
+  const std::string candidatePath = workDir + "/candidate";
+  const std::string signaturePath = workDir + "/candidate.sig";
+  checkTrue(pockd::ensureDirectory(binDir, 0700), "create the binary directory", __FILE__,
+            __LINE__);
+  checkTrue(pockd::ensureDirectory(stateDir, 0700), "create the state directory", __FILE__,
+            __LINE__);
+  checkTrue(writeTextFile(tokenPath, std::string(kTestToken) + "\n", 0600),
+            "write the self-update token", __FILE__, __LINE__);
+  checkTrue(copyBinaryFile(daemonBinaryEnv, livePath, 0700), "copy the live daemon binary",
+            __FILE__, __LINE__);
+  checkTrue(copyBinaryFile(updateBinaryEnv, candidatePath, 0755), "copy the candidate binary",
+            __FILE__, __LINE__);
+
+  std::string commandOutput;
+  checkEqualInt(runCapturedCommand({openssl, "genpkey", "-algorithm", "ed25519", "-out", keyPath},
+                                   commandOutput, opensslDirectory),
+                0, "generate a temporary Ed25519 key", __FILE__, __LINE__);
+  checkEqualInt(
+      runCapturedCommand({python, "-I", signToolEnv, "pubkey-hex", "--key", keyPath},
+                         commandOutput, opensslDirectory),
+      0, "export the temporary public key", __FILE__, __LINE__);
+  const std::string publicKeyHex(pockd::trimAscii(commandOutput));
+  checkEqualInt(static_cast<long long>(publicKeyHex.size()), 64, "the public key is 64 hex",
+                __FILE__, __LINE__);
+  checkTrue(writeTextFile(pubKeyPath, publicKeyHex + "\n", 0600), "write the public key file",
+            __FILE__, __LINE__);
+
+  unsigned char testKey[pockd::kEd25519PublicKeySize] = {0};
+  checkTrue(pockd::SelfUpdate::decodeHexLower(publicKeyHex, testKey, sizeof(testKey)),
+            "the exported key decodes", __FILE__, __LINE__);
+  checkTrue(pockd::ed25519IsAcceptablePublicKey(testKey),
+            "the exported key is a valid curve point", __FILE__, __LINE__);
+
+  const auto signCandidate = [&](const std::string& version, const std::string& output) {
+    std::string signOutput;
+    const int code = runCapturedCommand({python, "-I", signToolEnv, "sign", "--key", keyPath,
+                                         "--binary", candidatePath, "--version", version, "--arch",
+                                         "host", "--output", output},
+                                        signOutput, opensslDirectory);
+    if (code != 0) {
+      std::fprintf(stderr, "sign-daemon.py failed: %s\n", signOutput.c_str());
+    }
+    return code == 0;
+  };
+  checkTrue(signCandidate("9.9.9", signaturePath), "sign the candidate as 9.9.9", __FILE__,
+            __LINE__);
+  const std::string downgradePath = workDir + "/candidate-old.sig";
+  const std::string samePath = workDir + "/candidate-same.sig";
+  checkTrue(signCandidate("0.0.1", downgradePath), "sign the candidate as 0.0.1", __FILE__,
+            __LINE__);
+  checkTrue(signCandidate(pockd::kDaemonVersion, samePath), "sign the candidate as the current",
+            __FILE__, __LINE__);
+
+  std::string validManifest;
+  std::string downgradeManifest;
+  std::string sameManifest;
+  std::string candidateBinary;
+  checkTrue(readWholeFile(signaturePath, validManifest), "read the valid manifest", __FILE__,
+            __LINE__);
+  checkTrue(readWholeFile(downgradePath, downgradeManifest), "read the downgrade manifest",
+            __FILE__, __LINE__);
+  checkTrue(readWholeFile(samePath, sameManifest), "read the same version manifest", __FILE__,
+            __LINE__);
+  checkTrue(readWholeFile(candidatePath, candidateBinary), "read the candidate binary", __FILE__,
+            __LINE__);
+  checkTrue(candidateBinary.size() >= 4096, "the candidate binary is large enough", __FILE__,
+            __LINE__);
+
+  pockd::UpdateManifest parsed;
+  std::string parseError;
+  checkTrue(pockd::SelfUpdate::parseManifest(validManifest, parsed, parseError),
+            "the signed manifest matches the daemon parser", __FILE__, __LINE__);
+  checkEqualString(parsed.version, "9.9.9", "the signed manifest version", __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(parsed.size),
+                static_cast<long long>(candidateBinary.size()),
+                "the signed manifest size matches the binary", __FILE__, __LINE__);
+  checkEqualString(parsed.sha256Hex, pockd::sha256Hex(candidateBinary),
+                   "the signed manifest sha256 matches the binary", __FILE__, __LINE__);
+  checkTrue(pockd::ed25519Verify(testKey, parsed.signedPayload, parsed.signature),
+            "the daemon verifier accepts an openssl signature", __FILE__, __LINE__);
+  unsigned char tamperedSignature[pockd::kEd25519SignatureSize] = {0};
+  std::memcpy(tamperedSignature, parsed.signature, sizeof(tamperedSignature));
+  tamperedSignature[13] ^= 0x40u;
+  checkFalse(pockd::ed25519Verify(testKey, parsed.signedPayload, tamperedSignature),
+             "the daemon verifier rejects a tampered openssl signature", __FILE__, __LINE__);
+  checkEqualInt(runCapturedCommand({python, "-I", signToolEnv, "verify", "--binary", candidatePath,
+                                    "--sig", signaturePath, "--pubkey-hex", publicKeyHex,
+                                    "--expected-version", "9.9.9", "--expected-arch", "host"},
+                                   commandOutput, opensslDirectory),
+                0, "openssl verifies the manifest the daemon accepted", __FILE__, __LINE__);
+
+  const int port = findFreeLoopbackPort();
+  checkTrue(port > 0, "reserve a loopback port", __FILE__, __LINE__);
+
+  std::vector<std::string> arguments = {livePath,
+                                        "--tcp",
+                                        std::to_string(port),
+                                        "--token-file",
+                                        tokenPath,
+                                        "--port-file",
+                                        portPath,
+                                        "--state-dir",
+                                        stateDir,
+                                        "--host-pty",
+                                        "--host-shell",
+                                        "/bin/sh",
+                                        "--update-pubkey-file",
+                                        pubKeyPath};
+  pockd::ExecSpec spec;
+  spec.setProgram(livePath);
+  spec.setArguments(arguments);
+  spec.setEnvironment({"PATH=/usr/bin:/bin", "LANG=C", "LC_ALL=C"});
+  spec.finalize();
+  const pid_t daemonPid = ::fork();
+  if (daemonPid == 0) {
+    const int logFd = ::open(logPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (logFd >= 0) {
+      ::dup2(logFd, STDOUT_FILENO);
+      ::dup2(logFd, STDERR_FILENO);
+      if (logFd > STDERR_FILENO) {
+        ::close(logFd);
+      }
+    }
+    ::execve(spec.program(), spec.argv(), spec.envp());
+    ::_exit(127);
+  }
+  checkTrue(daemonPid > 0, "fork the live daemon", __FILE__, __LINE__);
+  if (daemonPid <= 0) {
+    removeTree(workDir);
+    return;
+  }
+
+  StreamClient probe;
+  const bool daemonReady = waitForAuthenticatedSession(probe, port, 8000);
+  if (!daemonReady) {
+    std::string log;
+    readWholeFile(logPath, log);
+    std::fprintf(stderr, "daemon log: %s\n", log.c_str());
+  }
+  checkTrue(daemonReady, "the child daemon serves the loopback port", __FILE__, __LINE__);
+  std::string response;
+  if (daemonReady) {
+    checkTrue(probe.send("STATUS\n") && probe.readLine(response, 3000), "child status", __FILE__,
+              __LINE__);
+    pockd::JsonValue status;
+    std::string jsonError;
+    checkTrue(pockd::JsonParser::parse(response.substr(3), status, jsonError),
+              "child status parses", __FILE__, __LINE__);
+    checkEqualString(status.find("version")->stringValue(), pockd::kDaemonVersion,
+                     "the child reports the compiled version", __FILE__, __LINE__);
+    checkTrue(status.find("self_update_supported")->boolValue(),
+              "the child supports self-update from a writable directory", __FILE__, __LINE__);
+    checkTrue(status.find("allow_sudo")->boolValue(), "the child starts with sudo allowed",
+              __FILE__, __LINE__);
+    checkEqualInt(static_cast<long long>(status.find("pid")->numberValue()),
+                  static_cast<long long>(daemonPid), "the child reports its own pid", __FILE__,
+                  __LINE__);
+  }
+  probe.close();
+
+  if (daemonReady) {
+    StreamClient legacy;
+    checkTrue(authenticate(legacy, port, kTestToken, response), "legacy auth on the child",
+              __FILE__, __LINE__);
+    checkTrue(sendSelfUpdate(legacy, validManifest, candidateBinary, false, response),
+              "legacy self-update answered", __FILE__, __LINE__);
+    checkEqualString(response, "ERR mutual authentication required for self-update",
+                     "legacy auth cannot self-update", __FILE__, __LINE__);
+    legacy.close();
+
+    StreamClient refused;
+    checkTrue(openMutualSession(refused, port), "mutual session for the drained rejection",
+              __FILE__, __LINE__);
+    std::string trailingTamper = candidateBinary;
+    trailingTamper[trailingTamper.size() / 3] ^= 0x40;
+    checkTrue(refused.send("SELF_UPDATE " + std::to_string(candidateBinary.size()) + " " +
+                           std::to_string(validManifest.size()) + "\n") &&
+                  refused.send(validManifest) && refused.send(trailingTamper),
+              "stream a binary the daemon will refuse", __FILE__, __LINE__);
+    checkTrue(refused.send(std::string(65536, 'Z')),
+              "queue trailing bytes the daemon never consumes", __FILE__, __LINE__);
+    checkTrue(refused.readLine(response, 20000),
+              "the ERR line survives the unread trailing payload", __FILE__, __LINE__);
+    checkEqualString(response, "ERR the update binary does not match the sha256 in the manifest",
+                     "a rejection with bytes still in flight delivers its reason", __FILE__,
+                     __LINE__);
+    bool cleanEof = false;
+    checkTrue(awaitStreamEnd(refused.fd(), 8000, cleanEof),
+              "the refused connection reaches an end state", __FILE__, __LINE__);
+    checkTrue(cleanEof, "the daemon drains and closes cleanly instead of sending a TCP reset",
+              __FILE__, __LINE__);
+    refused.close();
+
+    StreamClient downgrade;
+    checkTrue(openMutualSession(downgrade, port), "mutual session for the downgrade", __FILE__,
+              __LINE__);
+    checkTrue(sendSelfUpdate(downgrade, downgradeManifest, candidateBinary, false, response),
+              "downgrade answered", __FILE__, __LINE__);
+    checkContains(response, "ERR the update version 0.0.1 is not newer", __FILE__, __LINE__);
+    downgrade.close();
+
+    StreamClient sameVersion;
+    checkTrue(openMutualSession(sameVersion, port), "mutual session for the same version",
+              __FILE__, __LINE__);
+    checkTrue(sendSelfUpdate(sameVersion, sameManifest, candidateBinary, false, response),
+              "same version answered", __FILE__, __LINE__);
+    checkContains(response, "is not newer than", __FILE__, __LINE__);
+    sameVersion.close();
+
+    std::string brokenManifest = validManifest;
+    const std::size_t sigOffset = brokenManifest.rfind("sig=");
+    checkTrue(sigOffset != std::string::npos, "the manifest has a sig line", __FILE__, __LINE__);
+    if (sigOffset != std::string::npos) {
+      brokenManifest[sigOffset + 4] = brokenManifest[sigOffset + 4] == 'a' ? 'b' : 'a';
+    }
+    StreamClient badSignature;
+    checkTrue(openMutualSession(badSignature, port), "mutual session for the bad signature",
+              __FILE__, __LINE__);
+    checkTrue(sendSelfUpdate(badSignature, brokenManifest, candidateBinary, false, response),
+              "bad signature answered", __FILE__, __LINE__);
+    checkEqualString(response,
+                     "ERR the update manifest signature does not match the pinned release key",
+                     "a tampered signature is refused before any bytes are staged", __FILE__,
+                     __LINE__);
+    badSignature.close();
+
+    std::string tamperedBinary = candidateBinary;
+    tamperedBinary[tamperedBinary.size() / 2] ^= 0x20;
+    StreamClient tampered;
+    checkTrue(openMutualSession(tampered, port), "mutual session for the tampered binary",
+              __FILE__, __LINE__);
+    checkTrue(sendSelfUpdate(tampered, validManifest, tamperedBinary, true, response),
+              "tampered binary answered", __FILE__, __LINE__);
+    checkEqualString(response, "ERR the update binary does not match the sha256 in the manifest",
+                     "a tampered binary is refused", __FILE__, __LINE__);
+    tampered.close();
+
+    StreamClient alive;
+    checkTrue(authenticate(alive, port, kTestToken, response),
+              "the daemon still serves after refused updates", __FILE__, __LINE__);
+    checkTrue(alive.send("PING\n") && alive.readLine(response, 3000), "ping after refusals",
+              __FILE__, __LINE__);
+    checkEqualString(response, "PONG", "the daemon is healthy after refusals", __FILE__, __LINE__);
+    alive.close();
+    checkEqualInt(::kill(daemonPid, 0), 0, "the daemon pid is unchanged after refusals", __FILE__,
+                  __LINE__);
+
+    StreamClient sudoSetter;
+    checkTrue(authenticate(sudoSetter, port, kTestToken, response),
+              "auth to switch sudo off before the update", __FILE__, __LINE__);
+    checkTrue(sudoSetter.send("SET_SUDO off\n") && sudoSetter.readLine(response, 3000),
+              "SET_SUDO off answered", __FILE__, __LINE__);
+    checkContains(response, "\"allow_sudo\":false", __FILE__, __LINE__);
+    sudoSetter.close();
+
+    StreamClient updater;
+    checkTrue(openMutualSession(updater, port), "mutual session for the valid update", __FILE__,
+              __LINE__);
+    checkTrue(sendSelfUpdate(updater, validManifest, candidateBinary, true, response),
+              "valid update answered", __FILE__, __LINE__);
+    checkEqualString(response, "OK {\"version\":\"9.9.9\",\"restarting\":true}",
+                     "the daemon accepts the signed update", __FILE__, __LINE__);
+    updater.close();
+
+    StreamClient restarted;
+    const bool restartedReady = waitForAuthenticatedSession(restarted, port, 10000);
+    if (!restartedReady) {
+      std::string log;
+      readWholeFile(logPath, log);
+      std::fprintf(stderr, "daemon log after update: %s\n", log.c_str());
+    }
+    checkTrue(restartedReady, "the daemon serves the same port after the restart", __FILE__,
+              __LINE__);
+    if (restartedReady) {
+      checkTrue(restarted.send("STATUS\n") && restarted.readLine(response, 3000),
+                "status after the restart", __FILE__, __LINE__);
+      pockd::JsonValue status;
+      std::string jsonError;
+      checkTrue(pockd::JsonParser::parse(response.substr(3), status, jsonError),
+                "status after the restart parses", __FILE__, __LINE__);
+      checkEqualString(status.find("version")->stringValue(), "9.9.9",
+                       "the restarted daemon reports the updated version", __FILE__, __LINE__);
+      checkEqualInt(static_cast<long long>(status.find("pid")->numberValue()),
+                    static_cast<long long>(daemonPid),
+                    "the daemon restarted in place with the same pid", __FILE__, __LINE__);
+      checkFalse(status.find("allow_sudo")->boolValue(),
+                 "the restart preserves the runtime SET_SUDO off state", __FILE__, __LINE__);
+    }
+    restarted.close();
+
+    checkEqualInt(::kill(daemonPid, 0), 0, "the daemon process survived the update", __FILE__,
+                  __LINE__);
+    checkEqualInt(runCapturedCommand({livePath, "--version"}, commandOutput), 0,
+                  "the installed binary answers --version", __FILE__, __LINE__);
+    checkEqualString(std::string(pockd::trimAscii(commandOutput)), "pockd 9.9.9",
+                     "the installed binary is the candidate", __FILE__, __LINE__);
+    struct stat installedInfo {};
+    checkTrue(::lstat(livePath.c_str(), &installedInfo) == 0 && S_ISREG(installedInfo.st_mode),
+              "the installed binary is a regular file", __FILE__, __LINE__);
+    checkEqualInt(static_cast<long long>(installedInfo.st_mode & 0777), 0700,
+                  "the swap preserves the 0700 mode of the replaced binary and never widens it",
+                  __FILE__, __LINE__);
+    checkTrue(::access((stateDir + "/pockd.prev").c_str(), F_OK) == 0,
+              "the previous binary is kept for rollback", __FILE__, __LINE__);
+    std::string leftovers;
+    checkTrue(runCapturedCommand({findExecutable("sh"), "-c",
+                                  "ls " + stateDir + " | grep -c 'pockd.update' || true"},
+                                 leftovers) >= 0,
+              "list the state directory", __FILE__, __LINE__);
+    checkEqualString(std::string(pockd::trimAscii(leftovers)), "0",
+                     "no staged update files are left behind", __FILE__, __LINE__);
+  }
+
+  ::kill(daemonPid, SIGTERM);
+  int status = 0;
+  if (!pockd::ContainerRuntime::reapChildBounded(daemonPid, status, 5000)) {
+    ::kill(daemonPid, SIGKILL);
+    pockd::ContainerRuntime::reapChildBounded(daemonPid, status, 2000);
+  }
+  removeTree(workDir);
+}
+
 void testTimezoneValidation() {
   gCurrentTest = "Timezone";
   checkTrue(pockd::ContainerRuntime::isSafeTimezone("Asia/Tokyo"), "Asia/Tokyo allowed", __FILE__,
@@ -1666,6 +3131,782 @@ void testManagedContextMerge(const std::string& workDir) {
                    __LINE__);
 }
 
+std::string manifestPayload(const std::string& version, const std::string& arch,
+                            const std::string& size, const std::string& sha256Hex) {
+  return "pockd-daemon-update-v1\nversion=" + version + "\narch=" + arch + "\nsize=" + size +
+         "\nsha256=" + sha256Hex + "\n";
+}
+
+std::string manifestText(const std::string& version, const std::string& arch,
+                         const std::string& size, const std::string& sha256Hex,
+                         const std::string& signatureHex) {
+  return manifestPayload(version, arch, size, sha256Hex) + "sig=" + signatureHex + "\n";
+}
+
+void testUpdateManifest() {
+  gCurrentTest = "UpdateManifest";
+  using pockd::SelfUpdate;
+  using pockd::UpdateManifest;
+
+  const std::string sha = repeatString('a', 64);
+  const std::string sig = repeatString('b', 128);
+  const std::string payload = manifestPayload("0.2.0", "host", "4096", sha);
+  UpdateManifest manifest;
+  std::string error;
+  checkTrue(SelfUpdate::parseManifest(manifestText("0.2.0", "host", "4096", sha, sig), manifest,
+                                      error),
+            "canonical manifest parses", __FILE__, __LINE__);
+  checkEqualString(manifest.version, "0.2.0", "manifest version", __FILE__, __LINE__);
+  checkEqualString(manifest.arch, "host", "manifest arch", __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(manifest.size), 4096, "manifest size", __FILE__, __LINE__);
+  checkEqualString(manifest.sha256Hex, sha, "manifest sha256", __FILE__, __LINE__);
+  checkEqualString(manifest.signedPayload, payload, "signed payload is the first five lines",
+                   __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(manifest.signature[0]), 0xbb, "signature decoded", __FILE__,
+                __LINE__);
+
+  struct BadCase {
+    std::string raw;
+    const char* label;
+  };
+  const std::vector<BadCase> kBadCases = {
+      {manifestText("0.2.0", "host", "4096", sha, sig).substr(
+           0, manifestText("0.2.0", "host", "4096", sha, sig).size() - 1),
+       "a manifest without a trailing newline is rejected"},
+      {manifestPayload("0.2.0", "host", "4096", sha), "a five line manifest is rejected"},
+      {manifestText("0.2.0", "host", "4096", sha, sig) + "extra=1\n",
+       "a seven line manifest is rejected"},
+      {"pockd-daemon-update-v2\nversion=0.2.0\narch=host\nsize=4096\nsha256=" + sha + "\nsig=" +
+           sig + "\n",
+       "a wrong header is rejected"},
+      {"pockd-daemon-update-v1\narch=host\nversion=0.2.0\nsize=4096\nsha256=" + sha + "\nsig=" +
+           sig + "\n",
+       "a swapped key order is rejected"},
+      {manifestText("0.2", "host", "4096", sha, sig), "a two field version is rejected"},
+      {manifestText("0.2.0-", "host", "4096", sha, sig),
+       "an empty prerelease suffix is rejected"},
+      {manifestText("0.2.0", "riscv", "4096", sha, sig), "an unknown arch is rejected"},
+      {manifestText("0.2.0", "host", "0", sha, sig), "a zero size is rejected"},
+      {manifestText("0.2.0", "host", "40x6", sha, sig), "a non decimal size is rejected"},
+      {manifestText("0.2.0", "host", "99999999999999", sha, sig),
+       "an oversized size field is rejected"},
+      {manifestText("0.2.0", "host", "4096", repeatString('A', 64), sig),
+       "upper case sha256 hex is rejected"},
+      {manifestText("0.2.0", "host", "4096", repeatString('a', 63), sig),
+       "a short sha256 is rejected"},
+      {manifestText("0.2.0", "host", "4096", sha, repeatString('b', 127)),
+       "a short signature is rejected"},
+      {manifestText("0.2.0", "host", "4096", sha, repeatString('z', 128)),
+       "a non hex signature is rejected"},
+      {std::string(), "an empty manifest is rejected"},
+  };
+  for (const BadCase& entry : kBadCases) {
+    UpdateManifest rejected;
+    std::string rejectedError;
+    checkFalse(SelfUpdate::parseManifest(entry.raw, rejected, rejectedError), entry.label, __FILE__,
+               __LINE__);
+    checkFalse(rejectedError.empty(), "a rejected manifest explains why", __FILE__, __LINE__);
+  }
+
+  checkEqualInt(SelfUpdate::compareSemver("0.2.0", "0.1.0"), 1, "0.2.0 is newer than 0.1.0",
+                __FILE__, __LINE__);
+  checkEqualInt(SelfUpdate::compareSemver("0.1.0", "0.1.0"), 0, "the same version compares equal",
+                __FILE__, __LINE__);
+  checkEqualInt(SelfUpdate::compareSemver("0.1.0", "0.2.0"), -1, "0.1.0 is older than 0.2.0",
+                __FILE__, __LINE__);
+  checkEqualInt(SelfUpdate::compareSemver("0.10.0", "0.9.0"), 1,
+                "minor versions compare numerically", __FILE__, __LINE__);
+  checkEqualInt(SelfUpdate::compareSemver("1.0.0", "0.99.99"), 1, "major versions dominate",
+                __FILE__, __LINE__);
+  checkEqualInt(SelfUpdate::compareSemver("0.2.1", "0.2.0"), 1,
+                "patch versions compare numerically", __FILE__, __LINE__);
+  checkEqualInt(SelfUpdate::compareSemver("0.2.0-rc.1", "0.2.0"), -1,
+                "a prerelease is older than its release", __FILE__, __LINE__);
+  checkEqualInt(SelfUpdate::compareSemver("0.2.0", "0.2.0-rc.1"), 1,
+                "a release is newer than its prerelease", __FILE__, __LINE__);
+  checkEqualInt(SelfUpdate::compareSemver("0.2.0-rc.2", "0.2.0-rc.1"), 1,
+                "numeric prerelease identifiers compare numerically", __FILE__, __LINE__);
+  checkEqualInt(SelfUpdate::compareSemver("0.2.0-rc.10", "0.2.0-rc.9"), 1,
+                "numeric prerelease identifiers are not compared as text", __FILE__, __LINE__);
+  checkEqualInt(SelfUpdate::compareSemver("0.2.0-rc.1", "0.2.0-rc.1.1"), -1,
+                "fewer prerelease identifiers rank lower", __FILE__, __LINE__);
+  checkEqualInt(SelfUpdate::compareSemver("0.2.0-alpha", "0.2.0-1"), 1,
+                "alphanumeric identifiers outrank numeric ones", __FILE__, __LINE__);
+  checkEqualInt(SelfUpdate::compareSemver("0.2.0-beta", "0.2.0-alpha"), 1,
+                "alphanumeric identifiers compare as text", __FILE__, __LINE__);
+  checkEqualInt(SelfUpdate::compareSemver("not-a-version", "0.1.0"), 0,
+                "an unparsable version never counts as newer", __FILE__, __LINE__);
+  checkEqualInt(SelfUpdate::compareSemver("0.2.0", "garbage"), 0,
+                "an unparsable current version never accepts an update", __FILE__, __LINE__);
+
+  checkTrue(SelfUpdate::isValidSemver("0.1.0"), "plain semver", __FILE__, __LINE__);
+  checkTrue(SelfUpdate::isValidSemver("10.20.30-rc.1"), "semver with a prerelease", __FILE__,
+            __LINE__);
+  checkFalse(SelfUpdate::isValidSemver("0.1"), "two field version", __FILE__, __LINE__);
+  checkFalse(SelfUpdate::isValidSemver("0.1.0.1"), "four field version", __FILE__, __LINE__);
+  checkFalse(SelfUpdate::isValidSemver("0.1.0+build"), "build metadata is not accepted", __FILE__,
+             __LINE__);
+  checkFalse(SelfUpdate::isValidSemver("0.1.0-rc..1"), "an empty identifier is rejected", __FILE__,
+             __LINE__);
+  checkFalse(SelfUpdate::isValidSemver(" 0.1.0"), "leading space is rejected", __FILE__, __LINE__);
+  checkFalse(SelfUpdate::isValidSemver("0.1.x"), "a non numeric field is rejected", __FILE__,
+             __LINE__);
+  checkFalse(SelfUpdate::isValidSemver("0.1.1234567890"), "an overlong number is rejected",
+             __FILE__, __LINE__);
+  checkTrue(SelfUpdate::compareSemver("9.9.9", pockd::kDaemonVersion) > 0,
+            "the test candidate version outranks the compiled version", __FILE__, __LINE__);
+
+  checkEqualString(SelfUpdate::expectedArch(),
+#if defined(__ANDROID__) && defined(__aarch64__)
+                   "arm64",
+#else
+                   "host",
+#endif
+                   "expected arch matches the build target", __FILE__, __LINE__);
+
+  unsigned char header[64] = {0};
+  checkFalse(SelfUpdate::hasExpectedExecutableHeader(header, sizeof(header)),
+             "a zero filled header is rejected", __FILE__, __LINE__);
+  header[0] = 0x7Fu;
+  header[1] = 'E';
+  header[2] = 'L';
+  header[3] = 'F';
+  header[4] = 2u;
+  header[5] = 1u;
+  header[16] = 2u;
+  header[18] = 183u;
+  checkTrue(SelfUpdate::hasExpectedExecutableHeader(header, sizeof(header)),
+            "an aarch64 ELF64 executable header is accepted", __FILE__, __LINE__);
+  checkFalse(SelfUpdate::hasExpectedExecutableHeader(header, 32),
+             "a truncated header is rejected", __FILE__, __LINE__);
+  header[16] = 1u;
+  checkFalse(SelfUpdate::hasExpectedExecutableHeader(header, sizeof(header)),
+             "a relocatable ELF object is rejected", __FILE__, __LINE__);
+  header[16] = 3u;
+  checkTrue(SelfUpdate::hasExpectedExecutableHeader(header, sizeof(header)),
+            "a position independent ELF executable is accepted", __FILE__, __LINE__);
+  header[4] = 1u;
+  checkFalse(SelfUpdate::hasExpectedExecutableHeader(header, sizeof(header)),
+             "a 32 bit ELF is rejected", __FILE__, __LINE__);
+  header[4] = 2u;
+  header[5] = 2u;
+  checkFalse(SelfUpdate::hasExpectedExecutableHeader(header, sizeof(header)),
+             "a big endian ELF is rejected", __FILE__, __LINE__);
+}
+
+void testSelfUpdateSupport(const std::string& workDir) {
+  gCurrentTest = "SelfUpdateSupport";
+  using pockd::SelfUpdate;
+
+  const std::string selfPath = SelfUpdate::resolveSelfExePath();
+  checkFalse(selfPath.empty(), "the test binary resolves its own path", __FILE__, __LINE__);
+  checkTrue(!selfPath.empty() && selfPath.front() == '/', "the resolved path is absolute", __FILE__,
+            __LINE__);
+  checkTrue(::access(selfPath.c_str(), X_OK) == 0, "the resolved path is executable", __FILE__,
+            __LINE__);
+
+  const std::string stageDir = workDir + "/update-state";
+  checkTrue(pockd::ensureDirectory(stageDir, 0700), "create a state directory", __FILE__, __LINE__);
+  const std::string binaryCopy = workDir + "/pockd-copy";
+  checkTrue(writeTextFile(binaryCopy, "not really a binary\n", 0755), "create a binary stand in",
+            __FILE__, __LINE__);
+
+#ifdef __linux__
+  const std::string exeParent = pockd::parentDirectory(selfPath);
+  const std::string sameDeviceState = exeParent + "/pockd-update-state";
+  checkTrue(pockd::ensureDirectory(sameDeviceState, 0700),
+            "create a state directory beside the running binary", __FILE__, __LINE__);
+  checkTrue(SelfUpdate::supported(sameDeviceState, selfPath),
+            "a writable directory on the state filesystem supports self-update", __FILE__,
+            __LINE__);
+  checkFalse(SelfUpdate::supported(sameDeviceState, binaryCopy),
+             "a path that is not the running binary is unsupported", __FILE__, __LINE__);
+  removeTree(sameDeviceState);
+#else
+  checkTrue(SelfUpdate::supported(stageDir, binaryCopy),
+            "a writable directory on the state filesystem supports self-update", __FILE__,
+            __LINE__);
+#endif
+  checkFalse(SelfUpdate::supported("", binaryCopy), "an empty state directory is unsupported",
+             __FILE__, __LINE__);
+  checkFalse(SelfUpdate::supported(stageDir, ""), "an empty binary path is unsupported", __FILE__,
+             __LINE__);
+  checkFalse(SelfUpdate::supported(stageDir, "pockd-copy"), "a relative path is unsupported",
+             __FILE__, __LINE__);
+  checkFalse(SelfUpdate::supported(stageDir, workDir + "/missing-binary"),
+             "a missing binary is unsupported", __FILE__, __LINE__);
+  checkFalse(SelfUpdate::supported(stageDir, workDir), "a directory is not a binary", __FILE__,
+             __LINE__);
+  checkFalse(SelfUpdate::supported(workDir + "/missing-state", binaryCopy),
+             "a missing state directory is unsupported", __FILE__, __LINE__);
+  checkFalse(SelfUpdate::supported(binaryCopy, binaryCopy),
+             "a regular file is not a state directory", __FILE__, __LINE__);
+
+  std::string stagedPath;
+  int stagedFd = -1;
+  std::string error;
+  checkTrue(SelfUpdate::createStagedFile(stageDir, stagedPath, stagedFd, error),
+            "stage a file inside the state directory", __FILE__, __LINE__);
+  if (stagedFd >= 0) {
+    ::close(stagedFd);
+  }
+  checkContains(stagedPath, stageDir + "/pockd.update.", __FILE__, __LINE__);
+  struct stat stagedInfo {};
+  checkTrue(::stat(stagedPath.c_str(), &stagedInfo) == 0, "the staged file exists", __FILE__,
+            __LINE__);
+  checkEqualInt(static_cast<long long>(stagedInfo.st_mode & 0777), 0600,
+                "the staged file is private and not executable before verification", __FILE__,
+                __LINE__);
+  checkFalse(SelfUpdate::createStagedFile(workDir + "/missing-state", stagedPath, stagedFd, error),
+             "staging into a missing directory fails", __FILE__, __LINE__);
+  ::unlink((stageDir + "/pockd.update.probe.tmp").c_str());
+
+  const std::string staleOne = stageDir + "/pockd.update.aa11bb22.tmp";
+  const std::string staleTwo = stageDir + "/pockd.update.deadbeef.tmp";
+  const std::string keptPrev = stageDir + "/pockd.prev";
+  const std::string keptToken = stageDir + "/pockd.token";
+  const std::string keptPartial = stageDir + "/pockd.update.nosuffix";
+  const std::string keptStaleDir = stageDir + "/pockd.update.adirectory.tmp";
+  checkTrue(writeTextFile(staleOne, "stale\n", 0600), "write the first stale stage file", __FILE__,
+            __LINE__);
+  checkTrue(writeTextFile(staleTwo, "stale\n", 0600), "write the second stale stage file",
+            __FILE__, __LINE__);
+  checkTrue(writeTextFile(keptPrev, "rollback\n", 0700), "write a rollback binary", __FILE__,
+            __LINE__);
+  checkTrue(writeTextFile(keptToken, "token\n", 0600), "write an unrelated state file", __FILE__,
+            __LINE__);
+  checkTrue(writeTextFile(keptPartial, "no suffix\n", 0600), "write a prefix only file", __FILE__,
+            __LINE__);
+  checkTrue(pockd::ensureDirectory(keptStaleDir, 0700), "create a directory that looks staged",
+            __FILE__, __LINE__);
+  SelfUpdate::pruneStaleStageFiles(stageDir);
+  checkTrue(::access(staleOne.c_str(), F_OK) != 0, "the first stale stage file is pruned", __FILE__,
+            __LINE__);
+  checkTrue(::access(staleTwo.c_str(), F_OK) != 0, "the second stale stage file is pruned",
+            __FILE__, __LINE__);
+  checkTrue(::access(keptPrev.c_str(), F_OK) == 0, "pruning keeps the rollback binary", __FILE__,
+            __LINE__);
+  checkTrue(::access(keptToken.c_str(), F_OK) == 0, "pruning keeps unrelated state files",
+            __FILE__, __LINE__);
+  checkTrue(::access(keptPartial.c_str(), F_OK) == 0, "pruning keeps files without the suffix",
+            __FILE__, __LINE__);
+  checkTrue(::access(keptStaleDir.c_str(), F_OK) == 0, "pruning never removes directories",
+            __FILE__, __LINE__);
+  SelfUpdate::pruneStaleStageFiles(workDir + "/missing-state");
+  removeTree(keptStaleDir);
+  ::unlink(keptPrev.c_str());
+  ::unlink(keptToken.c_str());
+  ::unlink(keptPartial.c_str());
+
+  std::string probeError;
+  checkFalse(SelfUpdate::probeStagedBinary(workDir + "/missing-binary", "9.9.9", probeError),
+             "probing a missing binary fails", __FILE__, __LINE__);
+  const std::string wrongVersionProbe = workDir + "/fake-pockd";
+  checkTrue(writeTextFile(wrongVersionProbe, "#!/bin/sh\nprintf 'pockd 0.0.1\\n'\n", 0755),
+            "write a probe stand in", __FILE__, __LINE__);
+  checkFalse(SelfUpdate::probeStagedBinary(wrongVersionProbe, "9.9.9", probeError),
+             "a probe that reports another version fails", __FILE__, __LINE__);
+  checkContains(probeError, "pockd 0.0.1", __FILE__, __LINE__);
+  const std::string matchingProbe = workDir + "/fake-pockd-999";
+  checkTrue(writeTextFile(matchingProbe, "#!/bin/sh\nprintf 'pockd 9.9.9\\n'\n", 0755),
+            "write a matching probe stand in", __FILE__, __LINE__);
+  checkTrue(SelfUpdate::probeStagedBinary(matchingProbe, "9.9.9", probeError),
+            "a probe that reports the manifest version passes", __FILE__, __LINE__);
+  const std::string failingProbe = workDir + "/fake-pockd-fail";
+  checkTrue(writeTextFile(failingProbe, "#!/bin/sh\nprintf 'pockd 9.9.9\\n'\nexit 3\n", 0755),
+            "write a failing probe stand in", __FILE__, __LINE__);
+  checkFalse(SelfUpdate::probeStagedBinary(failingProbe, "9.9.9", probeError),
+             "a probe that exits non zero fails", __FILE__, __LINE__);
+  checkContains(probeError, "exit code 3", __FILE__, __LINE__);
+  const std::string hangingProbe = workDir + "/fake-pockd-hang";
+  checkTrue(writeTextFile(hangingProbe, "#!/bin/sh\nsleep 30\n", 0755),
+            "write a hanging probe stand in", __FILE__, __LINE__);
+  checkFalse(SelfUpdate::probeStagedBinary(hangingProbe, "9.9.9", probeError),
+             "a probe that never answers is killed", __FILE__, __LINE__);
+  checkContains(probeError, "within", __FILE__, __LINE__);
+}
+
+void testResizeRootfs(const std::string& workDir) {
+  gCurrentTest = "ResizeRootfs";
+  using pockd::ContainerRuntime;
+  using pockd::FsckStatus;
+
+  const std::uint64_t reserve = pockd::kResizeSafetyReserveBytes;
+  checkTrue(ContainerRuntime::hasRoomForResize(1000, 2000, 1000 + reserve),
+            "growth plus the reserve fits", __FILE__, __LINE__);
+  checkFalse(ContainerRuntime::hasRoomForResize(1000, 2000, 999 + reserve),
+            "one byte below the reserve is refused", __FILE__, __LINE__);
+  checkFalse(ContainerRuntime::hasRoomForResize(2000, 1000, reserve * 4),
+            "shrinking never has room", __FILE__, __LINE__);
+  checkFalse(ContainerRuntime::hasRoomForResize(2000, 2000, reserve * 4),
+            "an equal target never has room", __FILE__, __LINE__);
+  checkFalse(ContainerRuntime::hasRoomForResize(0, UINT64_MAX, UINT64_MAX),
+            "an overflowing target is refused", __FILE__, __LINE__);
+
+  const std::string mockFsckClean = workDir + "/resize-fsck-clean";
+  const std::string mockFsckRepaired = workDir + "/resize-fsck-repaired";
+  const std::string mockFsckBroken = workDir + "/resize-fsck-broken";
+  const std::string mockResizeOk = workDir + "/resize-tool-ok";
+  const std::string mockResizeFail = workDir + "/resize-tool-fail";
+  checkTrue(writeTextFile(mockFsckClean, "#!/bin/sh\nexit 0\n", 0755), "write clean fsck mock",
+            __FILE__, __LINE__);
+  checkTrue(writeTextFile(mockFsckRepaired,
+                          "#!/bin/sh\nprintf 'fixed   two   blocks\\n'\nexit 1\n", 0755),
+            "write repairing fsck mock", __FILE__, __LINE__);
+  checkTrue(writeTextFile(mockFsckBroken, "#!/bin/sh\nprintf 'bad superblock\\n'\nexit 8\n", 0755),
+            "write failing fsck mock", __FILE__, __LINE__);
+  checkTrue(writeTextFile(mockResizeOk, "#!/bin/sh\nexit 0\n", 0755), "write resize2fs mock",
+            __FILE__, __LINE__);
+  checkTrue(writeTextFile(mockResizeFail,
+                          "#!/bin/sh\nprintf 'cannot resize\\n' >&2\nexit 1\n", 0755),
+            "write failing resize2fs mock", __FILE__, __LINE__);
+  const std::string resizeMarker = workDir + "/resize-once.marker";
+  const std::string mockResizeOnce = workDir + "/resize-tool-once";
+  checkTrue(writeTextFile(mockResizeOnce,
+                          "#!/bin/sh\nif [ -e '" + resizeMarker +
+                              "' ]; then printf 'cannot resize\\n' >&2; exit 1; fi\n: > '" +
+                              resizeMarker + "'\nexit 0\n",
+                          0755),
+            "write a resize2fs mock that only succeeds once", __FILE__, __LINE__);
+
+  const auto makeConfig = [&](const std::string& imagePath, const std::string& fsck,
+                              const std::string& resize) {
+    pockd::RuntimeConfig config;
+    config.hostPtyMode = true;
+    config.mount.rootfsKind = pockd::RootfsKind::kExt4Image;
+    config.mount.rootfsPath = imagePath;
+    config.mount.mountPoint = workDir + "/resize-root";
+    config.e2fsckPath = fsck;
+    config.resize2fsPath = resize;
+    config.resizeFsckTimeoutMs = 5000;
+    config.resize2fsTimeoutMs = 5000;
+    return config;
+  };
+
+  const std::uint64_t fourMegabytes = 4ull * 1024ull * 1024ull;
+  const std::uint64_t eightMegabytes = 8ull * 1024ull * 1024ull;
+
+  {
+    pockd::RuntimeConfig config = makeConfig(workDir + "/dir-mode", mockFsckClean, mockResizeOk);
+    config.mount.rootfsKind = pockd::RootfsKind::kDirectory;
+    ContainerRuntime runtime(config);
+    const ContainerRuntime::ResizeOutcome outcome = runtime.resizeRootfsImage(eightMegabytes);
+    checkFalse(outcome.ok, "directory mode refuses to resize", __FILE__, __LINE__);
+    checkContains(outcome.error, "requires a rootfs image", __FILE__, __LINE__);
+    checkFalse(outcome.fsckRan, "directory mode never runs e2fsck", __FILE__, __LINE__);
+  }
+
+  {
+    ContainerRuntime runtime(makeConfig(workDir + "/missing.img", mockFsckClean, mockResizeOk));
+    const ContainerRuntime::ResizeOutcome outcome = runtime.resizeRootfsImage(eightMegabytes);
+    checkFalse(outcome.ok, "a missing image refuses to resize", __FILE__, __LINE__);
+    checkContains(outcome.error, "cannot open rootfs image", __FILE__, __LINE__);
+  }
+
+  {
+    const std::string imagePath = workDir + "/shrink.img";
+    checkTrue(createSparseFile(imagePath, fourMegabytes), "create the shrink test image", __FILE__,
+              __LINE__);
+    ContainerRuntime runtime(makeConfig(imagePath, mockFsckClean, mockResizeOk));
+    const ContainerRuntime::ResizeOutcome outcome =
+        runtime.resizeRootfsImage(2ull * 1024ull * 1024ull);
+    checkFalse(outcome.ok, "shrinking is refused", __FILE__, __LINE__);
+    checkContains(outcome.error, "shrinking rootfs is not supported", __FILE__, __LINE__);
+    checkFalse(outcome.fsckRan, "a refused shrink never runs e2fsck", __FILE__, __LINE__);
+  }
+
+  {
+    const std::string imagePath = workDir + "/space.img";
+    checkTrue(createSparseFile(imagePath, fourMegabytes), "create the free space test image",
+              __FILE__, __LINE__);
+    ContainerRuntime runtime(makeConfig(imagePath, mockFsckClean, mockResizeOk));
+    const std::int64_t available = ContainerRuntime::availableBytesAt(workDir);
+    checkTrue(available > 0, "the test filesystem reports available bytes", __FILE__, __LINE__);
+    const ContainerRuntime::ResizeOutcome outcome =
+        runtime.resizeRootfsImage(fourMegabytes + static_cast<std::uint64_t>(available) + 1);
+    checkFalse(outcome.ok, "a target larger than the free space is refused", __FILE__, __LINE__);
+    checkContains(outcome.error, "insufficient free space on", __FILE__, __LINE__);
+    checkFalse(outcome.fsckRan, "a refused target never runs e2fsck", __FILE__, __LINE__);
+  }
+
+  {
+    const std::string imagePath = workDir + "/locked.img";
+    checkTrue(createSparseFile(imagePath, fourMegabytes), "create the lock test image", __FILE__,
+              __LINE__);
+    const int holder = ::open(imagePath.c_str(), O_RDWR);
+    checkTrue(holder >= 0, "open the image to hold a lock", __FILE__, __LINE__);
+    checkTrue(holder < 0 || ::flock(holder, LOCK_EX | LOCK_NB) == 0, "hold an exclusive lock",
+              __FILE__, __LINE__);
+    ContainerRuntime runtime(makeConfig(imagePath, mockFsckClean, mockResizeOk));
+    const ContainerRuntime::ResizeOutcome outcome = runtime.resizeRootfsImage(eightMegabytes);
+    checkFalse(outcome.ok, "a locked image refuses to resize", __FILE__, __LINE__);
+    checkContains(outcome.error, "is busy", __FILE__, __LINE__);
+    if (holder >= 0) {
+      ::flock(holder, LOCK_UN);
+      ::close(holder);
+    }
+  }
+
+  {
+    const std::string imagePath = workDir + "/broken.img";
+    checkTrue(createSparseFile(imagePath, fourMegabytes), "create the broken fsck test image",
+              __FILE__, __LINE__);
+    ContainerRuntime runtime(makeConfig(imagePath, mockFsckBroken, mockResizeOk));
+    const ContainerRuntime::ResizeOutcome outcome = runtime.resizeRootfsImage(eightMegabytes);
+    checkFalse(outcome.ok, "a failing e2fsck stops the resize", __FILE__, __LINE__);
+    checkTrue(outcome.fsckRan, "the failing e2fsck ran", __FILE__, __LINE__);
+    checkTrue(outcome.fsckStatus == FsckStatus::kFailed, "the fsck status is failed", __FILE__,
+              __LINE__);
+    checkContains(outcome.error, "exit code 8", __FILE__, __LINE__);
+    checkContains(outcome.fsckMessage, "bad superblock", __FILE__, __LINE__);
+    struct stat info {};
+    checkTrue(::stat(imagePath.c_str(), &info) == 0, "the broken image still exists", __FILE__,
+              __LINE__);
+    checkEqualInt(static_cast<long long>(info.st_size), static_cast<long long>(fourMegabytes),
+                  "a refused resize never grows the image", __FILE__, __LINE__);
+    runtime.applyResizeOutcome(outcome);
+    checkEqualString(pockd::fsckStatusName(runtime.fsckStatus()), "failed",
+                     "the runtime records the failed check", __FILE__, __LINE__);
+    checkContains(runtime.fsckMessage(), "bad superblock", __FILE__, __LINE__);
+  }
+
+  {
+    const std::string imagePath = workDir + "/resize-fail.img";
+    checkTrue(createSparseFile(imagePath, fourMegabytes), "create the resize2fs failure image",
+              __FILE__, __LINE__);
+    ContainerRuntime runtime(makeConfig(imagePath, mockFsckClean, mockResizeFail));
+    const ContainerRuntime::ResizeOutcome outcome = runtime.resizeRootfsImage(eightMegabytes);
+    checkFalse(outcome.ok, "a failing resize2fs reports an error", __FILE__, __LINE__);
+    checkContains(outcome.error, "resize2fs failed: exit code 1", __FILE__, __LINE__);
+    checkContains(outcome.error, "cannot resize", __FILE__, __LINE__);
+    runtime.applyResizeOutcome(outcome);
+    const ContainerRuntime::RootfsUsage usage = runtime.rootfsUsage();
+    checkEqualInt(static_cast<long long>(usage.totalBytes),
+                  static_cast<long long>(eightMegabytes),
+                  "the image file keeps the grown size after a resize2fs failure", __FILE__,
+                  __LINE__);
+  }
+
+  {
+    const std::string imagePath = workDir + "/resize-ok.img";
+    checkTrue(createSparseFile(imagePath, fourMegabytes), "create the success image", __FILE__,
+              __LINE__);
+    ContainerRuntime runtime(makeConfig(imagePath, mockFsckRepaired, mockResizeOk));
+    const ContainerRuntime::RootfsUsage before = runtime.rootfsUsage();
+    checkEqualInt(static_cast<long long>(before.totalBytes),
+                  static_cast<long long>(fourMegabytes), "a stopped image reports its file size",
+                  __FILE__, __LINE__);
+    checkEqualInt(static_cast<long long>(before.usedBytes), -1,
+                  "used bytes are unknown before the first mount", __FILE__, __LINE__);
+    checkEqualInt(static_cast<long long>(before.freeBytes), -1,
+                  "free bytes are unknown before the first mount", __FILE__, __LINE__);
+    checkTrue(before.dataFreeBytes > 0, "the data filesystem reports free bytes", __FILE__,
+              __LINE__);
+
+    const ContainerRuntime::ResizeOutcome outcome = runtime.resizeRootfsImage(eightMegabytes);
+    checkTrue(outcome.ok, "the mocked resize succeeds", __FILE__, __LINE__);
+    checkEqualString(outcome.error, "", "a successful resize reports no error", __FILE__, __LINE__);
+    checkTrue(outcome.fsckStatus == FsckStatus::kRepaired, "exit 1 is reported as repaired",
+              __FILE__, __LINE__);
+    checkEqualString(outcome.fsckMessage, "fixed two blocks",
+                     "the fsck message collapses whitespace", __FILE__, __LINE__);
+    checkEqualInt(static_cast<long long>(outcome.totalBytes),
+                  static_cast<long long>(eightMegabytes), "the outcome reports the new size",
+                  __FILE__, __LINE__);
+    struct stat info {};
+    checkTrue(::stat(imagePath.c_str(), &info) == 0, "the resized image exists", __FILE__,
+              __LINE__);
+    checkEqualInt(static_cast<long long>(info.st_size), static_cast<long long>(eightMegabytes),
+                  "the image file grew to the target", __FILE__, __LINE__);
+
+    runtime.applyResizeOutcome(outcome);
+    const ContainerRuntime::RootfsUsage after = runtime.rootfsUsage();
+    checkEqualInt(static_cast<long long>(after.totalBytes),
+                  static_cast<long long>(eightMegabytes), "status reports the new total", __FILE__,
+                  __LINE__);
+    checkEqualInt(static_cast<long long>(after.usedBytes), -1,
+                  "used bytes are invalidated by a resize", __FILE__, __LINE__);
+    checkEqualInt(static_cast<long long>(after.freeBytes), -1,
+                  "free bytes are invalidated by a resize", __FILE__, __LINE__);
+    checkEqualString(pockd::fsckStatusName(runtime.fsckStatus()), "repaired",
+                     "the runtime records the repaired check", __FILE__, __LINE__);
+  }
+
+  {
+    const std::string imagePath = workDir + "/skipped-fsck.img";
+    checkTrue(createSparseFile(imagePath, fourMegabytes), "create the skipped fsck test image",
+              __FILE__, __LINE__);
+    ContainerRuntime runtime(
+        makeConfig(imagePath, workDir + "/absent-e2fsck", mockResizeOk));
+    const ContainerRuntime::ResizeOutcome outcome = runtime.resizeRootfsImage(eightMegabytes);
+    checkFalse(outcome.ok, "a skipped e2fsck stops the resize", __FILE__, __LINE__);
+    checkTrue(outcome.fsckRan, "the skipped check is recorded as having run", __FILE__, __LINE__);
+    checkTrue(outcome.fsckStatus == FsckStatus::kSkipped, "the fsck status is skipped", __FILE__,
+              __LINE__);
+    checkContains(outcome.error, "did not confirm the rootfs image", __FILE__, __LINE__);
+    checkFalse(outcome.imageGrown, "a skipped check never grows the image", __FILE__, __LINE__);
+    struct stat info {};
+    checkTrue(::stat(imagePath.c_str(), &info) == 0, "the unchecked image still exists", __FILE__,
+              __LINE__);
+    checkEqualInt(static_cast<long long>(info.st_size), static_cast<long long>(fourMegabytes),
+                  "a skipped check leaves the image at its original size", __FILE__, __LINE__);
+    runtime.applyResizeOutcome(outcome);
+    checkEqualString(pockd::fsckStatusName(runtime.fsckStatus()), "skipped",
+                     "the runtime records the skipped check", __FILE__, __LINE__);
+    checkEqualInt(static_cast<long long>(runtime.rootfsUsage().imageBytes),
+                  static_cast<long long>(fourMegabytes),
+                  "usage still reports the original image size", __FILE__, __LINE__);
+  }
+
+  {
+    const std::string imagePath = workDir + "/cache-invalidate.img";
+    const std::uint64_t sixMegabytes = 6ull * 1024ull * 1024ull;
+    checkTrue(createSparseFile(imagePath, fourMegabytes),
+              "create the cache invalidation test image", __FILE__, __LINE__);
+    ContainerRuntime runtime(makeConfig(imagePath, mockFsckClean, mockResizeOnce));
+    const ContainerRuntime::ResizeOutcome first = runtime.resizeRootfsImage(sixMegabytes);
+    checkTrue(first.ok, "the first resize succeeds and caches the total", __FILE__, __LINE__);
+    checkTrue(first.imageGrown, "the first resize grew the image", __FILE__, __LINE__);
+    runtime.applyResizeOutcome(first);
+    checkEqualInt(static_cast<long long>(runtime.rootfsUsage().totalBytes),
+                  static_cast<long long>(sixMegabytes), "the cached total follows the resize",
+                  __FILE__, __LINE__);
+
+    const ContainerRuntime::ResizeOutcome second = runtime.resizeRootfsImage(eightMegabytes);
+    checkFalse(second.ok, "the second resize fails inside resize2fs", __FILE__, __LINE__);
+    checkContains(second.error, "resize2fs failed: exit code 1", __FILE__, __LINE__);
+    checkTrue(second.imageGrown, "the image already grew before resize2fs failed", __FILE__,
+              __LINE__);
+    checkEqualInt(static_cast<long long>(second.imageBytes),
+                  static_cast<long long>(eightMegabytes),
+                  "the failed outcome reports the grown image size", __FILE__, __LINE__);
+    runtime.applyResizeOutcome(second);
+    const ContainerRuntime::RootfsUsage usage = runtime.rootfsUsage();
+    checkEqualInt(static_cast<long long>(usage.totalBytes),
+                  static_cast<long long>(eightMegabytes),
+                  "a grown image invalidates the stale cached total", __FILE__, __LINE__);
+    checkEqualInt(static_cast<long long>(usage.imageBytes),
+                  static_cast<long long>(eightMegabytes), "usage reports the grown image size",
+                  __FILE__, __LINE__);
+    checkEqualInt(static_cast<long long>(usage.usedBytes), -1,
+                  "a grown image invalidates the cached used bytes", __FILE__, __LINE__);
+    checkEqualInt(static_cast<long long>(usage.freeBytes), -1,
+                  "a grown image invalidates the cached free bytes", __FILE__, __LINE__);
+  }
+
+  {
+    pockd::RuntimeConfig config = makeConfig(workDir + "/directory-usage", mockFsckClean,
+                                             mockResizeOk);
+    config.mount.rootfsKind = pockd::RootfsKind::kDirectory;
+    config.mount.rootfsPath = workDir;
+    ContainerRuntime runtime(config);
+    const ContainerRuntime::RootfsUsage usage = runtime.rootfsUsage();
+    checkEqualInt(static_cast<long long>(usage.totalBytes), 0,
+                  "directory mode reports no rootfs total", __FILE__, __LINE__);
+    checkEqualInt(static_cast<long long>(usage.usedBytes), -1,
+                  "directory mode reports no rootfs usage", __FILE__, __LINE__);
+    checkTrue(usage.dataFreeBytes > 0, "directory mode still reports data free bytes", __FILE__,
+              __LINE__);
+  }
+}
+
+void testSanitizeDiagnostic() {
+  gCurrentTest = "SanitizeDiagnostic";
+  using pockd::ContainerRuntime;
+
+  checkEqualString(ContainerRuntime::sanitizeDiagnostic("plain ascii"), "plain ascii",
+                   "printable ascii survives", __FILE__, __LINE__);
+  checkEqualString(ContainerRuntime::sanitizeDiagnostic(std::string("a\tb\nc\x01" "d")), "a b c d",
+                   "control characters become spaces", __FILE__, __LINE__);
+  checkEqualString(ContainerRuntime::sanitizeDiagnostic(std::string("a\x7F" "b")), "a b",
+                   "delete becomes a space", __FILE__, __LINE__);
+  checkEqualString(ContainerRuntime::sanitizeDiagnostic(std::string("bad \xD0\xBF\xD0\xBE")),
+                   "bad", "multi byte utf-8 is replaced and trailing spaces trimmed", __FILE__,
+                   __LINE__);
+  checkEqualString(
+      ContainerRuntime::sanitizeDiagnostic(std::string("left\xE2\x80\xAEright")),
+      "left   right", "a bidi override is replaced byte by byte", __FILE__, __LINE__);
+  checkEqualString(ContainerRuntime::sanitizeDiagnostic(std::string("\xFF\xFE")), "",
+                   "a diagnostic of only high bytes collapses to nothing", __FILE__, __LINE__);
+  const std::string sanitizedMixed =
+      ContainerRuntime::sanitizeDiagnostic(std::string("x\xC3\xA9y"));
+  checkEqualString(sanitizedMixed, "x  y", "a truncated code point cannot survive", __FILE__,
+                   __LINE__);
+  for (const char character : sanitizedMixed) {
+    const auto byte = static_cast<unsigned char>(character);
+    checkTrue(byte >= 0x20u && byte < 0x7Fu, "every sanitized byte is printable ascii", __FILE__,
+              __LINE__);
+  }
+  checkEqualString(pockd::ContainerRuntime::shortFsckMessage(
+                       std::string("fixed\xD0\xBF\xD0\xBE   two   blocks")),
+                   "fixed two blocks", "the fsck message collapses replaced bytes", __FILE__,
+                   __LINE__);
+}
+
+void testSha512() {
+  gCurrentTest = "Sha512";
+
+  checkEqualString(pockd::sha512Hex(""),
+                   "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce"
+                   "47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e",
+                   "sha512 empty vector", __FILE__, __LINE__);
+  checkEqualString(pockd::sha512Hex("abc"),
+                   "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a"
+                   "2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+                   "sha512 abc vector", __FILE__, __LINE__);
+  checkEqualString(pockd::sha512Hex("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmn"
+                                    "hijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"),
+                   "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018"
+                   "501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909",
+                   "sha512 112 byte multi block vector", __FILE__, __LINE__);
+  checkEqualString(pockd::sha512Hex(repeatString('a', 111)),
+                   "fa9121c7b32b9e01733d034cfc78cbf67f926c7ed83e82200ef86818196921760"
+                   "b4beff48404df811b953828274461673c68d04e297b0eb7b2b4d60fc6b566a2",
+                   "sha512 111 byte padding edge", __FILE__, __LINE__);
+  checkEqualString(pockd::sha512Hex(repeatString('a', 128)),
+                   "b73d1929aa615934e61a871596b3f3b33359f42b8175602e89f7e06e5f658a24"
+                   "3667807ed300314b95cacdd579f3e33abdfbe351909519a846d465c59582f321",
+                   "sha512 exact block boundary", __FILE__, __LINE__);
+  checkEqualString(pockd::sha512Hex(repeatString('a', 1000000)),
+                   "e718483d0ce769644e2e42c7bc15b4638e1f98b13b2044285632a803afa973eb"
+                   "de0ff244877ea60a4cb0432ce577c31beb009c5c2c49aa2e4eadb217ad8cc09b",
+                   "sha512 one million a vector", __FILE__, __LINE__);
+
+  std::string joined;
+  pockd::Sha512 incremental;
+  for (std::size_t index = 0; index < 1000; ++index) {
+    incremental.update("abc", 3);
+    joined.append("abc");
+  }
+  unsigned char streamed[pockd::kSha512DigestSize] = {0};
+  incremental.finish(streamed);
+  checkEqualString(pockd::toHexLower(streamed, sizeof(streamed)), pockd::sha512Hex(joined),
+                   "sha512 incremental updates match a single pass", __FILE__, __LINE__);
+}
+
+struct Ed25519Vector {
+  const char* publicKeyHex;
+  const char* messageHex;
+  const char* signatureHex;
+  const char* label;
+};
+
+std::string decodeHexOrEmpty(const std::string& hex) {
+  if ((hex.size() % 2) != 0) {
+    return std::string();
+  }
+  std::vector<unsigned char> raw(hex.size() / 2, 0);
+  if (!raw.empty() && !pockd::SelfUpdate::decodeHexLower(hex, raw.data(), raw.size())) {
+    return std::string();
+  }
+  return std::string(reinterpret_cast<const char*>(raw.data()), raw.size());
+}
+
+void testEd25519() {
+  gCurrentTest = "Ed25519";
+
+  static const Ed25519Vector kVectors[] = {
+      {"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", "",
+       "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e3970"
+       "1cf9b46bd25bf5f0595bbe24655141438e7a100b",
+       "rfc 8032 test 1"},
+      {"3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c", "72",
+       "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613"
+       "d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+       "rfc 8032 test 2"},
+      {"fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025", "af82",
+       "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760"
+       "984dc6594a7c15e9716ed28dc027beceea1ec40a",
+       "rfc 8032 test 3"},
+      {"ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf",
+       "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23"
+       "a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+       "dc2a4459e7369633a52b1bf277839a00201009a3efbf3ecb69bea2186c26b58909351fc9ac90b3ecfdfbc7c6"
+       "6431e0303dca179c138ac17ad9bef1177331a704",
+       "rfc 8032 test sha(abc)"},
+  };
+
+  for (const Ed25519Vector& entry : kVectors) {
+    unsigned char publicKey[pockd::kEd25519PublicKeySize] = {0};
+    unsigned char signature[pockd::kEd25519SignatureSize] = {0};
+    checkTrue(pockd::SelfUpdate::decodeHexLower(entry.publicKeyHex, publicKey, sizeof(publicKey)),
+              "vector public key decodes", __FILE__, __LINE__);
+    checkTrue(pockd::SelfUpdate::decodeHexLower(entry.signatureHex, signature, sizeof(signature)),
+              "vector signature decodes", __FILE__, __LINE__);
+    std::string message = decodeHexOrEmpty(entry.messageHex);
+    checkTrue(pockd::ed25519Verify(publicKey, message, signature), entry.label, __FILE__, __LINE__);
+    checkTrue(pockd::ed25519IsAcceptablePublicKey(publicKey), "vector key is acceptable", __FILE__,
+              __LINE__);
+
+    signature[0] ^= 0x01u;
+    checkFalse(pockd::ed25519Verify(publicKey, message, signature), "flipped commitment rejected",
+               __FILE__, __LINE__);
+    signature[0] ^= 0x01u;
+    signature[40] ^= 0x08u;
+    checkFalse(pockd::ed25519Verify(publicKey, message, signature), "flipped scalar rejected",
+               __FILE__, __LINE__);
+    signature[40] ^= 0x08u;
+    publicKey[5] ^= 0x10u;
+    checkFalse(pockd::ed25519Verify(publicKey, message, signature), "flipped public key rejected",
+               __FILE__, __LINE__);
+    publicKey[5] ^= 0x10u;
+    message.push_back('x');
+    checkFalse(pockd::ed25519Verify(publicKey, message, signature), "appended message rejected",
+               __FILE__, __LINE__);
+  }
+
+  unsigned char malleableKey[pockd::kEd25519PublicKeySize] = {0};
+  unsigned char malleable[pockd::kEd25519SignatureSize] = {0};
+  pockd::SelfUpdate::decodeHexLower("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af"
+                                    "4660c",
+                                    malleableKey, sizeof(malleableKey));
+  checkTrue(pockd::SelfUpdate::decodeHexLower(
+                "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69daf52db7415978abc6"
+                "1b2c2eb6aeebfca0387b2eaeb4302aeeb00d291612bb0c10",
+                malleable, sizeof(malleable)),
+            "malleable signature decodes", __FILE__, __LINE__);
+  const std::string oneByteMessage("\x72", 1);
+  checkFalse(pockd::ed25519Verify(malleableKey, oneByteMessage, malleable),
+             "a signature with S plus L is rejected", __FILE__, __LINE__);
+
+  struct KeyCase {
+    const char* hex;
+    const char* label;
+  };
+  static const KeyCase kRejectedKeys[] = {
+      {"edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+       "y equal to p is not canonical"},
+      {"eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+       "y greater than p is not canonical"},
+      {"0100000000000000000000000000000000000000000000000000000000000000",
+       "the identity point is small order"},
+      {"ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+       "the order two point is rejected"},
+      {"0000000000000000000000000000000000000000000000000000000000000000",
+       "the order four point is rejected"},
+      {"0100000000000000000000000000000000000000000000000000000000000080",
+       "x zero with the sign bit set is rejected"},
+      {"c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+       "the order eight point is rejected"},
+  };
+  for (const KeyCase& entry : kRejectedKeys) {
+    unsigned char key[pockd::kEd25519PublicKeySize] = {0};
+    checkTrue(pockd::SelfUpdate::decodeHexLower(entry.hex, key, sizeof(key)),
+              "rejected key decodes from hex", __FILE__, __LINE__);
+    checkFalse(pockd::ed25519IsAcceptablePublicKey(key), entry.label, __FILE__, __LINE__);
+    unsigned char signature[pockd::kEd25519SignatureSize] = {0};
+    checkFalse(pockd::ed25519Verify(key, "payload", signature), "verification refuses the key",
+               __FILE__, __LINE__);
+  }
+
+  unsigned char releaseKey[pockd::kEd25519PublicKeySize] = {0};
+  checkTrue(pockd::SelfUpdate::decodeHexLower(pockd::kReleaseUpdatePubKeyHex, releaseKey,
+                                              sizeof(releaseKey)),
+            "pinned release key is 64 hex characters", __FILE__, __LINE__);
+  checkTrue(pockd::ed25519IsAcceptablePublicKey(releaseKey),
+            "pinned release key is a valid curve point", __FILE__, __LINE__);
+}
+
 void testEventBusBackpressure() {
   gCurrentTest = "EventBus";
   pockd::EventBus bus;
@@ -1695,6 +3936,10 @@ int main() {
   std::signal(SIGPIPE, SIG_IGN);
   const std::string unitWorkDir = makeTemporaryDirectory();
   testTokenAuth(unitWorkDir);
+  testHashing();
+  testSha512();
+  testEd25519();
+  testFsckRunner(unitWorkDir);
   testJson();
   testBridgeValidator();
   testProtocol();
@@ -1703,6 +3948,10 @@ int main() {
   testTimezoneValidation();
   testManagedContextMerge(unitWorkDir);
   testEventBusBackpressure();
+  testUpdateManifest();
+  testSanitizeDiagnostic();
+  testSelfUpdateSupport(unitWorkDir);
+  testResizeRootfs(unitWorkDir);
   removeTree(unitWorkDir);
 
   LiveFixture fixture;
@@ -1712,11 +3961,18 @@ int main() {
     return 70;
   }
   testLiveControl(fixture);
+  testLiveMutualAuth(fixture);
   testLiveBridge(fixture);
+  testBridgeRateLimit(fixture);
+  testBridgeSaturation(fixture);
   testLiveAttach(fixture);
   testSlowlorisDeadline(fixture);
   testClientCap(fixture);
+  testLiveRootfsStatus(fixture);
   stopLiveDaemon(fixture);
+  testDuplicateDaemonLock();
+  testResizeSerialization();
+  testLiveSelfUpdate();
 
   gCurrentTest = "summary";
   std::fprintf(stdout, "pockd tests: %d checks, %d failures\n", gChecks, gFailures);

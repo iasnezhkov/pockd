@@ -345,7 +345,7 @@ test('AdbClient shell_v2 finishes on SHELL_V2_ID_EXIT without waiting for A_CLSE
   const dec = new TextDecoder();
   const transport = createWireMockTransport((hdr, payload, send) => {
     if (hdr.command === A_CNXN) {
-      send(A_CNXN, ADB_VERSION, 65536, 'device::ro.product.model=MindOne;features=shell_v2\0');
+      send(A_CNXN, ADB_VERSION, 65536, 'device::ro.product.model=PhoneA;features=shell_v2\0');
       return;
     }
     if (hdr.command === A_OPEN) {
@@ -374,7 +374,7 @@ test('AdbClient falls back to shell v1 when first shell_v2 command times out', a
   const opened = [];
   const transport = createWireMockTransport((hdr, payload, send) => {
     if (hdr.command === A_CNXN) {
-      send(A_CNXN, ADB_VERSION, 65536, 'device::ro.product.model=MindOne;features=shell_v2\0');
+      send(A_CNXN, ADB_VERSION, 65536, 'device::ro.product.model=PhoneA;features=shell_v2\0');
       return;
     }
     if (hdr.command === A_OPEN) {
@@ -398,4 +398,94 @@ test('AdbClient falls back to shell v1 when first shell_v2 command times out', a
   assert.equal(opened.length, 2);
   assert.ok(opened[0].startsWith('shell,v2,raw:'));
   assert.ok(opened[1].startsWith('shell:'));
+});
+
+test('AdbClient shell v1 wraps background & commands with newlines and mid-packet timeout marks transport broken', async () => {
+  const opened = [];
+  const transport = createWireMockTransport((hdr, payload, send) => {
+    if (hdr.command === A_CNXN) {
+      send(A_CNXN, ADB_VERSION, 65536, 'device::ro.product.model=OldBuild\0');
+      return;
+    }
+    if (hdr.command === A_OPEN) {
+      const svc = dec.decode(payload).replace(/\0+$/, '');
+      opened.push(svc);
+      const localId = hdr.arg0;
+      const remoteId = 500 + localId;
+      send(A_OKAY, remoteId, localId);
+      send(A_WRTE, remoteId, localId, '\n__POCKD_EXIT_0__\n');
+      send(A_CLSE, remoteId, localId);
+    }
+  });
+  const client = new AdbClient(transport);
+  await client.connect();
+  const res = await client.execShell('nohup pockd >/dev/null 2>&1 &');
+  assert.equal(res.exitCode, 0);
+  assert.equal(opened[0].includes('&;'), false);
+  assert.ok(opened[0].includes('{\nnohup pockd >/dev/null 2>&1 &\n};'));
+
+  let reads = 0;
+  const partialTransport = {
+    serial: 'BROKEN1',
+    packetSize: 512,
+    closed: false,
+    async write() {},
+    async read() {
+      reads += 1;
+      if (reads === 1) {
+        return new Uint8Array(10);
+      }
+      return new Promise(() => {});
+    },
+    async close() {
+      this.closed = true;
+    },
+  };
+  const brokenClient = new AdbClient(partialTransport);
+  await assert.rejects(brokenClient.readExact(24, 30), (err) => err.code === 'ADB_TIMEOUT');
+  assert.equal(brokenClient.broken, true);
+  assert.equal(partialTransport.closed, true);
+  await assert.rejects(brokenClient.readExact(24, 30), (err) => err.code === 'TRANSPORT_BROKEN');
+});
+
+test('AdbClient openTcpSocket readUntilLines timeout does not deadlock subsequent socket attempts', async () => {
+  let openCount = 0;
+  const transport = createWireMockTransport((hdr, payload, send) => {
+    if (hdr.command === A_CNXN) {
+      send(A_CNXN, ADB_VERSION, 65536, 'device::ro.product.model=PhoneA;features=shell_v2\0');
+      return;
+    }
+    if (hdr.command === A_OPEN) {
+      openCount += 1;
+      const localId = hdr.arg0;
+      const remoteId = 600 + localId;
+      send(A_OKAY, remoteId, localId);
+      return;
+    }
+    if (hdr.command === A_WRTE) {
+      const localId = hdr.arg0;
+      const remoteId = hdr.arg1;
+      send(A_OKAY, remoteId, localId);
+      if (openCount >= 2) {
+        send(A_WRTE, remoteId, localId, 'OK\nPONG\nOK {"state":"running"}\n');
+        send(A_CLSE, remoteId, localId);
+      }
+    }
+  }, { waitForRx: true });
+
+  const client = new AdbClient(transport);
+  await client.connect();
+
+  const first = await client.openTcpSocket(47351, { timeoutMs: 500 });
+  await first.writeText('AUTH_CHALLENGE ' + 'a'.repeat(64) + '\n');
+  const emptyReply = await first.readUntilLines(1, { timeoutMs: 60 });
+  await first.close();
+  assert.equal(emptyReply, '');
+
+  const second = await client.openTcpSocket(47351, { timeoutMs: 500 });
+  await second.writeText('PING\n');
+  const reply = await second.readUntilLines(3, { timeoutMs: 500 });
+  await second.close();
+  assert.ok(reply.includes('PONG'));
+  assert.equal(openCount, 2);
 });

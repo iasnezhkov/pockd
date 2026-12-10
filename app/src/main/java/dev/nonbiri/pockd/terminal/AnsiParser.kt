@@ -33,6 +33,8 @@ class AnsiParser(
     private var utf8Pending = 0
     private var utf8Code = 0
     private var mouseModeFlags = 0
+    private var responsesInFeed = 0
+    private var clipboardWritesInFeed = 0
 
     val mouseReporting: Boolean
         get() = mouseModeFlags != 0
@@ -57,11 +59,21 @@ class AnsiParser(
         focusReporting = false
     }
 
+    fun beginFrame() {
+        responsesInFeed = 0
+        clipboardWritesInFeed = 0
+    }
+
     fun feed(text: String) {
         feed(text.toByteArray(Charsets.UTF_8))
     }
 
     fun feed(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size) {
+        beginFrame()
+        feedSlice(bytes, offset, length)
+    }
+
+    fun feedSlice(bytes: ByteArray, offset: Int, length: Int) {
         var index = offset
         val end = offset + length
         while (index < end) {
@@ -71,6 +83,15 @@ class AnsiParser(
     }
 
     private fun step(byte: Int) {
+        if ((byte == CAN || byte == SUB) && state != State.GROUND) {
+            params.clear()
+            subParameter.clear()
+            paramValue = -1
+            stringPayload.setLength(0)
+            oscOverflow = false
+            state = State.GROUND
+            return
+        }
         when (state) {
             State.GROUND -> ground(byte)
             State.ESCAPE -> escape(byte)
@@ -186,8 +207,7 @@ class AnsiParser(
 
             'c' -> {
                 buffer.reset()
-                oscOverflow = false
-                state = State.GROUND
+                reset()
             }
 
             else -> state = State.GROUND
@@ -405,6 +425,10 @@ class AnsiParser(
             state = State.GROUND
             return
         }
+        if (byte == ESC) {
+            appendOscByte(ESC)
+            return
+        }
         appendOscByte(ESC)
         appendOscByte(byte)
         state = State.OSC
@@ -426,7 +450,11 @@ class AnsiParser(
     }
 
     private fun stringIgnoreEscape(byte: Int) {
-        state = if (byte.toChar() == '\\') State.GROUND else State.STRING_IGNORE
+        state = when {
+            byte.toChar() == '\\' -> State.GROUND
+            byte == ESC -> State.STRING_IGNORE_ESCAPE
+            else -> State.STRING_IGNORE
+        }
     }
 
     private fun finishOsc() {
@@ -450,6 +478,9 @@ class AnsiParser(
     }
 
     private fun handleOsc52(value: String) {
+        if (clipboardWritesInFeed >= MAX_CLIPBOARD_WRITES_PER_FEED) {
+            return
+        }
         val callback = onClipboardWrite ?: return
         val separator = value.indexOf(';')
         if (separator < 0) {
@@ -474,6 +505,7 @@ class AnsiParser(
                 .decode(ByteBuffer.wrap(decoded))
                 .toString()
         }.getOrNull() ?: return
+        clipboardWritesInFeed += 1
         callback(text)
     }
 
@@ -483,6 +515,10 @@ class AnsiParser(
     }
 
     private fun respond(payload: String) {
+        if (responsesInFeed >= MAX_RESPONSES_PER_FEED) {
+            return
+        }
+        responsesInFeed += 1
         responder?.invoke(payload.toByteArray(Charsets.UTF_8))
     }
 
@@ -506,9 +542,13 @@ class AnsiParser(
         private const val OSC52_SELECTIONS = "cpsq01234567"
         private const val ESC = 0x1B
         private const val BEL = 0x07
+        private const val CAN = 0x18
+        private const val SUB = 0x1A
         private const val REPLACEMENT = 0xFFFD
         private const val MAX_PARAM = 65535
         private const val MAX_CSI_PARAMS = 32
+        private const val MAX_RESPONSES_PER_FEED = 16
+        private const val MAX_CLIPBOARD_WRITES_PER_FEED = 4
         private const val CSI_PREFIX = "\u001b["
         private const val MOUSE_MODE_NORMAL = 1 shl 0
         private const val MOUSE_MODE_BUTTON = 1 shl 1

@@ -292,10 +292,18 @@ class LineReader {
 
   bool append(const char* data, std::size_t length) {
     buffer_.append(data, length);
-    const std::size_t lastNewline = buffer_.find_last_of('\n');
-    const std::size_t pendingLength =
-        lastNewline == std::string::npos ? buffer_.size() : buffer_.size() - lastNewline - 1;
-    return pendingLength <= maxLineLength_;
+    std::size_t segmentStart = 0;
+    while (true) {
+      const std::size_t newline = buffer_.find('\n', segmentStart);
+      if (newline == std::string::npos) {
+        break;
+      }
+      if (newline - segmentStart > maxLineLength_) {
+        return false;
+      }
+      segmentStart = newline + 1;
+    }
+    return buffer_.size() - segmentStart <= maxLineLength_;
   }
 
   bool nextLine(std::string& out) {

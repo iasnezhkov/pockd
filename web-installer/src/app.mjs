@@ -20,6 +20,7 @@ import {
   fetchManifest,
   fetchReleaseCatalog,
   parseSha256Sums,
+  peekZstdContentSize,
   resolveArtifactPlan,
   validateManifest,
 } from './manifest.mjs';
@@ -325,9 +326,11 @@ function refreshConfigurationUi() {
   if (rootfsMode === 'install' && plan.rootfs && state.preflight?.dataSpace) {
     const estimatedRaw = plan.rootfs.rawBytes && !plan.rootfs.rawBytesEstimated
       ? plan.rootfs.rawBytes
-      : (plan.rootfs.compressedBytes || 0) * (plan.rootfs.compression === 'none' ? 1 : 3);
-    const existingPenalty = state.deviceProbe?.hasRootfsImage ? (state.deviceProbe.rootfsImageBytes || 0) : 0;
-    const check = checkDataFreeSpace(state.preflight.dataSpace.availableBytes, estimatedRaw + existingPenalty);
+      : Math.max(
+        plan.rootfs.rawBytes || 0,
+        (plan.rootfs.compressedBytes || 0) * (plan.rootfs.compression === 'none' ? 1 : 3),
+      );
+    const check = checkDataFreeSpace(state.preflight.dataSpace.availableBytes, estimatedRaw);
     spaceOk = check.ok;
     spaceBox.className = check.ok ? 'callout callout-ok' : 'callout callout-danger';
     spaceBox.textContent = check.ok
@@ -362,8 +365,13 @@ function refreshConfigurationUi() {
     missing.length === 0 &&
     spaceOk;
   const isUpdate = Boolean(state.deviceProbe?.installedAppVersion || state.deviceProbe?.installedDaemonVersion);
+  const willReplaceRootfs = rootfsMode === 'install' && Boolean(state.deviceProbe?.hasRootfsImage);
   const targetVer = state.manifest?.version ? ` (${state.manifest.version})` : '';
-  el('btn-install').textContent = isUpdate ? `Update pockd${targetVer}` : `Install pockd${targetVer}`;
+  el('btn-install').textContent = willReplaceRootfs
+    ? `Replace rootfs & ${isUpdate ? 'Update' : 'Install'} pockd${targetVer}`
+    : isUpdate
+      ? `Update pockd${targetVer}`
+      : `Install pockd${targetVer}`;
   el('btn-install').disabled = !canInstall;
   el('btn-connect').disabled = state.busy || !state.hostEnv.isSupported;
   el('btn-disconnect').classList.toggle('hidden', !state.adb || state.busy);
@@ -687,11 +695,22 @@ async function handleLocalFiles(fileList) {
     appendLog(`[files] selected daemon ${classified.daemon.name} (${formatBytes(classified.daemon.size)})`);
   }
   if (classified.rootfs) {
+    if (classified.rootfs.compression === 'zstd') {
+      const zstRawSize = await peekZstdContentSize(classified.rootfs.file);
+      if (zstRawSize) {
+        classified.rootfs.rawBytes = zstRawSize;
+        classified.rootfs.rawBytesEstimated = true;
+      }
+    }
     state.localFiles.rootfs = classified.rootfs;
     if (classified.rootfs.inferredDistro) {
       el('select-distro').value = classified.rootfs.inferredDistro;
     }
-    el('select-rootfs-mode').value = 'install';
+    if (!state.deviceProbe?.hasRootfsImage) {
+      el('select-rootfs-mode').value = 'install';
+    } else {
+      appendLog('[files] existing rootfs detected on device; keeping "Keep existing" selected until you explicitly choose Install / replace');
+    }
     appendLog(`[files] selected rootfs ${classified.rootfs.filename} (${classified.rootfs.compression})`);
   }
   renderLocalFileTable();
@@ -701,6 +720,17 @@ async function handleLocalFiles(fileList) {
 async function handleInstall() {
   if (state.busy || !state.adb || !state.rootMode) {
     return;
+  }
+  const chosenRootfsMode = el('select-rootfs-mode').value;
+  if (chosenRootfsMode === 'install' && state.deviceProbe?.hasRootfsImage) {
+    const confirmed = typeof window !== 'undefined' && typeof window.confirm === 'function'
+      ? window.confirm(
+        `This will stop pockd and permanently overwrite ${DEVICE_PATHS.ROOTFS_IMAGE} (${formatBytes(state.deviceProbe.rootfsImageBytes)}). Continue?`,
+      )
+      : true;
+    if (!confirmed) {
+      return;
+    }
   }
   const abortController = new AbortController();
   state.abortController = abortController;
@@ -724,11 +754,11 @@ async function handleInstall() {
     const result = await runInstallation({
       adb: state.adb,
       rootMode: state.rootMode,
-      preflight: state.preflight,
-      deviceProbe: state.deviceProbe,
+      preflight: null,
+      deviceProbe: null,
       distro: el('select-distro').value,
       port,
-      rootfsMode: el('select-rootfs-mode').value,
+      rootfsMode: chosenRootfsMode,
       skipApp: el('chk-skip-app').checked,
       skipDaemon: el('chk-skip-daemon').checked,
       noRestart: el('chk-no-restart').checked,
@@ -750,7 +780,10 @@ async function handleInstall() {
     });
 
     state.adb = result.adb;
+    state.preflight = result.preflight;
+    state.deviceProbe = result.deviceProbe;
     state.ephemeralToken = result.token;
+    el('btn-copy-token').disabled = false;
     setPill('install-pill', 'Complete', 'done');
     setStatus('install-status', 'pockd installed, verified, and paired without waking the phone screen.', 'ok');
 

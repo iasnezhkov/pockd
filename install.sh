@@ -36,10 +36,12 @@ DRY_RUN=0
 SKIP_APP=0
 SKIP_DAEMON=0
 NO_ROOTFS=0
+REPLACE_ROOTFS=0
 RESTART=1
 ALLOW_UNVERIFIED=0
 NO_SUDO=0
 MAX_DECOMPRESSED_BYTES=$((16 * 1024 * 1024 * 1024))
+DATA_FREE_SAFETY_BYTES=$((512 * 1024 * 1024))
 SERIAL=""
 APK=""
 DAEMON_BINARY=""
@@ -47,8 +49,13 @@ ROOTFS_IMG=""
 ROOTFS_DIR=""
 
 WORK_DIR=""
+READY_IMG=""
 FORWARD_PORT=""
+STOP_FORWARD_PORT=""
 ACTIVE_ROOT=""
+EXISTING_ROOTFS_IMAGE=0
+EXISTING_ROOTFS_DIR=0
+REMOTE_STAGED_FILES=()
 
 usage() {
   cat <<'USAGE'
@@ -70,6 +77,7 @@ Options:
   --daemon <path>          Use a local arm64 daemon binary
   --rootfs-img <path>      Push a local ext4 rootfs image (.img, .img.zst, .img.gz, .img.xz)
   --rootfs-dir <path>      Push a local extracted rootfs directory
+  --replace-rootfs         Overwrite an existing /data/misc/pockd/rootfs.img during --from-release
   --no-rootfs              Skip downloading or pushing a rootfs image
   --serial <id>            adb device serial when multiple devices are attached
   --port <port>            Loopback control port (default 47351)
@@ -146,6 +154,10 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || usage_fail "--rootfs-dir requires a path"
       ROOTFS_DIR="$2"
       shift 2
+      ;;
+    --replace-rootfs)
+      REPLACE_ROOTFS=1
+      shift
       ;;
     --no-rootfs)
       NO_ROOTFS=1
@@ -225,11 +237,13 @@ if [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
   usage_fail "--port must be an integer between 1 and 65535"
 fi
 
-if ! printf '%s' "$REPO" | grep -Eq '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'; then
+if ! printf '%s' "$REPO" | grep -Eq '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$' ||
+   printf '%s' "$REPO" | grep -Eq '(^|/)\.\.?($|/)'; then
   usage_fail "--repo must look like owner/name (got '$REPO')"
 fi
 
-if [ -z "$VERSION" ] || ! printf '%s' "$VERSION" | grep -Eq '^[A-Za-z0-9._+-]+$'; then
+if [ -z "$VERSION" ] || [ "$VERSION" = "." ] || [ "$VERSION" = ".." ] ||
+   ! printf '%s' "$VERSION" | grep -Eq '^[A-Za-z0-9._+-]+$'; then
   usage_fail "--version contains invalid characters (got '$VERSION')"
 fi
 
@@ -237,8 +251,8 @@ if [ -n "$ROOTFS_IMG" ] && [ -n "$ROOTFS_DIR" ]; then
   usage_fail "use either --rootfs-img or --rootfs-dir, not both"
 fi
 
-if [ "$NO_ROOTFS" -eq 1 ] && { [ -n "$ROOTFS_IMG" ] || [ -n "$ROOTFS_DIR" ]; }; then
-  usage_fail "--no-rootfs cannot be combined with --rootfs-img or --rootfs-dir"
+if [ "$NO_ROOTFS" -eq 1 ] && { [ -n "$ROOTFS_IMG" ] || [ -n "$ROOTFS_DIR" ] || [ "$REPLACE_ROOTFS" -eq 1 ]; }; then
+  usage_fail "--no-rootfs cannot be combined with --rootfs-img, --rootfs-dir, or --replace-rootfs"
 fi
 
 if [ "$FROM_RELEASE" -eq 0 ]; then
@@ -321,8 +335,19 @@ device() {
 }
 
 cleanup() {
+  if [ -n "$STOP_FORWARD_PORT" ]; then
+    device forward --remove "tcp:$STOP_FORWARD_PORT" >/dev/null 2>&1 || true
+  fi
   if [ -n "$FORWARD_PORT" ]; then
     device forward --remove "tcp:$FORWARD_PORT" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$ACTIVE_ROOT" ] && [ "${#REMOTE_STAGED_FILES[@]}" -gt 0 ]; then
+    local staged=""
+    for staged in "${REMOTE_STAGED_FILES[@]}"; do
+      if [ -n "$staged" ]; then
+        run_root "rm -rf '$staged'" >/dev/null 2>&1 || true
+      fi
+    done
   fi
   if [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
     rm -rf "$WORK_DIR"
@@ -330,9 +355,42 @@ cleanup() {
 }
 trap cleanup EXIT
 
+track_remote_stage() {
+  REMOTE_STAGED_FILES+=("$1")
+}
+
+untrack_remote_stage() {
+  local target="$1"
+  local kept=()
+  local item=""
+  if [ "${#REMOTE_STAGED_FILES[@]}" -gt 0 ]; then
+    for item in "${REMOTE_STAGED_FILES[@]}"; do
+      if [ "$item" != "$target" ]; then
+        kept+=("$item")
+      fi
+    done
+  fi
+  REMOTE_STAGED_FILES=()
+  if [ "${#kept[@]}" -gt 0 ]; then
+    REMOTE_STAGED_FILES=("${kept[@]}")
+  fi
+}
+
 ensure_work_dir() {
   if [ -z "$WORK_DIR" ]; then
     WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pockd-install.XXXXXX")"
+  fi
+}
+
+run_with_timeout() {
+  local seconds="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$seconds" "$@"
+  elif command -v perl >/dev/null 2>&1; then
+    perl -e 'alarm shift; exec @ARGV' "$seconds" "$@"
+  else
+    "$@"
   fi
 }
 
@@ -346,17 +404,19 @@ generate_token() {
 
 run_root() {
   local cmd="$1"
+  local sq="'"
+  local rep="'\\''"
   local escaped=""
   case "$ACTIVE_ROOT" in
     adb-root)
       device shell "$cmd"
       ;;
     su-dash-c)
-      escaped="${cmd//\'/\'\\\'\'}"
+      escaped="${cmd//$sq/$rep}"
       device shell "su -c '$escaped'"
       ;;
     su-zero)
-      escaped="${cmd//\'/\'\\\'\'}"
+      escaped="${cmd//$sq/$rep}"
       device shell "su 0 sh -c '$escaped'"
       ;;
     *)
@@ -367,17 +427,18 @@ run_root() {
 
 detect_root() {
   local uid=""
+  local su_path=""
   if [ "$ROOT_METHOD" = "auto" ] || [ "$ROOT_METHOD" = "adb-root" ]; then
-    uid="$(device shell id -u 2>/dev/null | tr -d '\r\n ' || true)"
+    uid="$(run_with_timeout 5 "${ADB[@]}" shell id -u 2>/dev/null | tr -d '\r\n ' || true)"
     if [ "$uid" = "0" ]; then
       ACTIVE_ROOT="adb-root"
       return 0
     fi
     log "trying adb root"
-    device root >/dev/null 2>&1 || true
-    device wait-for-device >/dev/null 2>&1 || true
+    run_with_timeout 10 "${ADB[@]}" root >/dev/null 2>&1 || true
+    run_with_timeout 15 "${ADB[@]}" wait-for-device >/dev/null 2>&1 || true
     sleep 1
-    uid="$(device shell id -u 2>/dev/null | tr -d '\r\n ' || true)"
+    uid="$(run_with_timeout 5 "${ADB[@]}" shell id -u 2>/dev/null | tr -d '\r\n ' || true)"
     if [ "$uid" = "0" ]; then
       ACTIVE_ROOT="adb-root"
       return 0
@@ -386,15 +447,20 @@ detect_root() {
 
   if [ "$ROOT_METHOD" = "auto" ] || [ "$ROOT_METHOD" = "su" ]; then
     log "trying su -c root (Magisk / KernelSU)"
-    uid="$(device shell "su -c 'id -u'" 2>/dev/null | tr -d '\r\n ' || true)"
-    if [ "$uid" = "0" ]; then
-      ACTIVE_ROOT="su-dash-c"
-      return 0
-    fi
-    uid="$(device shell "su 0 id -u" 2>/dev/null | tr -d '\r\n ' || true)"
-    if [ "$uid" = "0" ]; then
-      ACTIVE_ROOT="su-zero"
-      return 0
+    su_path="$(run_with_timeout 5 "${ADB[@]}" shell 'command -v su 2>/dev/null || true' 2>/dev/null | tr -d '\r\n ' || true)"
+    if [ "$su_path" = "/debug_ramdisk/su" ]; then
+      log "skipping /debug_ramdisk/su stub (known to block on userdebug builds)"
+    else
+      uid="$(run_with_timeout 6 "${ADB[@]}" shell "su -c 'id -u'" 2>/dev/null | tr -d '\r\n ' || true)"
+      if [ "$uid" = "0" ]; then
+        ACTIVE_ROOT="su-dash-c"
+        return 0
+      fi
+      uid="$(run_with_timeout 6 "${ADB[@]}" shell "su 0 id -u" 2>/dev/null | tr -d '\r\n ' || true)"
+      if [ "$uid" = "0" ]; then
+        ACTIVE_ROOT="su-zero"
+        return 0
+      fi
     fi
   fi
 
@@ -412,6 +478,60 @@ print(h.hexdigest().lower())
 PYTHON
 }
 
+local_file_size() {
+  python3 - "$1" <<'PYTHON'
+import os, sys
+print(os.path.getsize(sys.argv[1]))
+PYTHON
+}
+
+check_host_work_space() {
+  local min_bytes="$1"
+  ensure_work_dir
+  python3 - "$WORK_DIR" "$min_bytes" <<'PYTHON' || fail "insufficient free disk space in host work directory $WORK_DIR"
+import os, sys
+path, needed = sys.argv[1], int(sys.argv[2])
+st = os.statvfs(path)
+avail = st.f_bavail * st.f_frsize
+if avail < needed:
+    sys.stderr.write(
+        "host free space too low in %s: %.2f GiB available, need at least %.2f GiB\n"
+        % (path, avail / (1024 ** 3), needed / (1024 ** 3))
+    )
+    sys.exit(1)
+PYTHON
+}
+
+check_device_data_space() {
+  local needed_bytes="$1"
+  local df_out=""
+  df_out="$(device shell df -k /data 2>/dev/null || true)"
+  python3 - "$df_out" "$needed_bytes" "$DATA_FREE_SAFETY_BYTES" <<'PYTHON' || fail "insufficient free space on device /data"
+import sys
+
+raw, needed, margin = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+lines = [line.strip() for line in raw.splitlines() if line.strip()]
+if len(lines) < 2:
+    sys.stderr.write("unexpected df -k /data output\n")
+    sys.exit(1)
+body = lines[1:]
+tokens = body[0].split()
+if len(tokens) == 1 and len(body) >= 2:
+    tokens = [tokens[0]] + body[1].split()
+if len(tokens) < 6 or not tokens[3].isdigit():
+    sys.stderr.write("unable to parse df -k /data output\n")
+    sys.exit(1)
+avail_bytes = int(tokens[3]) * 1024
+required_bytes = needed + margin
+if avail_bytes < required_bytes:
+    sys.stderr.write(
+        "device /data free space %.2f GiB is below required %.2f GiB (image + 512 MiB margin)\n"
+        % (avail_bytes / (1024 ** 3), required_bytes / (1024 ** 3))
+    )
+    sys.exit(1)
+PYTHON
+}
+
 push_root_file() {
   local local_path="$1"
   local remote_path="$2"
@@ -420,17 +540,25 @@ push_root_file() {
   local expected_sha=""
   local device_sha=""
   local rand_tag=""
-  local stage=""
+  local tmp_stage=""
+  local root_stage=""
   expected_sha="$(local_sha256 "$local_path")"
   rand_tag="$(generate_token | cut -c1-12)"
-  stage="/data/local/tmp/pockd-stage-$(basename "$remote_path").$rand_tag"
-  device push "$local_path" "$stage" >/dev/null
-  run_root "mv -f $stage $remote_path && chown $owner $remote_path && chmod $mode $remote_path" >/dev/null
-  device_sha="$(run_root "sha256sum $remote_path 2>/dev/null | awk '{print \$1}'" | tr -d '\r\n ' | tr 'A-F' 'a-f' || true)"
-  if [ -n "$device_sha" ] && [ "$device_sha" != "$expected_sha" ]; then
-    run_root "rm -f $remote_path" >/dev/null 2>&1 || true
-    fail "post-install sha256 mismatch on device for $remote_path"
+  tmp_stage="/data/local/tmp/pockd-stage-$(basename "$remote_path").$rand_tag"
+  root_stage="$DEVICE_STATE/stage-$(basename "$remote_path").$rand_tag"
+  track_remote_stage "$tmp_stage"
+  device push "$local_path" "$tmp_stage" >/dev/null
+  track_remote_stage "$root_stage"
+  run_root "mv -f '$tmp_stage' '$root_stage' && chown $owner '$root_stage' && chmod $mode '$root_stage'" >/dev/null
+  untrack_remote_stage "$tmp_stage"
+  device_sha="$(run_root "sha256sum '$root_stage' 2>/dev/null | awk '{print \$1}'" | tr -d '\r\n ' | tr 'A-F' 'a-f' || true)"
+  if [ -z "$device_sha" ] || [ "$device_sha" != "$expected_sha" ]; then
+    run_root "rm -f '$root_stage'" >/dev/null 2>&1 || true
+    untrack_remote_stage "$root_stage"
+    fail "staged sha256 verification failed on device for $remote_path (expected $expected_sha, got '${device_sha:-empty}')"
   fi
+  run_root "mv -f '$root_stage' '$remote_path' && { restorecon '$remote_path' >/dev/null 2>&1 || true; }" >/dev/null
+  untrack_remote_stage "$root_stage"
 }
 
 push_root_dir() {
@@ -439,91 +567,229 @@ push_root_dir() {
   local parent_dir=""
   local rand_tag=""
   local local_tar=""
-  local stage_tar=""
+  local tmp_stage_tar=""
+  local root_stage_tar=""
+  local stage_new=""
+  local stage_old=""
+  local expected_sha=""
+  local device_sha=""
   ensure_work_dir
   parent_dir="$(dirname "$remote_dir")"
   rand_tag="$(generate_token | cut -c1-12)"
   local_tar="$WORK_DIR/rootfs-dir.$rand_tag.tar"
-  stage_tar="/data/local/tmp/pockd-stage-rootfs.$rand_tag.tar"
+  tmp_stage_tar="/data/local/tmp/pockd-stage-rootfs.$rand_tag.tar"
+  root_stage_tar="$DEVICE_STATE/stage-rootfs.$rand_tag.tar"
+  stage_new="$remote_dir.new.$rand_tag"
+  stage_old="$remote_dir.old.$rand_tag"
   tar -C "$local_dir" -cpf "$local_tar" .
-  device push "$local_tar" "$stage_tar" >/dev/null
-  run_root "rm -rf $remote_dir && mkdir -p $parent_dir $remote_dir && tar -C $remote_dir -pxf $stage_tar && rm -f $stage_tar" >/dev/null
+  expected_sha="$(local_sha256 "$local_tar")"
+  check_device_data_space "$(local_file_size "$local_tar")"
+  track_remote_stage "$tmp_stage_tar"
+  track_remote_stage "$stage_new"
+  device push "$local_tar" "$tmp_stage_tar" >/dev/null
+  track_remote_stage "$root_stage_tar"
+  run_root "mv -f '$tmp_stage_tar' '$root_stage_tar' && chown root:root '$root_stage_tar' && chmod 0600 '$root_stage_tar'" >/dev/null
+  untrack_remote_stage "$tmp_stage_tar"
+  device_sha="$(run_root "sha256sum '$root_stage_tar' 2>/dev/null | awk '{print \$1}'" | tr -d '\r\n ' | tr 'A-F' 'a-f' || true)"
+  if [ -z "$device_sha" ] || [ "$device_sha" != "$expected_sha" ]; then
+    fail "staged rootfs tar sha256 mismatch on device"
+  fi
+  run_root "mkdir -p '$parent_dir' && rm -rf '$stage_new' '$stage_old' && mkdir -p '$stage_new' && tar -C '$stage_new' -pxf '$root_stage_tar' && rm -f '$root_stage_tar'" >/dev/null
+  untrack_remote_stage "$root_stage_tar"
+  run_root "if [ -d '$remote_dir' ]; then mv '$remote_dir' '$stage_old'; fi && mv '$stage_new' '$remote_dir' && rm -rf '$stage_old'" >/dev/null
+  untrack_remote_stage "$stage_new"
+}
+
+stream_limited_to_file() {
+  local out_path="$1"
+  local limit="$2"
+  python3 -c '
+import sys
+out_path, limit = sys.argv[1], int(sys.argv[2])
+total = 0
+with open(out_path, "wb") as out:
+    while True:
+        chunk = sys.stdin.buffer.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            sys.stderr.write("decompressed rootfs exceeds safety limit (%d bytes)\n" % limit)
+            sys.exit(1)
+        out.write(chunk)
+if total == 0:
+    sys.stderr.write("decompressed rootfs is empty\n")
+    sys.exit(1)
+' "$out_path" "$limit"
 }
 
 decompress_rootfs_if_needed() {
   local source_path="$1"
   local target_path=""
+  local src_size=""
+  case "$source_path" in
+    *.zst|*.gz|*.xz)
+      ensure_work_dir
+      src_size="$(local_file_size "$source_path")"
+      check_host_work_space "$((src_size * 2 + 268435456))"
+      target_path="$WORK_DIR/rootfs.img"
+      ;;
+  esac
   case "$source_path" in
     *.zst)
       command -v zstd >/dev/null 2>&1 || fail "zstd is required to decompress $(basename "$source_path")"
-      ensure_work_dir
-      target_path="$WORK_DIR/rootfs.img"
       log "decompressing $(basename "$source_path") with zstd"
-      zstd -d -c "$source_path" | python3 - "$target_path" "$MAX_DECOMPRESSED_BYTES" <<'PYTHON'
-import sys
-out_path, limit = sys.argv[1], int(sys.argv[2])
-total = 0
-with open(out_path, "wb") as out:
-    while True:
-        chunk = sys.stdin.buffer.read(1024 * 1024)
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > limit:
-            sys.stderr.write("decompressed rootfs exceeds safety limit (%d bytes)\n" % limit)
-            sys.exit(1)
-        out.write(chunk)
-PYTHON
-      printf '%s\n' "$target_path"
+      zstd -d -c -- "$source_path" | stream_limited_to_file "$target_path" "$MAX_DECOMPRESSED_BYTES"
+      READY_IMG="$target_path"
       ;;
     *.gz)
       command -v gzip >/dev/null 2>&1 || fail "gzip is required to decompress $(basename "$source_path")"
-      ensure_work_dir
-      target_path="$WORK_DIR/rootfs.img"
       log "decompressing $(basename "$source_path") with gzip"
-      gzip -dc "$source_path" | python3 - "$target_path" "$MAX_DECOMPRESSED_BYTES" <<'PYTHON'
-import sys
-out_path, limit = sys.argv[1], int(sys.argv[2])
-total = 0
-with open(out_path, "wb") as out:
-    while True:
-        chunk = sys.stdin.buffer.read(1024 * 1024)
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > limit:
-            sys.stderr.write("decompressed rootfs exceeds safety limit (%d bytes)\n" % limit)
-            sys.exit(1)
-        out.write(chunk)
-PYTHON
-      printf '%s\n' "$target_path"
+      gzip -dc -- "$source_path" | stream_limited_to_file "$target_path" "$MAX_DECOMPRESSED_BYTES"
+      READY_IMG="$target_path"
       ;;
     *.xz)
       command -v xz >/dev/null 2>&1 || fail "xz is required to decompress $(basename "$source_path")"
-      ensure_work_dir
-      target_path="$WORK_DIR/rootfs.img"
       log "decompressing $(basename "$source_path") with xz"
-      xz -dc "$source_path" | python3 - "$target_path" "$MAX_DECOMPRESSED_BYTES" <<'PYTHON'
-import sys
-out_path, limit = sys.argv[1], int(sys.argv[2])
-total = 0
-with open(out_path, "wb") as out:
-    while True:
-        chunk = sys.stdin.buffer.read(1024 * 1024)
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > limit:
-            sys.stderr.write("decompressed rootfs exceeds safety limit (%d bytes)\n" % limit)
-            sys.exit(1)
-        out.write(chunk)
-PYTHON
-      printf '%s\n' "$target_path"
+      xz -dc -- "$source_path" | stream_limited_to_file "$target_path" "$MAX_DECOMPRESSED_BYTES"
+      READY_IMG="$target_path"
       ;;
     *)
-      printf '%s\n' "$source_path"
+      [ "$(local_file_size "$source_path")" -gt 0 ] || fail "rootfs image $source_path is empty"
+      READY_IMG="$source_path"
       ;;
   esac
+}
+
+stop_running_daemon() {
+  local init_svc=""
+  local old_token=""
+  init_svc="$(run_root "getprop init.svc.pockd 2>/dev/null || true" | tr -d '\r\n ' || true)"
+  if [ "$init_svc" = "running" ] || [ "$init_svc" = "restarting" ]; then
+    log "stopping init-managed pockd service"
+    run_root "stop pockd >/dev/null 2>&1 || true" >/dev/null 2>&1 || true
+  fi
+
+  old_token="$(run_root "cat $DEVICE_TOKEN 2>/dev/null || true" | tr -d '\r\n ' | tr 'A-F' 'a-f' || true)"
+  if printf '%s' "$old_token" | grep -Eq '^[0-9a-f]{64}$'; then
+    STOP_FORWARD_PORT="$(device forward tcp:0 "tcp:$PORT" 2>/dev/null | tr -d '\r\n ' || true)"
+    if [ -n "$STOP_FORWARD_PORT" ]; then
+      log "requesting graceful container STOP before restarting daemon"
+      POCKD_PORT="$STOP_FORWARD_PORT" POCKD_TOKEN="$old_token" python3 - <<'PYTHON' >/dev/null 2>&1 || true
+import hashlib
+import hmac
+import os
+import secrets
+import socket
+
+def recv_line(sock, buf):
+    while b"\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+    if b"\n" in buf:
+        line, buf = buf.split(b"\n", 1)
+        return line.decode("utf-8", "replace").strip(), buf
+    return buf.decode("utf-8", "replace").strip(), b""
+
+port = int(os.environ["POCKD_PORT"])
+token = os.environ["POCKD_TOKEN"]
+client_nonce = secrets.token_hex(32)
+with socket.create_connection(("127.0.0.1", port), timeout=3) as link:
+    link.settimeout(12)
+    link.sendall(("AUTH_CHALLENGE %s\n" % client_nonce).encode("utf-8"))
+    buf = b""
+    chal, buf = recv_line(link, buf)
+    parts = chal.split()
+    if len(parts) == 3 and parts[0] == "CHALLENGE":
+        server_nonce, server_proof = parts[1].lower(), parts[2].lower()
+        expected_server = hmac.new(
+            token.encode("ascii"),
+            ("pockd-server-v1:%s:%s" % (client_nonce, server_nonce)).encode("ascii"),
+            hashlib.sha256,
+        ).hexdigest()
+        if hmac.compare_digest(server_proof, expected_server):
+            client_proof = hmac.new(
+                token.encode("ascii"),
+                ("pockd-client-v1:%s:%s" % (client_nonce, server_nonce)).encode("ascii"),
+                hashlib.sha256,
+            ).hexdigest()
+            link.sendall(("AUTH_PROOF %s\nSTOP\n" % client_proof).encode("utf-8"))
+            for _ in range(2):
+                line, buf = recv_line(link, buf)
+                if not line:
+                    break
+PYTHON
+      device forward --remove "tcp:$STOP_FORWARD_PORT" >/dev/null 2>&1 || true
+      STOP_FORWARD_PORT=""
+    fi
+  fi
+
+  if [ -n "$(run_root "pidof pockd 2>/dev/null || true" | tr -d '\r\n ')" ]; then
+    log "sending SIGTERM to running pockd"
+    run_root "pkill -TERM -x pockd >/dev/null 2>&1 || true" >/dev/null 2>&1 || true
+    for _wait in $(seq 1 30); do
+      if [ -z "$(run_root "pidof pockd 2>/dev/null || true" | tr -d '\r\n ')" ]; then
+        break
+      fi
+      sleep 0.5
+    done
+    if [ -n "$(run_root "pidof pockd 2>/dev/null || true" | tr -d '\r\n ')" ]; then
+      log "pockd did not exit after 15s; sending SIGKILL"
+      run_root "pkill -9 -x pockd >/dev/null 2>&1 || true" >/dev/null 2>&1 || true
+      sleep 1
+    fi
+  fi
+}
+
+verify_rootfs_unmounted() {
+  local busy=""
+  busy="$(run_root "
+    for target in '$DEVICE_ROOTFS_IMAGE' '$DEVICE_ROOTFS_DIR/root' '$DEVICE_STATE/root' '/data/misc/pockd/state/root'; do
+      hit=\$(grep -F \"\$target\" /proc/mounts /proc/self/mountinfo 2>/dev/null | head -n 1 || true)
+      if [ -n \"\$hit\" ]; then
+        printf '%s\n' \"\$hit\"
+        exit 0
+      fi
+    done
+    for bf in /sys/block/loop*/loop/backing_file; do
+      [ -r \"\$bf\" ] || continue
+      val=\$(cat \"\$bf\" 2>/dev/null || true)
+      case \"\$val\" in
+        *'$DEVICE_ROOTFS_IMAGE'*)
+          printf '%s=%s\n' \"\$bf\" \"\$val\"
+          exit 0
+          ;;
+      esac
+    done
+  " | tr -d '\r' || true)"
+  if [ -n "$busy" ]; then
+    fail "$DEVICE_ROOTFS_IMAGE is still mounted or attached to a loop device ($busy); refusing to overwrite or double-mount"
+  fi
+}
+
+curl_https() {
+  local send_auth="$1"
+  local url="$2"
+  local output_path="$3"
+  local extra_flags=()
+  if [ "$send_auth" = "api" ]; then
+    extra_flags=(-fsSL --proto '=https' --tlsv1.2 --retry 3)
+  else
+    extra_flags=(-fL --proto '=https' --tlsv1.2 --retry 3)
+  fi
+  if [ "$send_auth" = "api" ] && [ -n "${GITHUB_TOKEN:-}" ]; then
+    if ! printf '%s' "$GITHUB_TOKEN" | grep -Eq '^[A-Za-z0-9_.-]+$'; then
+      fail "GITHUB_TOKEN contains invalid characters"
+    fi
+    printf 'header = "Accept: application/vnd.github+json"\nheader = "User-Agent: pockd-installer"\nheader = "Authorization: Bearer %s"\n' "$GITHUB_TOKEN" |
+      curl "${extra_flags[@]}" --config - "$url" -o "$output_path"
+  elif [ "$send_auth" = "api" ]; then
+    curl "${extra_flags[@]}" -H "Accept: application/vnd.github+json" -H "User-Agent: pockd-installer" "$url" -o "$output_path"
+  else
+    curl "${extra_flags[@]}" -H "User-Agent: pockd-installer" "$url" -o "$output_path"
+  fi
 }
 
 verify_sha256_required() {
@@ -576,19 +842,17 @@ download_release_assets() {
   ensure_work_dir
   local meta_file="$WORK_DIR/release.json"
   local sums_file="$WORK_DIR/SHA256SUMS"
-  local curl_headers=(-H "Accept: application/vnd.github+json" -H "User-Agent: pockd-installer")
-  if [ -n "${GITHUB_TOKEN:-}" ]; then
-    curl_headers+=(-H "Authorization: Bearer $GITHUB_TOKEN")
-  fi
 
   log "fetching release metadata from $RELEASE_API_URL"
-  curl -fsSL "${curl_headers[@]}" "$RELEASE_API_URL" -o "$meta_file" ||
+  curl_https "api" "$RELEASE_API_URL" "$meta_file" ||
     fail "failed to fetch release metadata from $RELEASE_API_URL"
 
   local resolved=""
   resolved="$(python3 - "$meta_file" "$DISTRO" <<'PYTHON'
 import json
+import re
 import sys
+from urllib.parse import urlparse
 
 meta_path, distro = sys.argv[1], sys.argv[2].lower()
 with open(meta_path, "r", encoding="utf-8") as handle:
@@ -596,11 +860,27 @@ with open(meta_path, "r", encoding="utf-8") as handle:
 
 assets = release.get("assets") or []
 tag = release.get("tag_name") or "unknown"
+name_re = re.compile(r"^[A-Za-z0-9._+-]+$")
+allowed_hosts = {
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "dl.nonbiri.dev",
+}
+
+def safe_asset(item):
+    name = (item.get("name") or "").strip()
+    url = (item.get("browser_download_url") or "").strip()
+    if not name or name in (".", "..") or not name_re.match(name):
+        return "", ""
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or (parsed.hostname or "").lower() not in allowed_hosts:
+        return "", ""
+    return name, url
 
 def pick(predicate):
     for item in assets:
-        name = item.get("name") or ""
-        url = item.get("browser_download_url") or ""
+        name, url = safe_asset(item)
         if name and url and predicate(name.lower()):
             return name, url
     return "", ""
@@ -620,7 +900,9 @@ rootfs_name, rootfs_url = pick(lambda n: distro in n and n.endswith(rootfs_exts)
 if not rootfs_url:
     rootfs_name, rootfs_url = pick(lambda n: "rootfs" in n and n.endswith(rootfs_exts))
 
-sums_name, sums_url = pick(lambda n: "sha256" in n and not n.endswith((".apk", ".img")))
+sums_name, sums_url = pick(lambda n: n in ("sha256sums", "sha256sums.txt"))
+if not sums_url:
+    sums_name, sums_url = pick(lambda n: "sha256" in n and not n.endswith((".apk", ".img", ".zst", ".gz", ".xz")))
 
 for label, val in [
     ("TAG", tag),
@@ -655,14 +937,9 @@ PYTHON
 
   log "resolved release tag $tag"
 
-  local asset_headers=(-H "User-Agent: pockd-installer")
-  if [ -n "${GITHUB_TOKEN:-}" ]; then
-    asset_headers+=(-H "Authorization: Bearer $GITHUB_TOKEN")
-  fi
-
   if [ -n "$sums_url" ]; then
     log "downloading checksum manifest $sums_name"
-    if ! curl -fsSL --retry 3 "${asset_headers[@]}" "$sums_url" -o "$sums_file"; then
+    if ! curl_https "asset" "$sums_url" "$sums_file"; then
       rm -f "$sums_file"
       if [ "$ALLOW_UNVERIFIED" -eq 0 ]; then
         fail "failed to download $sums_name (pass --allow-unverified to override)"
@@ -676,7 +953,7 @@ PYTHON
     [ -n "$apk_url" ] || fail "release $tag in $REPO has no APK asset"
     APK="$WORK_DIR/$apk_name"
     log "downloading $apk_name"
-    curl -fL --retry 3 "${asset_headers[@]}" "$apk_url" -o "$APK"
+    curl_https "asset" "$apk_url" "$APK"
     verify_sha256_required "$APK" "$apk_name" "$sums_file" || fail "checksum verification failed for $apk_name"
   fi
 
@@ -684,16 +961,18 @@ PYTHON
     [ -n "$daemon_url" ] || fail "release $tag in $REPO has no arm64 daemon asset"
     DAEMON_BINARY="$WORK_DIR/$daemon_name"
     log "downloading $daemon_name"
-    curl -fL --retry 3 "${asset_headers[@]}" "$daemon_url" -o "$DAEMON_BINARY"
-    chmod 0755 "$DAEMON_BINARY"
+    curl_https "asset" "$daemon_url" "$DAEMON_BINARY"
     verify_sha256_required "$DAEMON_BINARY" "$daemon_name" "$sums_file" || fail "checksum verification failed for $daemon_name"
+    chmod 0755 "$DAEMON_BINARY"
   fi
 
   if [ "$NO_ROOTFS" -eq 0 ] && [ -z "$ROOTFS_IMG" ] && [ -z "$ROOTFS_DIR" ]; then
-    if [ -n "$rootfs_url" ]; then
+    if [ "$EXISTING_ROOTFS_IMAGE" -eq 1 ] && [ "$REPLACE_ROOTFS" -eq 0 ]; then
+      log "preserving existing $DEVICE_ROOTFS_IMAGE (pass --replace-rootfs to overwrite)"
+    elif [ -n "$rootfs_url" ]; then
       ROOTFS_IMG="$WORK_DIR/$rootfs_name"
       log "downloading $rootfs_name"
-      curl -fL --retry 3 "${asset_headers[@]}" "$rootfs_url" -o "$ROOTFS_IMG"
+      curl_https "asset" "$rootfs_url" "$ROOTFS_IMG"
       verify_sha256_required "$ROOTFS_IMG" "$rootfs_name" "$sums_file" || fail "checksum verification failed for $rootfs_name"
     else
       log "release $tag has no rootfs asset for $DISTRO; will keep existing device rootfs or use host-pty"
@@ -718,38 +997,11 @@ esac
 detect_root
 log "root access ready ($ACTIVE_ROOT)"
 
-if [ "$FROM_RELEASE" -eq 1 ]; then
-  download_release_assets
+if run_root "[ -f $DEVICE_ROOTFS_IMAGE ]" >/dev/null 2>&1; then
+  EXISTING_ROOTFS_IMAGE=1
 fi
-
-if [ "$SKIP_APP" -eq 0 ]; then
-  [ -f "$APK" ] || fail "missing APK $APK (build with check.sh or pass --from-release)"
-  log "installing $(basename "$APK")"
-  INSTALL_OUT=""
-  if ! INSTALL_OUT="$(device install -r "$APK" 2>&1)"; then
-    fail "apk install failed: $INSTALL_OUT"
-  fi
-  log "installed $PACKAGE"
-fi
-run_root "dumpsys deviceidle whitelist +$PACKAGE >/dev/null 2>&1 || true" >/dev/null 2>&1 || true
-
-log "preparing device directories"
-run_root "mkdir -p $DEVICE_STATE $DEVICE_ROOTFS_DIR $DEVICE_SHARED" >/dev/null
-run_root "chmod 0771 $DEVICE_ROOTFS_DIR >/dev/null 2>&1 || true" >/dev/null
-run_root "chmod 0775 $DEVICE_SHARED >/dev/null 2>&1 || true" >/dev/null
-run_root "chown media_rw:media_rw $DEVICE_SHARED >/dev/null 2>&1 || true" >/dev/null
-
-if [ -n "$ROOTFS_IMG" ]; then
-  [ -f "$ROOTFS_IMG" ] || fail "missing rootfs image $ROOTFS_IMG"
-  READY_IMG="$(decompress_rootfs_if_needed "$ROOTFS_IMG")"
-  log "pushing rootfs image ($(du -h "$READY_IMG" | cut -f1)) to $DEVICE_ROOTFS_IMAGE"
-  push_root_file "$READY_IMG" "$DEVICE_ROOTFS_IMAGE" "0600" "root:root"
-fi
-
-if [ -n "$ROOTFS_DIR" ]; then
-  [ -d "$ROOTFS_DIR" ] || fail "missing rootfs directory $ROOTFS_DIR"
-  log "pushing rootfs directory to $DEVICE_ROOTFS_DIR/root"
-  push_root_dir "$ROOTFS_DIR" "$DEVICE_ROOTFS_DIR/root"
+if run_root "[ -d $DEVICE_ROOTFS_DIR/root ]" >/dev/null 2>&1; then
+  EXISTING_ROOTFS_DIR=1
 fi
 
 DAEMON_RUNNING=0
@@ -764,22 +1016,74 @@ elif [ "$DAEMON_RUNNING" -eq 1 ] && [ "$RESTART" -eq 0 ]; then
   NEED_START=0
 fi
 
-if [ "$SKIP_DAEMON" -eq 0 ]; then
+WILL_WRITE_ROOTFS=0
+if [ -n "$ROOTFS_IMG" ] || [ -n "$ROOTFS_DIR" ]; then
+  WILL_WRITE_ROOTFS=1
+elif [ "$FROM_RELEASE" -eq 1 ] && [ "$NO_ROOTFS" -eq 0 ] && { [ "$EXISTING_ROOTFS_IMAGE" -eq 0 ] || [ "$REPLACE_ROOTFS" -eq 1 ]; }; then
+  WILL_WRITE_ROOTFS=1
+fi
+
+if [ "$WILL_WRITE_ROOTFS" -eq 1 ] && [ "$DAEMON_RUNNING" -eq 1 ] && [ "$NEED_START" -eq 0 ]; then
+  fail "cannot replace rootfs while pockd is running with --no-restart or --skip-daemon"
+fi
+
+if [ "$FROM_RELEASE" -eq 1 ]; then
+  download_release_assets
+fi
+
+if [ "$SKIP_APP" -eq 0 ]; then
+  [ -f "$APK" ] || fail "missing APK $APK (build with check.sh or pass --from-release)"
+fi
+
+if [ "$SKIP_DAEMON" -eq 0 ] && [ "$NEED_START" -eq 1 ]; then
   [ -f "$DAEMON_BINARY" ] || fail "missing daemon binary $DAEMON_BINARY (run daemon/build-daemon.sh or pass --from-release)"
-  if [ "$NEED_START" -eq 1 ] && [ "$DAEMON_RUNNING" -eq 1 ]; then
-    log "stopping the running daemon"
-    run_root "pkill -x pockd >/dev/null 2>&1 || true" >/dev/null 2>&1 || true
-    for _wait in 1 2 3 4 5 6 7 8 9 10; do
-      if [ -z "$(run_root "pidof pockd 2>/dev/null || true" | tr -d '\r\n ')" ]; then
-        break
-      fi
-      sleep 0.5
-    done
-    if [ -n "$(run_root "pidof pockd 2>/dev/null || true" | tr -d '\r\n ')" ]; then
-      run_root "pkill -9 -x pockd >/dev/null 2>&1 || true" >/dev/null 2>&1 || true
-      sleep 1
-    fi
+fi
+
+if [ -n "$ROOTFS_IMG" ]; then
+  [ -f "$ROOTFS_IMG" ] || fail "missing rootfs image $ROOTFS_IMG"
+  decompress_rootfs_if_needed "$ROOTFS_IMG"
+  check_device_data_space "$(local_file_size "$READY_IMG")"
+fi
+
+if [ -n "$ROOTFS_DIR" ]; then
+  [ -d "$ROOTFS_DIR" ] || fail "missing rootfs directory $ROOTFS_DIR"
+fi
+
+if [ "$SKIP_APP" -eq 0 ]; then
+  log "installing $(basename "$APK")"
+  INSTALL_OUT=""
+  if ! INSTALL_OUT="$(device install -r "$APK" 2>&1)"; then
+    fail "apk install failed: $INSTALL_OUT"
   fi
+  log "installed $PACKAGE"
+fi
+run_root "dumpsys deviceidle whitelist +$PACKAGE >/dev/null 2>&1 || true" >/dev/null 2>&1 || true
+
+log "preparing device directories"
+run_root "mkdir -p $DEVICE_STATE $DEVICE_ROOTFS_DIR $DEVICE_SHARED && chown root:root $DEVICE_STATE && chmod 0700 $DEVICE_STATE && rm -rf /data/local/tmp/pockd-stage-* $DEVICE_STATE/stage-* $DEVICE_STATE/pockd.update.*.tmp" >/dev/null
+run_root "chmod 0771 $DEVICE_ROOTFS_DIR >/dev/null 2>&1 || true" >/dev/null
+run_root "chmod 0775 $DEVICE_SHARED >/dev/null 2>&1 || true" >/dev/null
+run_root "chown media_rw:media_rw $DEVICE_SHARED >/dev/null 2>&1 || true" >/dev/null
+
+if [ "$DAEMON_RUNNING" -eq 1 ] && { [ "$NEED_START" -eq 1 ] || [ -n "$READY_IMG" ] || [ -n "$ROOTFS_DIR" ]; }; then
+  stop_running_daemon
+fi
+
+if [ -n "$READY_IMG" ] || [ -n "$ROOTFS_DIR" ] || { [ "$NEED_START" -eq 1 ] && { [ "$EXISTING_ROOTFS_IMAGE" -eq 1 ] || [ "$EXISTING_ROOTFS_DIR" -eq 1 ]; }; }; then
+  verify_rootfs_unmounted
+fi
+
+if [ -n "$READY_IMG" ]; then
+  log "pushing rootfs image ($(du -h "$READY_IMG" | cut -f1)) to $DEVICE_ROOTFS_IMAGE"
+  push_root_file "$READY_IMG" "$DEVICE_ROOTFS_IMAGE" "0600" "root:root"
+fi
+
+if [ -n "$ROOTFS_DIR" ]; then
+  log "pushing rootfs directory to $DEVICE_ROOTFS_DIR/root"
+  push_root_dir "$ROOTFS_DIR" "$DEVICE_ROOTFS_DIR/root"
+fi
+
+if [ "$SKIP_DAEMON" -eq 0 ]; then
   if [ "$NEED_START" -eq 1 ]; then
     log "pushing $(basename "$DAEMON_BINARY") to $DEVICE_DAEMON"
     push_root_file "$DAEMON_BINARY" "$DEVICE_DAEMON" "0700" "root:root"
@@ -792,17 +1096,19 @@ if [ "$NEED_START" -eq 1 ]; then
   TOKEN="$(generate_token | tr 'A-F' 'a-f' | tr -d '\r\n ')"
   [ "${#TOKEN}" -eq 64 ] || fail "failed to generate a 64-hex bearer token"
   log "installing a fresh 256-bit bearer token"
-  run_root "rm -f $DEVICE_TOKEN" >/dev/null 2>&1 || true
+  TOKEN_STAGE="$DEVICE_TOKEN.tmp.$(generate_token | cut -c1-12)"
+  track_remote_stage "$TOKEN_STAGE"
   if [ "$ACTIVE_ROOT" = "adb-root" ]; then
     printf '%s\n' "$TOKEN" |
-      device shell "umask 077; cat > $DEVICE_TOKEN && chown root:root $DEVICE_TOKEN && chmod 0600 $DEVICE_TOKEN" >/dev/null
+      device shell "umask 077; cat > '$TOKEN_STAGE' && chown root:root '$TOKEN_STAGE' && chmod 0600 '$TOKEN_STAGE' && mv -f '$TOKEN_STAGE' '$DEVICE_TOKEN' && { restorecon '$DEVICE_TOKEN' >/dev/null 2>&1 || true; }" >/dev/null
   elif [ "$ACTIVE_ROOT" = "su-dash-c" ]; then
     printf '%s\n' "$TOKEN" |
-      device shell "su -c 'umask 077; cat > $DEVICE_TOKEN && chown root:root $DEVICE_TOKEN && chmod 0600 $DEVICE_TOKEN'" >/dev/null
+      device shell "su -c \"umask 077; cat > '$TOKEN_STAGE' && chown root:root '$TOKEN_STAGE' && chmod 0600 '$TOKEN_STAGE' && mv -f '$TOKEN_STAGE' '$DEVICE_TOKEN' && { restorecon '$DEVICE_TOKEN' >/dev/null 2>&1 || true; }\"" >/dev/null
   else
     printf '%s\n' "$TOKEN" |
-      device shell "su 0 sh -c 'umask 077; cat > $DEVICE_TOKEN && chown root:root $DEVICE_TOKEN && chmod 0600 $DEVICE_TOKEN'" >/dev/null
+      device shell "su 0 sh -c \"umask 077; cat > '$TOKEN_STAGE' && chown root:root '$TOKEN_STAGE' && chmod 0600 '$TOKEN_STAGE' && mv -f '$TOKEN_STAGE' '$DEVICE_TOKEN' && { restorecon '$DEVICE_TOKEN' >/dev/null 2>&1 || true; }\"" >/dev/null
   fi
+  untrack_remote_stage "$TOKEN_STAGE"
   TOKEN_MODE="$(run_root "stat -c %a $DEVICE_TOKEN 2>/dev/null || true" | tr -d '\r\n ')"
   [ "$TOKEN_MODE" = "600" ] || fail "$DEVICE_TOKEN is mode ${TOKEN_MODE:-unknown}, expected 600"
   TOKEN_BACK="$(run_root "cat $DEVICE_TOKEN 2>/dev/null || true" | tr -d '\r\n ')"
@@ -818,7 +1124,7 @@ fi
 ROOTFS_ARGS=""
 if [ -n "$ROOTFS_DIR" ]; then
   ROOTFS_ARGS="--rootfs-dir $DEVICE_ROOTFS_DIR/root --auto-start"
-elif [ -n "$ROOTFS_IMG" ]; then
+elif [ -n "$READY_IMG" ]; then
   ROOTFS_ARGS="--rootfs-image $DEVICE_ROOTFS_IMAGE --auto-start"
 elif run_root "[ -f $DEVICE_ROOTFS_IMAGE ]" >/dev/null 2>&1; then
   log "using existing rootfs image $DEVICE_ROOTFS_IMAGE"
@@ -854,35 +1160,75 @@ FORWARD_PORT="$(device forward tcp:0 "tcp:$PORT" | tr -d '\r\n ')"
 PING_OUTPUT=""
 PING_OK=0
 for attempt in 1 2 3 4 5 6 7 8 9 10; do
-  if PING_OUTPUT="$(POCKD_PORT="$FORWARD_PORT" POCKD_TOKEN="$TOKEN" python3 - <<'PYTHON'
+  PING_RC=0
+  PING_OUTPUT="$(POCKD_PORT="$FORWARD_PORT" POCKD_TOKEN="$TOKEN" python3 - <<'PYTHON'
+import hashlib
+import hmac
 import os
+import secrets
 import socket
 import sys
 
+def recv_line(sock, buf):
+    while b"\n" not in buf:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+    if b"\n" in buf:
+        line, buf = buf.split(b"\n", 1)
+        return line.decode("utf-8", "replace").strip(), buf
+    return buf.decode("utf-8", "replace").strip(), b""
+
 port = int(os.environ["POCKD_PORT"])
 token = os.environ["POCKD_TOKEN"]
+client_nonce = secrets.token_hex(32)
 try:
     with socket.create_connection(("127.0.0.1", port), timeout=3) as link:
         link.settimeout(3)
-        link.sendall(("AUTH %s\nPING\nSTATUS\n" % token).encode("utf-8"))
-        chunks = []
-        while len(b"".join(chunks).splitlines()) < 3:
-            data = link.recv(65536)
-            if not data:
+        link.sendall(("AUTH_CHALLENGE %s\n" % client_nonce).encode("utf-8"))
+        buf = b""
+        chal_line, buf = recv_line(link, buf)
+        parts = chal_line.split()
+        if len(parts) != 3 or parts[0] != "CHALLENGE":
+            sys.stderr.write("unexpected challenge %r\n" % (chal_line,))
+            sys.exit(4)
+        server_nonce, server_proof = parts[1].lower(), parts[2].lower()
+        expected_server = hmac.new(
+            token.encode("ascii"),
+            ("pockd-server-v1:%s:%s" % (client_nonce, server_nonce)).encode("ascii"),
+            hashlib.sha256,
+        ).hexdigest()
+        if not hmac.compare_digest(server_proof, expected_server):
+            sys.stderr.write("server proof verification failed\n")
+            sys.exit(5)
+        client_proof = hmac.new(
+            token.encode("ascii"),
+            ("pockd-client-v1:%s:%s" % (client_nonce, server_nonce)).encode("ascii"),
+            hashlib.sha256,
+        ).hexdigest()
+        link.sendall(("AUTH_PROOF %s\nPING\nSTATUS\n" % client_proof).encode("utf-8"))
+        lines = []
+        while len(lines) < 3:
+            line, buf = recv_line(link, buf)
+            if not line:
                 break
-            chunks.append(data)
-        lines = b"".join(chunks).decode("utf-8", "replace").splitlines()
+            lines.append(line)
 except OSError as problem:
     sys.stderr.write("%s\n" % problem)
     sys.exit(3)
-if len(lines) < 2 or lines[0].strip() != "OK" or lines[1].strip() != "PONG":
+if len(lines) < 2 or lines[0] != "OK" or lines[1] != "PONG":
     sys.stderr.write("unexpected handshake %s\n" % lines[:2])
     sys.exit(4)
 sys.stdout.write("%s\n" % (lines[2] if len(lines) > 2 else ""))
 PYTHON
-  )"; then
+  )" || PING_RC=$?
+  if [ "$PING_RC" -eq 0 ]; then
     PING_OK=1
     break
+  fi
+  if [ "$PING_RC" -eq 5 ]; then
+    fail "daemon server proof verification failed on 127.0.0.1:$PORT (possible port squatter or token mismatch)"
   fi
   sleep 1
 done
@@ -890,14 +1236,14 @@ done
 if [ "$PING_OK" -ne 1 ]; then
   log "daemon log tail:"
   run_root "tail -n 20 $DEVICE_LOG 2>/dev/null || true" || true
-  fail "pockd did not answer AUTH plus PING on 127.0.0.1:$PORT"
+  fail "pockd did not answer mutual AUTH plus PING on 127.0.0.1:$PORT"
 fi
 
 log "daemon answered PONG"
 log "status ${PING_OUTPUT#OK }"
 
 log "pairing $PACKAGE via DUMP-protected receiver"
-PAIR_OUTPUT="$(run_root "am broadcast -a $PAIR_ACTION -n $RECEIVER --es $PAIR_EXTRA $TOKEN" 2>&1 || true)"
+PAIR_OUTPUT="$(run_root "am broadcast --include-stopped-packages -a $PAIR_ACTION -n $RECEIVER --es $PAIR_EXTRA \"\$(cat $DEVICE_TOKEN)\"" 2>&1 || true)"
 case "$PAIR_OUTPUT" in
   *SecurityException*|*"Permission Denial"*)
     log "pairing broadcast was refused; paste the token from $DEVICE_TOKEN in Controls"

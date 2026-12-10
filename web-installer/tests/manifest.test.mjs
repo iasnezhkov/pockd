@@ -12,6 +12,7 @@ import {
   detectCompression,
   fetchManifest,
   parseSha256Sums,
+  peekZstdContentSize,
   resolveArtifactPlan,
   validateManifest,
   validateReleaseCatalog,
@@ -62,9 +63,36 @@ test('manifest.example.json validates cleanly and rejects unsafe URLs, bad SHA-2
   assert.equal(withWarn.warnings.length, 1);
   assert.match(withWarn.warnings[0], /CORS/i);
 
+  const withSig = structuredClone(raw);
+  withSig.assets.daemon_sig = {
+    filename: 'pockd-arm64.sig',
+    url: 'https://dl.nonbiri.dev/pockd/v0.1.0/pockd-arm64.sig',
+    sha256: 'd'.repeat(64),
+    raw_bytes: 231,
+  };
+  const parsedWithSig = validateManifest(withSig);
+  assert.equal(parsedWithSig.assets.daemon_sig.filename, 'pockd-arm64.sig');
+
   const badUrl = structuredClone(raw);
   badUrl.assets.apk.url = 'http://evil.example/pockd.apk';
   assert.throws(() => validateManifest(badUrl), /Disallowed asset URL scheme/);
+
+  const protoRelUrl = structuredClone(raw);
+  protoRelUrl.assets.apk.url = '//evil.example/pockd.apk';
+  assert.throws(() => validateManifest(protoRelUrl), /protocol-relative/i);
+
+  const dotVer = structuredClone(raw);
+  dotVer.version = '..';
+  assert.throws(() => validateManifest(dotVer), /invalid version/i);
+
+  const withRawSha = structuredClone(raw);
+  withRawSha.assets.rootfs_debian.raw_sha256 = 'e'.repeat(64);
+  const parsedRawSha = validateManifest(withRawSha);
+  assert.equal(parsedRawSha.assets.rootfs_debian.rawSha256, 'e'.repeat(64));
+
+  const badRawSha = structuredClone(raw);
+  badRawSha.assets.rootfs_debian.raw_sha256 = 'not-hex';
+  assert.throws(() => validateManifest(badRawSha), /invalid raw_sha256/i);
 
   const badSha = structuredClone(raw);
   badSha.assets.daemon.sha256 = 'not-a-sha';
@@ -122,17 +150,29 @@ test('local file classifier, SHA256SUMS parser, and artifact plan prioritize loc
   const classified = classifyLocalFiles([
     makeFile('pockd-v1.0.0.apk', 'apk-bytes'),
     makeFile('pockd-arm64', 'elf-bytes'),
+    makeFile('pockd-arm64.sig', 'sig-bytes'),
     makeFile('rootfs-alpine-arm64.img.gz', 'gz-bytes'),
     makeFile('rootfs-old.img.xz', 'xz-bytes'),
+    makeFile('empty.apk', ''),
     makeFile('SHA256SUMS', ''),
   ]);
   assert.equal(classified.apk.name, 'pockd-v1.0.0.apk');
   assert.equal(classified.daemon.name, 'pockd-arm64');
+  assert.ok(classified.ignored.includes('pockd-arm64.sig'));
   assert.equal(classified.rootfs.filename, 'rootfs-alpine-arm64.img.gz');
   assert.equal(classified.rootfs.compression, 'gzip');
   assert.equal(classified.rootfs.inferredDistro, 'alpine');
-  assert.equal(classified.warnings.length, 1);
+  assert.equal(classified.warnings.length, 2);
   assert.match(classified.warnings[0], /\.xz/);
+  assert.match(classified.warnings[1], /empty 0-byte/i);
+
+  const zstFcs4 = Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0xa0, 0x00, 0x00, 0x00, 0xc0]);
+  assert.equal(await peekZstdContentSize(makeFile('debian.img.zst', zstFcs4)), 3 * 1024 * 1024 * 1024);
+  const zstFcs2 = Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x60, 0x00, 0xff]);
+  assert.equal(await peekZstdContentSize(makeFile('small.img.zst', zstFcs2)), 65536);
+  const zstStreamed = Buffer.from('KLUv/QRoTQAACAABAPx/HQgBpBVX8Q==', 'base64');
+  assert.equal(await peekZstdContentSize(makeFile('streamed.img.zst', zstStreamed)), null);
+  assert.equal(await peekZstdContentSize(makeFile('bad.img.zst', Buffer.from([1, 2, 3, 4, 5, 6]))), null);
 
   const plan = resolveArtifactPlan({
     localFiles: classified,

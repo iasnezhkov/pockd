@@ -28,7 +28,14 @@ data class PockdRelease(
     val apkUrl: String?,
     val daemonName: String?,
     val daemonUrl: String?,
+    val daemonSigName: String? = null,
+    val daemonSigUrl: String? = null,
     val sumsUrl: String?,
+)
+
+data class VerifiedDaemonBundle(
+    val binaryFile: File,
+    val sigBytes: ByteArray,
 )
 
 sealed class AppInstallOutcome {
@@ -40,6 +47,7 @@ sealed class AppInstallOutcome {
 data class UpdateState(
     val checking: Boolean = false,
     val downloading: Boolean = false,
+    val updatingDaemon: Boolean = false,
     val includePrereleases: Boolean = false,
     val latestRelease: PockdRelease? = null,
     val appUpdateAvailable: Boolean = false,
@@ -58,12 +66,17 @@ object AppUpdater {
     private const val CONNECT_TIMEOUT_MS = 8000
     private const val READ_TIMEOUT_MS = 20000
     private const val MAX_APK_BYTES = 128L * 1024L * 1024L
+    private const val MAX_DAEMON_BYTES = 16L * 1024L * 1024L
+    private const val MAX_DAEMON_SIG_BYTES = 2048
     private const val MAX_SUMS_BYTES = 256 * 1024
     private const val UPDATES_DIR = "updates"
 
     fun isAllowedReleaseUrl(rawUrl: String): Boolean {
         val parsed = runCatching { URL(rawUrl) }.getOrNull() ?: return false
         if (!parsed.protocol.equals("https", ignoreCase = true)) {
+            return false
+        }
+        if (parsed.userInfo != null || parsed.port != -1) {
             return false
         }
         val host = parsed.host.lowercase()
@@ -74,8 +87,8 @@ object AppUpdater {
         tagOrVersion.trim().removePrefix("v").removePrefix("V")
 
     fun compareVersions(leftRaw: String, rightRaw: String): Int {
-        val leftClean = normalizeVersion(leftRaw)
-        val rightClean = normalizeVersion(rightRaw)
+        val leftClean = normalizeVersion(leftRaw).substringBefore('+')
+        val rightClean = normalizeVersion(rightRaw).substringBefore('+')
         val leftMain = leftClean.substringBefore('-')
         val rightMain = rightClean.substringBefore('-')
         val leftParts = leftMain.split('.').map { it.toIntOrNull() ?: 0 }
@@ -88,13 +101,36 @@ object AppUpdater {
                 return l.compareTo(r)
             }
         }
-        val leftPre = leftClean.contains('-')
-        val rightPre = rightClean.contains('-')
+        val leftPre = leftClean.substringAfter('-', "")
+        val rightPre = rightClean.substringAfter('-', "")
         return when {
-            leftPre && !rightPre -> -1
-            !leftPre && rightPre -> 1
-            else -> leftClean.compareTo(rightClean)
+            leftPre.isNotEmpty() && rightPre.isEmpty() -> -1
+            leftPre.isEmpty() && rightPre.isNotEmpty() -> 1
+            leftPre == rightPre -> 0
+            else -> comparePrerelease(leftPre, rightPre)
         }
+    }
+
+    private fun comparePrerelease(left: String, right: String): Int {
+        val leftIds = left.split('.')
+        val rightIds = right.split('.')
+        val count = maxOf(leftIds.size, rightIds.size)
+        for (index in 0 until count) {
+            val l = leftIds.getOrNull(index) ?: return -1
+            val r = rightIds.getOrNull(index) ?: return 1
+            val lNum = l.toIntOrNull()
+            val rNum = r.toIntOrNull()
+            val cmp = when {
+                lNum != null && rNum != null -> lNum.compareTo(rNum)
+                lNum != null -> -1
+                rNum != null -> 1
+                else -> l.compareTo(r)
+            }
+            if (cmp != 0) {
+                return cmp
+            }
+        }
+        return 0
     }
 
     fun parseSha256Sums(content: String): Map<String, String> {
@@ -142,6 +178,8 @@ object AppUpdater {
             var apkUrl: String? = null
             var daemonName: String? = null
             var daemonUrl: String? = null
+            var daemonSigName: String? = null
+            var daemonSigUrl: String? = null
             var sumsUrl: String? = null
             for (j in 0 until assets.length()) {
                 val asset = assets.optJSONObject(j) ?: continue
@@ -157,14 +195,27 @@ object AppUpdater {
                         apkUrl = url
                     }
 
-                    lower.contains("sha256") && !lower.endsWith(".apk") && !lower.endsWith(".img") -> {
+                    lower == "sha256sums" || lower == "sha256sums.txt" -> {
                         sumsUrl = url
+                    }
+
+                    sumsUrl == null && lower.contains("sha256") &&
+                        !lower.endsWith(".apk") && !lower.endsWith(".img") &&
+                        !lower.endsWith(".sig") && !lower.endsWith(".asc") -> {
+                        sumsUrl = url
+                    }
+
+                    lower.endsWith(".sig") && lower.contains("arm64") && lower.contains("pockd") &&
+                        daemonSigUrl == null -> {
+                        daemonSigName = name
+                        daemonSigUrl = url
                     }
 
                     lower.contains("arm64") && lower.contains("pockd") &&
                         !lower.endsWith(".apk") && !lower.endsWith(".img") &&
                         !lower.endsWith(".zst") && !lower.endsWith(".gz") &&
-                        !lower.endsWith(".xz") && !lower.endsWith(".json") -> {
+                        !lower.endsWith(".xz") && !lower.endsWith(".json") &&
+                        !lower.endsWith(".sig") && !lower.endsWith(".asc") -> {
                         daemonName = name
                         daemonUrl = url
                     }
@@ -180,6 +231,8 @@ object AppUpdater {
                     apkUrl = apkUrl,
                     daemonName = daemonName,
                     daemonUrl = daemonUrl,
+                    daemonSigName = daemonSigName,
+                    daemonSigUrl = daemonSigUrl,
                     sumsUrl = sumsUrl,
                 ),
             )
@@ -188,9 +241,10 @@ object AppUpdater {
     }
 
     fun fetchLatestRelease(repo: String, includePrereleases: Boolean): PockdRelease? {
-        val url = "https://api.github.com/repos/$repo/releases?per_page=15"
+        val url = "https://api.github.com/repos/$repo/releases?per_page=30"
         val body = httpGetText(url, maxBytes = 1024 * 1024, accept = "application/vnd.github+json")
-        return parseGitHubReleases(body, includePrereleases).firstOrNull()
+        return parseGitHubReleases(body, includePrereleases)
+            .maxWithOrNull { a, b -> compareVersions(a.version, b.version) }
     }
 
     fun downloadVerifiedApk(context: Context, release: PockdRelease): File {
@@ -202,13 +256,19 @@ object AppUpdater {
         val expectedSha = sums[apkName] ?: error("SHA256SUMS has no entry for $apkName")
 
         val updatesDir = File(context.cacheDir, UPDATES_DIR).apply { mkdirs() }
-        val safeName = apkName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        pruneUpdatesDir(updatesDir)
+        val safeName = sanitizeApkFileName(apkName)
         val destFile = File(updatesDir, safeName)
         val tmpFile = File(updatesDir, "$safeName.part")
         if (tmpFile.exists()) {
             tmpFile.delete()
         }
-        val actualSha = httpDownloadWithSha256(apkUrl, tmpFile, MAX_APK_BYTES)
+        val actualSha = try {
+            httpDownloadWithSha256(apkUrl, tmpFile, MAX_APK_BYTES)
+        } catch (error: Throwable) {
+            tmpFile.delete()
+            throw error
+        }
         if (!actualSha.equals(expectedSha, ignoreCase = true)) {
             tmpFile.delete()
             error("SHA-256 mismatch for $apkName")
@@ -223,14 +283,81 @@ object AppUpdater {
         return destFile
     }
 
+    fun downloadVerifiedDaemonBundle(context: Context, release: PockdRelease): VerifiedDaemonBundle {
+        val daemonName = release.daemonName ?: error("Release ${release.tag} has no daemon binary")
+        val daemonUrl = release.daemonUrl ?: error("Release ${release.tag} has no daemon URL")
+        val sigName = release.daemonSigName ?: error("Release ${release.tag} has no daemon signature")
+        val sigUrl = release.daemonSigUrl ?: error("Release ${release.tag} has no daemon signature URL")
+        val sumsUrl = release.sumsUrl ?: error("Release ${release.tag} has no SHA256SUMS asset")
+        val sums = parseSha256Sums(httpGetText(sumsUrl, maxBytes = MAX_SUMS_BYTES))
+        val expectedDaemonSha = sums[daemonName] ?: error("SHA256SUMS has no entry for $daemonName")
+        val expectedSigSha = sums[sigName] ?: error("SHA256SUMS has no entry for $sigName")
+
+        val sigBytes = httpGetBytes(sigUrl, maxBytes = MAX_DAEMON_SIG_BYTES)
+        if (sigBytes.isEmpty()) {
+            error("Daemon signature file is empty")
+        }
+        val actualSigSha = sha256Hex(sigBytes)
+        if (!actualSigSha.equals(expectedSigSha, ignoreCase = true)) {
+            error("SHA-256 mismatch for $sigName")
+        }
+
+        val updatesDir = File(context.cacheDir, UPDATES_DIR).apply { mkdirs() }
+        val destFile = File(updatesDir, "pockd-daemon-update.bin")
+        val tmpFile = File(updatesDir, "pockd-daemon-update.bin.part")
+        if (tmpFile.exists()) {
+            tmpFile.delete()
+        }
+        val actualDaemonSha = try {
+            httpDownloadWithSha256(daemonUrl, tmpFile, MAX_DAEMON_BYTES)
+        } catch (error: Throwable) {
+            tmpFile.delete()
+            throw error
+        }
+        if (!actualDaemonSha.equals(expectedDaemonSha, ignoreCase = true)) {
+            tmpFile.delete()
+            error("SHA-256 mismatch for $daemonName")
+        }
+        if (destFile.exists()) {
+            destFile.delete()
+        }
+        if (!tmpFile.renameTo(destFile)) {
+            tmpFile.delete()
+            error("Failed to stage verified daemon binary")
+        }
+        return VerifiedDaemonBundle(destFile, sigBytes)
+    }
+
+    private fun sha256Hex(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+    private fun sanitizeApkFileName(raw: String): String {
+        val cleaned = raw.replace(Regex("[^A-Za-z0-9._-]"), "_").trim('.')
+        val capped = if (cleaned.length > 120) cleaned.takeLast(120) else cleaned
+        if (capped.isEmpty() || capped == "." || capped == ".." || !capped.endsWith(".apk", ignoreCase = true)) {
+            return "pockd-update.apk"
+        }
+        return capped
+    }
+
+    private fun pruneUpdatesDir(updatesDir: File) {
+        updatesDir.listFiles()?.forEach { child ->
+            runCatching { child.delete() }
+        }
+    }
+
     fun installApk(context: Context, apkFile: File): AppInstallOutcome {
         if (!apkFile.isFile) {
             return AppInstallOutcome.Failed("APK file missing")
         }
         val pm = context.packageManager
         val archive = getArchiveInfoCompat(pm, apkFile.path)
-            ?: return AppInstallOutcome.Failed("Invalid APK archive")
+        if (archive == null) {
+            apkFile.delete()
+            return AppInstallOutcome.Failed("Invalid APK archive")
+        }
         if (archive.packageName != context.packageName) {
+            apkFile.delete()
             return AppInstallOutcome.Failed("Package mismatch: ${archive.packageName}")
         }
         val installed = getPackageInfoCompat(pm, context.packageName)
@@ -240,9 +367,11 @@ object AppUpdater {
         if (archiveSigners.isNullOrEmpty() || installedSigners.isNullOrEmpty() ||
             !signaturesMatch(archiveSigners, installedSigners)
         ) {
+            apkFile.delete()
             return AppInstallOutcome.Failed("APK signing certificate mismatch")
         }
         if (archive.longVersionCode <= installed.longVersionCode) {
+            apkFile.delete()
             return AppInstallOutcome.Failed("APK version is not newer than installed")
         }
         if (!pm.canRequestPackageInstalls()) {
@@ -311,8 +440,13 @@ object AppUpdater {
                     setRequestProperty("Accept", accept)
                 }
             }
-            val code = conn.responseCode
-            if (code in 301..308) {
+            val code = try {
+                conn.responseCode
+            } catch (error: Throwable) {
+                conn.disconnect()
+                throw error
+            }
+            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                 val location = conn.getHeaderField("Location")
                 conn.disconnect()
                 require(!location.isNullOrBlank()) { "Redirect missing Location header" }
@@ -328,7 +462,7 @@ object AppUpdater {
         error("Too many redirects")
     }
 
-    private fun httpGetText(rawUrl: String, maxBytes: Int, accept: String? = null): String {
+    private fun httpGetBytes(rawUrl: String, maxBytes: Int, accept: String? = null): ByteArray {
         val conn = openVerifiedConnection(rawUrl, accept)
         return try {
             val out = java.io.ByteArrayOutputStream()
@@ -343,11 +477,14 @@ object AppUpdater {
                     out.write(buf, 0, n)
                 }
             }
-            out.toString("UTF-8")
+            out.toByteArray()
         } finally {
             conn.disconnect()
         }
     }
+
+    private fun httpGetText(rawUrl: String, maxBytes: Int, accept: String? = null): String =
+        String(httpGetBytes(rawUrl, maxBytes, accept), Charsets.UTF_8)
 
     private fun httpDownloadWithSha256(rawUrl: String, target: File, maxBytes: Long): String {
         val conn = openVerifiedConnection(rawUrl)
@@ -361,7 +498,7 @@ object AppUpdater {
                         val n = input.read(buf)
                         if (n < 0) break
                         total += n
-                        require(total <= maxBytes) { "APK exceeds size limit" }
+                        require(total <= maxBytes) { "Download exceeds size limit" }
                         digest.update(buf, 0, n)
                         output.write(buf, 0, n)
                     }

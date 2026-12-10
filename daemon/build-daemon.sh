@@ -11,6 +11,9 @@ TEST_SOURCE="$SCRIPT_DIR/tests/daemon_test.cpp"
 HOST_BINARY="$BUILD_DIR/pockd-host"
 TEST_BINARY="$BUILD_DIR/daemon_test"
 ARM64_BINARY="$BUILD_DIR/pockd-arm64"
+CANDIDATE_BINARY="$BUILD_DIR/pockd-update-candidate"
+SIGN_TOOL="$(cd "$SCRIPT_DIR/.." && pwd)/tools/sign-daemon.py"
+CANDIDATE_VERSION="9.9.9"
 EXPECTED_ALIGN="0x4000"
 
 detect_ndk_root() {
@@ -55,9 +58,11 @@ Builds and verifies the pockd Linux container daemon.
 Stages:
   1. Compile tests/daemon_test.cpp with AddressSanitizer and UndefinedBehaviorSanitizer.
   2. Compile build/pockd-host for this machine.
-  3. Run the sanitized unit and live loopback integration suite.
-  4. Cross-compile build/pockd-arm64 with the Android NDK (API 31+) and verify that
-     every PT_LOAD segment uses 16 KB (0x4000) alignment.
+  3. Compile build/pockd-update-candidate at version 9.9.9 and run the sanitized unit and
+     live loopback integration suite, including the signed SELF_UPDATE restart test.
+  4. Cross-compile build/pockd-arm64 with the Android NDK (API 31+) and verify that every
+     PT_LOAD segment uses 16 KB (0x4000) alignment, that libc++_shared.so is absent, and
+     that the pinned release update key cannot be replaced at run time.
 
 Options:
   --host-only     Only compile build/pockd-host, skip tests and the NDK stage.
@@ -66,8 +71,10 @@ Options:
   -h, --help      Print this message.
 
 Environment:
-  POCKD_NDK_ROOT  Android NDK root (also checks ANDROID_NDK_HOME / ANDROID_HOME/ndk)
-  CXX             Host compiler, default clang++
+  POCKD_NDK_ROOT            Android NDK root (also checks ANDROID_NDK_HOME / ANDROID_HOME/ndk)
+  CXX                       Host compiler, default clang++
+  POCKD_DAEMON_VERSION      Override the compiled daemon version, validated semver
+  POCKD_UPDATE_PUBKEY_HEX   Override the pinned SELF_UPDATE key, 64 lower case hex characters
 USAGE
 }
 
@@ -110,6 +117,22 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
+if [ -n "${POCKD_DAEMON_VERSION:-}" ]; then
+  [[ "$POCKD_DAEMON_VERSION" =~ ^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+){0,7})?$ ]] \
+    || fail "POCKD_DAEMON_VERSION must be a semantic version like 0.2.0 or 0.2.0-rc.1"
+  COMMON_FLAGS+=("-DPOCKD_DAEMON_VERSION=\"$POCKD_DAEMON_VERSION\"")
+  ARM64_FLAGS+=("-DPOCKD_DAEMON_VERSION=\"$POCKD_DAEMON_VERSION\"")
+  log "compiled daemon version $POCKD_DAEMON_VERSION"
+fi
+
+if [ -n "${POCKD_UPDATE_PUBKEY_HEX:-}" ]; then
+  [[ "$POCKD_UPDATE_PUBKEY_HEX" =~ ^[0-9a-f]{64}$ ]] \
+    || fail "POCKD_UPDATE_PUBKEY_HEX must be exactly 64 lower case hex characters"
+  COMMON_FLAGS+=("-DPOCKD_UPDATE_PUBKEY_HEX=\"$POCKD_UPDATE_PUBKEY_HEX\"")
+  ARM64_FLAGS+=("-DPOCKD_UPDATE_PUBKEY_HEX=\"$POCKD_UPDATE_PUBKEY_HEX\"")
+  log "pinned SELF_UPDATE key ${POCKD_UPDATE_PUBKEY_HEX:0:12}..."
+fi
+
 detect_toolchain() {
   local prebuilt_root="$NDK_ROOT/toolchains/llvm/prebuilt"
   local tag candidate
@@ -149,18 +172,28 @@ mkdir -p "$BUILD_DIR"
 
 if [ "$HOST_ONLY" -eq 0 ]; then
   log "compiling sanitized test binary"
-  "$HOST_CXX" "${COMMON_FLAGS[@]}" "${SANITIZER_FLAGS[@]}" -o "$TEST_BINARY" "$TEST_SOURCE"
+  "$HOST_CXX" "${COMMON_FLAGS[@]}" "${SANITIZER_FLAGS[@]}" -DPOCKD_ALLOW_TEST_PUBKEY \
+    -o "$TEST_BINARY" "$TEST_SOURCE"
   log "compiled $TEST_BINARY"
 fi
 
 log "compiling host daemon binary"
-"$HOST_CXX" "${COMMON_FLAGS[@]}" -o "$HOST_BINARY" "$SOURCE"
+"$HOST_CXX" "${COMMON_FLAGS[@]}" -DPOCKD_ALLOW_TEST_PUBKEY -o "$HOST_BINARY" "$SOURCE"
 log "compiled $HOST_BINARY"
 
 if [ "$SKIP_TESTS" -eq 0 ]; then
+  log "compiling the self-update candidate binary at version $CANDIDATE_VERSION"
+  "$HOST_CXX" "${COMMON_FLAGS[@]}" -DPOCKD_ALLOW_TEST_PUBKEY \
+    -UPOCKD_DAEMON_VERSION "-DPOCKD_DAEMON_VERSION=\"$CANDIDATE_VERSION\"" \
+    -o "$CANDIDATE_BINARY" "$SOURCE"
+  log "compiled $CANDIDATE_BINARY"
+
   log "running sanitized unit and live integration suite"
   ASAN_OPTIONS="detect_leaks=0:abort_on_error=0" \
     UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+    POCKD_TEST_DAEMON_BINARY="$HOST_BINARY" \
+    POCKD_TEST_UPDATE_BINARY="$CANDIDATE_BINARY" \
+    POCKD_TEST_SIGN_TOOL="$SIGN_TOOL" \
     "$TEST_BINARY"
   log "tests passed"
 fi
@@ -200,6 +233,20 @@ if [ "$SKIP_NDK" -eq 0 ]; then
   if printf '%s\n' "$needed" | grep -q 'libc++_shared.so'; then
     fail "arm64 binary depends on libc++_shared.so, which is absent on the device"
   fi
+
+  if grep -a -q -- '--update-pubkey-file' "$ARM64_BINARY"; then
+    fail "arm64 binary accepts --update-pubkey-file, the pinned release key must not be replaceable"
+  fi
+
+  active_pubkey="${POCKD_UPDATE_PUBKEY_HEX:-}"
+  if [ -z "$active_pubkey" ]; then
+    active_pubkey="$(grep -o '"[0-9a-f]\{64\}"' "$SCRIPT_DIR/SelfUpdate.h" | head -n 1 | tr -d '"')"
+  fi
+  [[ "$active_pubkey" =~ ^[0-9a-f]{64}$ ]] \
+    || fail "cannot determine the pinned SELF_UPDATE public key for $ARM64_BINARY"
+  grep -a -q -- "$active_pubkey" "$ARM64_BINARY" \
+    || fail "arm64 binary does not embed the pinned SELF_UPDATE public key ${active_pubkey:0:12}..."
+  log "verified that the arm64 binary pins the release update key ${active_pubkey:0:12}..."
 fi
 
 log "done"

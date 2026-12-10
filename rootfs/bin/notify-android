@@ -6,7 +6,7 @@ import argparse
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
 from pockd_bridge import (
     EXIT_OK,
@@ -18,6 +18,7 @@ from pockd_bridge import (
     validate_tag,
     validate_text,
     validate_url,
+    write_stdout,
 )
 
 
@@ -80,7 +81,7 @@ def main(argv):
         return code
     if not arguments.quiet:
         delivered = document.get("delivered", 0)
-        sys.stdout.write("notified (listeners: %s)\n" % delivered)
+        write_stdout("notified (listeners: %s)\n" % delivered)
     return EXIT_OK
 
 

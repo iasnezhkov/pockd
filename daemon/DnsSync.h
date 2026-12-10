@@ -55,7 +55,7 @@ class DnsSync {
     std::string_view address = text;
     const std::size_t zone = address.find('%');
     if (zone != std::string_view::npos) {
-      if (zone + 1 >= address.size()) {
+      if (!isValidZoneId(address.substr(zone + 1))) {
         return false;
       }
       address = address.substr(0, zone);
@@ -74,6 +74,20 @@ class DnsSync {
       return isValidHexGroupAddress(normalized);
     }
     return isValidHexGroupAddress(address);
+  }
+
+  static bool isValidZoneId(std::string_view zone) {
+    if (zone.empty() || zone.size() > 15) {
+      return false;
+    }
+    for (const char c : zone) {
+      const bool allowed = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                           (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+      if (!allowed) {
+        return false;
+      }
+    }
+    return true;
   }
 
   static bool isValidAddress(std::string_view text) {
