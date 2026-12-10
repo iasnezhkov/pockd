@@ -22,32 +22,42 @@
     <string name="cd_new_tab">New tab</string>
     <string name="cd_close_tab">Close tab</string>
     <string name="cd_voice_input">Voice input</string>
+    <string name="cd_back">Back to terminal</string>
 
-    <string name="label_pid">PID</string>
+    <string name="title_controls">Controls</string>
+    <string name="tab_container">Container</string>
+    <string name="tab_terminal">Terminal</string>
+    <string name="tab_system">System</string>
+
     <string name="label_fsck">Filesystem check</string>
     <string name="label_mode">Transport</string>
-    <string name="label_sessions">Sessions</string>
-    <string name="label_preferences">Preferences</string>
     <string name="label_keep_awake">Keep awake</string>
     <string name="subtitle_keep_awake">Keep CPU awake while screen is off</string>
     <string name="label_fullscreen">Fullscreen</string>
     <string name="subtitle_fullscreen">Hide status and navigation bars</string>
+    <string name="label_quick_keys">Quick keys strip</string>
+    <string name="subtitle_quick_keys">Show Esc, Tab, Ctrl, arrows, and voice bar</string>
     <string name="label_allow_sudo">Allow sudo (apt install)</string>
     <string name="subtitle_allow_sudo">Turn off for nosuid lockdown with zero capabilities</string>
     <string name="subtitle_allow_sudo_restart">Restart container to apply sudo mode</string>
-    <string name="label_osc52_clipboard">Terminal clipboard (OSC 52)</string>
-    <string name="subtitle_osc52_clipboard">Allow foreground apps in container to copy</string>
+    <string name="label_osc52_clipboard">Allow terminal copy</string>
+    <string name="subtitle_osc52_clipboard">Let terminal apps write to Android clipboard</string>
     <string name="label_updates">Updates</string>
     <string name="label_storage">Storage</string>
-    <string name="label_rootfs_usage">Container disk</string>
-    <string name="label_phone_storage_free">Phone storage free</string>
-    <string name="value_rootfs_usage">%1$s / %2$s (%3$s free)</string>
+    <string name="value_phone_free_short">Phone free · %1$s</string>
+    <string name="value_free_short">%1$s free</string>
+    <string name="chip_fsck_clean">fsck clean</string>
+    <string name="chip_fsck_repaired">fsck repaired</string>
+    <string name="chip_fsck_failed">fsck failed</string>
+    <string name="label_connection">Connection</string>
+    <string name="label_pairing">Token &amp; pairing</string>
+    <string name="action_named_session">+ Session</string>
     <string name="value_rootfs_image_unmeasured">%1$s image (usage measured on start)</string>
     <string name="warning_rootfs_low_space" formatted="false">Low container disk space (under 10% free).</string>
     <string name="banner_fsck_repaired_title">Filesystem repaired automatically</string>
     <string name="banner_fsck_repaired_body">e2fsck fixed filesystem issues after an unexpected power loss.</string>
     <string name="label_versions">Installed</string>
-    <string name="value_versions">App v%1$s · Daemon %2$s</string>
+    <string name="value_versions">App %1$s · Daemon %2$s</string>
     <string name="label_include_prereleases">Include pre-releases</string>
     <string name="subtitle_daemon_update_available">Daemon update %1$s also requires WebUSB or install.sh (keeps rootfs)</string>
     <string name="subtitle_daemon_update_rom">Daemon %1$s updates with your ROM OTA or installer.</string>
@@ -58,7 +68,6 @@
     <string name="action_downloading_update">Verifying &amp; downloading…</string>
     <string name="action_update_daemon">Update daemon %1$s</string>
     <string name="action_updating_daemon">Updating daemon…</string>
-    <string name="action_expand_rootfs">Expand rootfs</string>
     <string name="action_expand">Expand</string>
     <string name="label_font_size">Font size</string>
     <string name="label_agent_context">Agent context</string>
@@ -70,7 +79,6 @@
     <string name="subtitle_system_context">Auto-updated with app releases</string>
     <string name="label_user_context">User master prompt</string>
     <string name="hint_user_context">Extra rules, stack preferences, MCP notes…</string>
-    <string name="label_advanced">Advanced</string>
 
     <string name="subtitle_uptime">Up %1$s</string>
     <string name="value_font_sp">%1$d sp</string>
@@ -80,7 +88,6 @@
     <string name="action_start">Start</string>
     <string name="action_stop_container">Stop</string>
     <string name="action_sync_dns">Sync DNS</string>
-    <string name="action_new_session">+ New</string>
     <string name="action_create">Create</string>
     <string name="action_cancel">Cancel</string>
     <string name="action_verify">Verify &amp; save</string>

@@ -17,6 +17,7 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
@@ -68,16 +69,16 @@ val PockdDark: ColorScheme = darkColorScheme(
 private fun amoledOverlay(dynamic: ColorScheme): ColorScheme = PockdDark.copy(
     primary = dynamic.primary,
     onPrimary = dynamic.onPrimary,
-    primaryContainer = dynamic.primaryContainer,
-    onPrimaryContainer = dynamic.onPrimaryContainer,
-    secondary = dynamic.secondary,
-    onSecondary = dynamic.onSecondary,
-    secondaryContainer = dynamic.secondaryContainer,
-    onSecondaryContainer = dynamic.onSecondaryContainer,
+    primaryContainer = lerp(Color(0xFF0A0A0A), dynamic.primary, 0.16f),
+    onPrimaryContainer = lerp(Color(0xFFF2F2F2), dynamic.primary, 0.26f),
+    secondary = Color(0xFFC2C8CE),
+    onSecondary = Color(0xFF131618),
+    secondaryContainer = Color(0xFF1A1E22),
+    onSecondaryContainer = Color(0xFFE6EAEF),
     tertiary = dynamic.tertiary,
     onTertiary = dynamic.onTertiary,
-    tertiaryContainer = dynamic.tertiaryContainer,
-    onTertiaryContainer = dynamic.onTertiaryContainer,
+    tertiaryContainer = lerp(Color(0xFF0A0A0A), dynamic.tertiary, 0.18f),
+    onTertiaryContainer = lerp(Color(0xFFF2F2F2), dynamic.tertiary, 0.28f),
     inversePrimary = dynamic.inversePrimary,
 )
 
@@ -121,20 +122,20 @@ private val PockdTypography = Typography(
         fontWeight = FontWeight.Normal,
     ),
     labelLarge = TextStyle(
-        fontSize = 13.5.sp,
+        fontSize = 13.sp,
         lineHeight = 18.sp,
         fontWeight = FontWeight.Medium,
         fontFeatureSettings = "tnum",
     ),
     labelMedium = TextStyle(
-        fontSize = 12.sp,
-        lineHeight = 16.sp,
+        fontSize = 11.5.sp,
+        lineHeight = 15.sp,
         fontWeight = FontWeight.Medium,
         fontFeatureSettings = "tnum",
     ),
     labelSmall = TextStyle(
-        fontSize = 11.sp,
-        lineHeight = 15.sp,
+        fontSize = 10.5.sp,
+        lineHeight = 14.sp,
         fontWeight = FontWeight.Medium,
         letterSpacing = 0.2.sp,
         fontFeatureSettings = "tnum",

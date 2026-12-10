@@ -424,6 +424,10 @@ class LinuxRepository(context: Context) {
         )
     }
 
+    fun startAppUpdate() {
+        scope.launch { downloadAndInstallUpdate() }
+    }
+
     suspend fun downloadAndInstallUpdate() {
         if (!updateMutex.tryLock()) {
             return
@@ -431,10 +435,28 @@ class LinuxRepository(context: Context) {
         try {
             val release = stateFlow.value.update.latestRelease ?: return
             stateFlow.update { current ->
-                current.copy(update = current.update.copy(downloading = true, message = null))
+                current.copy(
+                    update = current.update.copy(
+                        downloading = true,
+                        downloadBytes = 0L,
+                        downloadTotalBytes = -1L,
+                        message = null,
+                    ),
+                )
             }
             val downloaded = withContext(Dispatchers.IO) {
-                runCatching { AppUpdater.downloadVerifiedApk(appContext, release) }
+                runCatching {
+                    AppUpdater.downloadVerifiedApk(appContext, release) { bytes, total ->
+                        stateFlow.update { current ->
+                            current.copy(
+                                update = current.update.copy(
+                                    downloadBytes = bytes,
+                                    downloadTotalBytes = total,
+                                ),
+                            )
+                        }
+                    }
+                }
             }
             downloaded.fold(
                 onSuccess = { apkFile ->
@@ -445,6 +467,8 @@ class LinuxRepository(context: Context) {
                         current.copy(
                             update = current.update.copy(
                                 downloading = false,
+                                downloadBytes = 0L,
+                                downloadTotalBytes = -1L,
                                 message = (outcome as? AppInstallOutcome.Failed)?.reason,
                             ),
                         )
@@ -458,6 +482,8 @@ class LinuxRepository(context: Context) {
                         current.copy(
                             update = current.update.copy(
                                 downloading = false,
+                                downloadBytes = 0L,
+                                downloadTotalBytes = -1L,
                                 message = error.message ?: "Download failed",
                             ),
                         )
@@ -465,6 +491,19 @@ class LinuxRepository(context: Context) {
                 },
             )
         } finally {
+            stateFlow.update { current ->
+                if (current.update.downloading || current.update.downloadBytes != 0L) {
+                    current.copy(
+                        update = current.update.copy(
+                            downloading = false,
+                            downloadBytes = 0L,
+                            downloadTotalBytes = -1L,
+                        ),
+                    )
+                } else {
+                    current
+                }
+            }
             updateMutex.unlock()
         }
     }
@@ -495,15 +534,35 @@ class LinuxRepository(context: Context) {
                 return
             }
             stateFlow.update { st ->
-                st.copy(update = st.update.copy(updatingDaemon = true, message = null))
+                st.copy(
+                    update = st.update.copy(
+                        updatingDaemon = true,
+                        downloadBytes = 0L,
+                        downloadTotalBytes = -1L,
+                        message = null,
+                    ),
+                )
             }
             val bundle = withContext(Dispatchers.IO) {
-                runCatching { AppUpdater.downloadVerifiedDaemonBundle(appContext, release) }
+                runCatching {
+                    AppUpdater.downloadVerifiedDaemonBundle(appContext, release) { bytes, total ->
+                        stateFlow.update { st ->
+                            st.copy(
+                                update = st.update.copy(
+                                    downloadBytes = bytes,
+                                    downloadTotalBytes = total,
+                                ),
+                            )
+                        }
+                    }
+                }
             }.getOrElse { error ->
                 stateFlow.update { st ->
                     st.copy(
                         update = st.update.copy(
                             updatingDaemon = false,
+                            downloadBytes = 0L,
+                            downloadTotalBytes = -1L,
                             message = error.message ?: "Daemon download failed",
                         ),
                     )
@@ -511,9 +570,8 @@ class LinuxRepository(context: Context) {
                 publishFeedback(Feedback.FAILED, error.message)
                 return
             }
-            val result = try {
-                withContext(Dispatchers.IO) { client().selfUpdate(bundle.binaryFile, bundle.sigBytes) }
-            } finally {
+            val result = withContext(Dispatchers.IO) { client().selfUpdate(bundle.binaryFile, bundle.sigBytes) }
+            if (result.isSuccess) {
                 runCatching { bundle.binaryFile.delete() }
             }
             result.fold(
@@ -568,8 +626,14 @@ class LinuxRepository(context: Context) {
             )
         } finally {
             stateFlow.update { current ->
-                if (current.update.updatingDaemon) {
-                    current.copy(update = current.update.copy(updatingDaemon = false))
+                if (current.update.updatingDaemon || current.update.downloadBytes != 0L) {
+                    current.copy(
+                        update = current.update.copy(
+                            updatingDaemon = false,
+                            downloadBytes = 0L,
+                            downloadTotalBytes = -1L,
+                        ),
+                    )
                 } else {
                     current
                 }

@@ -4,6 +4,9 @@ package dev.nonbiri.pockd
 
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import dev.nonbiri.pockd.service.LinuxState
+import dev.nonbiri.pockd.ui.ControlsTab
+import dev.nonbiri.pockd.ui.defaultControlsTab
 import dev.nonbiri.pockd.ui.formatDistroLabel
 import dev.nonbiri.pockd.ui.formatUptime
 
@@ -22,5 +25,16 @@ class UiFormattingTest {
         assertEquals("Debian", formatDistroLabel("debian"))
         assertEquals("Alpine", formatDistroLabel("  alpine  "))
         assertEquals("Linux", formatDistroLabel("   "))
+    }
+
+    @Test
+    fun routesControlsTabBasedOnPairingAndUpgradeState() {
+        assertEquals(ControlsTab.CONTAINER, defaultControlsTab(LinuxState(paired = true), openPairing = false))
+        assertEquals(ControlsTab.SYSTEM, defaultControlsTab(LinuxState(paired = false), openPairing = false))
+        assertEquals(
+            ControlsTab.SYSTEM,
+            defaultControlsTab(LinuxState(paired = true, daemonUpgradeRequired = true), openPairing = false),
+        )
+        assertEquals(ControlsTab.SYSTEM, defaultControlsTab(LinuxState(paired = true), openPairing = true))
     }
 }

@@ -48,6 +48,8 @@ data class UpdateState(
     val checking: Boolean = false,
     val downloading: Boolean = false,
     val updatingDaemon: Boolean = false,
+    val downloadBytes: Long = 0L,
+    val downloadTotalBytes: Long = -1L,
     val includePrereleases: Boolean = false,
     val latestRelease: PockdRelease? = null,
     val appUpdateAvailable: Boolean = false,
@@ -247,7 +249,11 @@ object AppUpdater {
             .maxWithOrNull { a, b -> compareVersions(a.version, b.version) }
     }
 
-    fun downloadVerifiedApk(context: Context, release: PockdRelease): File {
+    fun downloadVerifiedApk(
+        context: Context,
+        release: PockdRelease,
+        onProgress: (Long, Long) -> Unit = { _, _ -> },
+    ): File {
         val apkName = release.apkName ?: error("Release ${release.tag} has no APK asset")
         val apkUrl = release.apkUrl ?: error("Release ${release.tag} has no APK URL")
         val sumsUrl = release.sumsUrl ?: error("Release ${release.tag} has no SHA256SUMS asset")
@@ -256,15 +262,22 @@ object AppUpdater {
         val expectedSha = sums[apkName] ?: error("SHA256SUMS has no entry for $apkName")
 
         val updatesDir = File(context.cacheDir, UPDATES_DIR).apply { mkdirs() }
-        pruneUpdatesDir(updatesDir)
         val safeName = sanitizeApkFileName(apkName)
         val destFile = File(updatesDir, safeName)
+        if (cachedFileMatchesSha256(destFile, expectedSha, MAX_APK_BYTES)) {
+            pruneUpdatesDir(updatesDir, keepName = safeName)
+            val size = destFile.length()
+            onProgress(size, size)
+            return destFile
+        }
+        pruneUpdatesDir(updatesDir)
         val tmpFile = File(updatesDir, "$safeName.part")
         if (tmpFile.exists()) {
+            tmpFile.setWritable(true)
             tmpFile.delete()
         }
         val actualSha = try {
-            httpDownloadWithSha256(apkUrl, tmpFile, MAX_APK_BYTES)
+            httpDownloadWithSha256(apkUrl, tmpFile, MAX_APK_BYTES, onProgress)
         } catch (error: Throwable) {
             tmpFile.delete()
             throw error
@@ -274,6 +287,7 @@ object AppUpdater {
             error("SHA-256 mismatch for $apkName")
         }
         if (destFile.exists()) {
+            destFile.setWritable(true)
             destFile.delete()
         }
         if (!tmpFile.renameTo(destFile)) {
@@ -283,7 +297,11 @@ object AppUpdater {
         return destFile
     }
 
-    fun downloadVerifiedDaemonBundle(context: Context, release: PockdRelease): VerifiedDaemonBundle {
+    fun downloadVerifiedDaemonBundle(
+        context: Context,
+        release: PockdRelease,
+        onProgress: (Long, Long) -> Unit = { _, _ -> },
+    ): VerifiedDaemonBundle {
         val daemonName = release.daemonName ?: error("Release ${release.tag} has no daemon binary")
         val daemonUrl = release.daemonUrl ?: error("Release ${release.tag} has no daemon URL")
         val sigName = release.daemonSigName ?: error("Release ${release.tag} has no daemon signature")
@@ -304,12 +322,18 @@ object AppUpdater {
 
         val updatesDir = File(context.cacheDir, UPDATES_DIR).apply { mkdirs() }
         val destFile = File(updatesDir, "pockd-daemon-update.bin")
+        if (cachedFileMatchesSha256(destFile, expectedDaemonSha, MAX_DAEMON_BYTES)) {
+            val size = destFile.length()
+            onProgress(size, size)
+            return VerifiedDaemonBundle(destFile, sigBytes)
+        }
         val tmpFile = File(updatesDir, "pockd-daemon-update.bin.part")
         if (tmpFile.exists()) {
+            tmpFile.setWritable(true)
             tmpFile.delete()
         }
         val actualDaemonSha = try {
-            httpDownloadWithSha256(daemonUrl, tmpFile, MAX_DAEMON_BYTES)
+            httpDownloadWithSha256(daemonUrl, tmpFile, MAX_DAEMON_BYTES, onProgress)
         } catch (error: Throwable) {
             tmpFile.delete()
             throw error
@@ -319,6 +343,7 @@ object AppUpdater {
             error("SHA-256 mismatch for $daemonName")
         }
         if (destFile.exists()) {
+            destFile.setWritable(true)
             destFile.delete()
         }
         if (!tmpFile.renameTo(destFile)) {
@@ -326,6 +351,27 @@ object AppUpdater {
             error("Failed to stage verified daemon binary")
         }
         return VerifiedDaemonBundle(destFile, sigBytes)
+    }
+
+    internal fun cachedFileMatchesSha256(file: File, expectedSha: String, maxBytes: Long): Boolean {
+        if (!file.isFile) return false
+        val len = file.length()
+        if (len <= 0L || len > maxBytes) return false
+        val actual = runCatching { fileSha256Hex(file) }.getOrNull() ?: return false
+        return actual.equals(expectedSha, ignoreCase = true)
+    }
+
+    private fun fileSha256Hex(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(16 * 1024)
+        file.inputStream().use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                digest.update(buf, 0, n)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
     private fun sha256Hex(bytes: ByteArray): String =
@@ -340,9 +386,15 @@ object AppUpdater {
         return capped
     }
 
-    private fun pruneUpdatesDir(updatesDir: File) {
+    private fun pruneUpdatesDir(updatesDir: File, keepName: String? = null) {
         updatesDir.listFiles()?.forEach { child ->
-            runCatching { child.delete() }
+            if (keepName != null && child.name == keepName) {
+                return@forEach
+            }
+            runCatching {
+                child.setWritable(true)
+                child.delete()
+            }
         }
     }
 
@@ -486,12 +538,20 @@ object AppUpdater {
     private fun httpGetText(rawUrl: String, maxBytes: Int, accept: String? = null): String =
         String(httpGetBytes(rawUrl, maxBytes, accept), Charsets.UTF_8)
 
-    private fun httpDownloadWithSha256(rawUrl: String, target: File, maxBytes: Long): String {
+    private fun httpDownloadWithSha256(
+        rawUrl: String,
+        target: File,
+        maxBytes: Long,
+        onProgress: (Long, Long) -> Unit = { _, _ -> },
+    ): String {
         val conn = openVerifiedConnection(rawUrl)
         return try {
+            val contentLength = conn.contentLengthLong.takeIf { it in 1L..maxBytes } ?: -1L
+            onProgress(0L, contentLength)
             val digest = MessageDigest.getInstance("SHA-256")
             val buf = ByteArray(16 * 1024)
             var total = 0L
+            var lastReported = 0L
             conn.inputStream.use { input ->
                 FileOutputStream(target).use { output ->
                     while (true) {
@@ -501,12 +561,19 @@ object AppUpdater {
                         require(total <= maxBytes) { "Download exceeds size limit" }
                         digest.update(buf, 0, n)
                         output.write(buf, 0, n)
+                        if (total - lastReported >= PROGRESS_STEP_BYTES) {
+                            lastReported = total
+                            onProgress(total, contentLength)
+                        }
                     }
                 }
             }
+            onProgress(total, if (contentLength > 0L) contentLength else total)
             digest.digest().joinToString("") { "%02x".format(it) }
         } finally {
             conn.disconnect()
         }
     }
+
+    private const val PROGRESS_STEP_BYTES = 64L * 1024L
 }

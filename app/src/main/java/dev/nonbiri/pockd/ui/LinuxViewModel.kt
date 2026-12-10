@@ -118,7 +118,7 @@ class LinuxViewModel(private val repository: LinuxRepository) : ViewModel() {
     }
 
     fun downloadAndInstallUpdate() {
-        viewModelScope.launch { repository.downloadAndInstallUpdate() }
+        repository.startAppUpdate()
     }
 
     fun updateDaemon() {

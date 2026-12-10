@@ -48,7 +48,7 @@ extern char** environ;
 namespace pockd {
 
 #ifndef POCKD_DAEMON_VERSION
-#define POCKD_DAEMON_VERSION "0.2.0-rc1"
+#define POCKD_DAEMON_VERSION "0.2.0-rc2"
 #endif
 
 inline constexpr const char* kDaemonVersion = POCKD_DAEMON_VERSION;

@@ -22,32 +22,42 @@
     <string name="cd_new_tab">Новая вкладка</string>
     <string name="cd_close_tab">Закрыть вкладку</string>
     <string name="cd_voice_input">Голосовой ввод</string>
+    <string name="cd_back">Назад в терминал</string>
 
-    <string name="label_pid">PID</string>
+    <string name="title_controls">Управление</string>
+    <string name="tab_container">Контейнер</string>
+    <string name="tab_terminal">Терминал</string>
+    <string name="tab_system">Система</string>
+
     <string name="label_fsck">Проверка ФС</string>
     <string name="label_mode">Транспорт</string>
-    <string name="label_sessions">Сессии</string>
-    <string name="label_preferences">Параметры</string>
     <string name="label_keep_awake">Не спать</string>
     <string name="subtitle_keep_awake">CPU работает при выключенном экране</string>
     <string name="label_fullscreen">Полноэкранный режим</string>
     <string name="subtitle_fullscreen">Скрыть верхнюю и нижнюю панели</string>
+    <string name="label_quick_keys">Панель быстрых клавиш</string>
+    <string name="subtitle_quick_keys">Esc, Tab, Ctrl, стрелки и голосовой ввод</string>
     <string name="label_allow_sudo">Разрешить sudo (apt install)</string>
     <string name="subtitle_allow_sudo">Отключите для режима nosuid без capabilities</string>
     <string name="subtitle_allow_sudo_restart">Перезапустите контейнер для применения</string>
-    <string name="label_osc52_clipboard">Буфер обмена (OSC 52)</string>
-    <string name="subtitle_osc52_clipboard">Копирование из терминала в активном окне</string>
+    <string name="label_osc52_clipboard">Копирование из терминала</string>
+    <string name="subtitle_osc52_clipboard">Разрешить программам в терминале писать в буфер</string>
     <string name="label_updates">Обновления</string>
     <string name="label_storage">Хранилище</string>
-    <string name="label_rootfs_usage">Диск контейнера</string>
-    <string name="label_phone_storage_free">Свободно на телефоне</string>
-    <string name="value_rootfs_usage">%1$s / %2$s (свободно %3$s)</string>
+    <string name="value_phone_free_short">На телефоне · %1$s</string>
+    <string name="value_free_short">свободно %1$s</string>
+    <string name="chip_fsck_clean">fsck ок</string>
+    <string name="chip_fsck_repaired">fsck исправлена</string>
+    <string name="chip_fsck_failed">fsck ошибка</string>
+    <string name="label_connection">Подключение</string>
+    <string name="label_pairing">Токен и привязка</string>
+    <string name="action_named_session">+ Сессия</string>
     <string name="value_rootfs_image_unmeasured">Образ %1$s (занятость видна после запуска)</string>
     <string name="warning_rootfs_low_space" formatted="false">Мало места в образе контейнера (меньше 10% свободно).</string>
     <string name="banner_fsck_repaired_title">ФС автоматически восстановлена</string>
     <string name="banner_fsck_repaired_body">e2fsck исправил ошибки после внезапного отключения питания.</string>
     <string name="label_versions">Установлено</string>
-    <string name="value_versions">App v%1$s · Демон %2$s</string>
+    <string name="value_versions">App %1$s · Демон %2$s</string>
     <string name="label_include_prereleases">Включить пре-релизы</string>
     <string name="subtitle_daemon_update_available">Демон %1$s также нужно обновить через WebUSB или install.sh (rootfs сохранится)</string>
     <string name="subtitle_daemon_update_rom">Демон %1$s обновляется вместе с OTA-прошивкой или установщиком.</string>
@@ -58,7 +68,6 @@
     <string name="action_downloading_update">Проверка и загрузка…</string>
     <string name="action_update_daemon">Обновить демон %1$s</string>
     <string name="action_updating_daemon">Обновление демона…</string>
-    <string name="action_expand_rootfs">Расширить rootfs</string>
     <string name="action_expand">Расширить</string>
     <string name="label_font_size">Размер шрифта</string>
     <string name="label_agent_context">Контекст агентов</string>
@@ -70,7 +79,6 @@
     <string name="subtitle_system_context">Обновляется вместе с приложением</string>
     <string name="label_user_context">Свой мастер-промпт</string>
     <string name="hint_user_context">Дополнительные правила, стек, MCP…</string>
-    <string name="label_advanced">Дополнительно</string>
 
     <string name="subtitle_uptime">В работе %1$s</string>
     <string name="value_font_sp">%1$d sp</string>
@@ -80,7 +88,6 @@
     <string name="action_start">Пуск</string>
     <string name="action_stop_container">Стоп</string>
     <string name="action_sync_dns">Обновить DNS</string>
-    <string name="action_new_session">+ Новая</string>
     <string name="action_create">Создать</string>
     <string name="action_cancel">Отмена</string>
     <string name="action_verify">Сохранить</string>

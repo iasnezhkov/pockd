@@ -23,7 +23,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,7 +32,6 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -43,8 +41,10 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -80,11 +80,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -176,14 +178,28 @@ internal fun computeExpandOptions(currentBytes: Long, dataFreeBytes: Long): List
     return out
 }
 
+internal enum class ControlsTab {
+    CONTAINER,
+    TERMINAL,
+    SYSTEM,
+}
+
+internal fun defaultControlsTab(state: LinuxState, openPairing: Boolean): ControlsTab =
+    if (openPairing || !state.paired || state.daemonUpgradeRequired) {
+        ControlsTab.SYSTEM
+    } else {
+        ControlsTab.CONTAINER
+    }
+
 @Composable
 fun LinuxScreen(viewModel: LinuxViewModel) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val ptyState by viewModel.ptyState.collectAsStateWithLifecycle()
     val session by viewModel.session.collectAsStateWithLifecycle()
 
-    var sheetOpen by remember { mutableStateOf(false) }
-    var expandAdvancedOnOpen by remember { mutableStateOf(false) }
+    var controlsOpen by remember { mutableStateOf(false) }
+    var selectedTab by rememberSaveable { mutableStateOf(ControlsTab.CONTAINER) }
+    var expandPairingOnOpen by remember { mutableStateOf(false) }
     var sessionDialogOpen by remember { mutableStateOf(false) }
     var contextDialogOpen by remember { mutableStateOf(false) }
     var resizeDialogOpen by remember { mutableStateOf(false) }
@@ -247,21 +263,22 @@ fun LinuxScreen(viewModel: LinuxViewModel) {
         }
     }
 
-    val openControls: (Boolean) -> Unit = { expandAdvanced ->
-        expandAdvancedOnOpen = expandAdvanced
-        sheetOpen = true
+    val openControls: (Boolean) -> Unit = { openPairing ->
+        expandPairingOnOpen = openPairing
+        selectedTab = defaultControlsTab(state, openPairing)
+        controlsOpen = true
     }
 
-    LaunchedEffect(sheetOpen) {
-        if (sheetOpen) {
-            delay(SHEET_REFRESH_DELAY_MS)
+    LaunchedEffect(controlsOpen) {
+        if (controlsOpen) {
+            delay(CONTROLS_REFRESH_DELAY_MS)
             viewModel.refresh()
         }
     }
 
-    LaunchedEffect(hostView, sheetOpen) {
+    LaunchedEffect(hostView, controlsOpen) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
-            hostView.requestedFrameRate = if (sheetOpen) {
+            hostView.requestedFrameRate = if (controlsOpen) {
                 View.REQUESTED_FRAME_RATE_CATEGORY_HIGH
             } else {
                 View.REQUESTED_FRAME_RATE_CATEGORY_DEFAULT
@@ -289,8 +306,8 @@ fun LinuxScreen(viewModel: LinuxViewModel) {
         }
     }
 
-    LaunchedEffect(sheetOpen, sessionDialogOpen, contextDialogOpen, resizeDialogOpen, terminalMenuOpen) {
-        if (!sheetOpen && !sessionDialogOpen && !contextDialogOpen && !resizeDialogOpen && !terminalMenuOpen) {
+    LaunchedEffect(controlsOpen, sessionDialogOpen, contextDialogOpen, resizeDialogOpen, terminalMenuOpen) {
+        if (!controlsOpen && !sessionDialogOpen && !contextDialogOpen && !resizeDialogOpen && !terminalMenuOpen) {
             focusTicket += 1
         }
     }
@@ -301,182 +318,166 @@ fun LinuxScreen(viewModel: LinuxViewModel) {
                 .fillMaxSize()
                 .background(MaterialTheme.colorScheme.surface),
         ) {
-        TopStatusBar(
-            state = state,
-            activeSession = session,
-            onSelectTab = { name ->
-                if (name != session || ptyState !is PtyState.Attached) {
-                    viewModel.attach(name)
-                }
-                focusTicket += 1
-            },
-            onNewTab = {
-                viewModel.createQuickTab()
-                focusTicket += 1
-            },
-            onCloseTab = { name ->
-                viewModel.closeTab(name)
-                focusTicket += 1
-            },
-            onToggleKeepAwake = viewModel::toggleKeepAwake,
-            onToggleSoftKeys = viewModel::toggleSoftKeys,
-            onOpenControls = { openControls(false) },
-        )
-        HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
-        Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
-            TerminalPane(
+            TopStatusBar(
                 state = state,
-                ptyState = ptyState,
-                revisionFlow = viewModel.revision,
-                controller = viewModel.controller,
-                stickyCtrl = stickyCtrl,
-                stickyAlt = stickyAlt,
-                focusTicket = focusTicket,
-                onGeometry = viewModel::onGeometry,
-                onKeyPayload = viewModel::onKeyPayload,
-                onScroll = viewModel::onScroll,
-                onStickyConsumed = {
-                    stickyCtrl = false
-                    stickyAlt = false
-                },
-                onPaste = pasteFromClipboard,
-                onLongPress = { xPx, yPx, visibleRow, visibleRows ->
-                    terminalMenuAnchorX = xPx.roundToInt().coerceAtLeast(0)
-                    terminalMenuAnchorY = yPx.roundToInt().coerceAtLeast(0)
-                    terminalMenuRow = visibleRow
-                    terminalMenuVisibleRows = visibleRows
-                    terminalMenuOpen = true
-                },
-                onSingleTap = { visibleRow, col, visibleRows ->
-                    val url = viewModel.onSingleTap(visibleRow, col, visibleRows)
-                    if (url != null) {
-                        BrowserLauncher.launch(context, url, foreground = true)
-                        true
-                    } else {
-                        false
+                activeSession = session,
+                onSelectTab = { name ->
+                    if (name != session || ptyState !is PtyState.Attached) {
+                        viewModel.attach(name)
                     }
-                },
-                onStart = viewModel::startContainer,
-                onRetry = { viewModel.refresh(syncService = true) },
-                onReconnect = { viewModel.attach(session) },
-                onOpenPairing = { openControls(true) },
-            )
-            Box(
-                modifier = Modifier.offset {
-                    IntOffset(terminalMenuAnchorX, terminalMenuAnchorY)
-                },
-            ) {
-                DropdownMenu(
-                    expanded = terminalMenuOpen,
-                    onDismissRequest = { terminalMenuOpen = false },
-                    shape = RoundedCornerShape(14.dp),
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                ) {
-                    DropdownMenuItem(
-                        text = { Text(text = stringResource(R.string.action_paste)) },
-                        onClick = {
-                            terminalMenuOpen = false
-                            pasteFromClipboard()
-                            focusTicket += 1
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text(text = stringResource(R.string.action_copy_line)) },
-                        onClick = {
-                            terminalMenuOpen = false
-                            copyTextToClipboard(
-                                viewModel.currentLineText(terminalMenuRow, terminalMenuVisibleRows),
-                            )
-                            focusTicket += 1
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text(text = stringResource(R.string.action_copy_screen)) },
-                        onClick = {
-                            terminalMenuOpen = false
-                            copyTextToClipboard(
-                                viewModel.visibleScreenText(terminalMenuVisibleRows),
-                            )
-                            focusTicket += 1
-                        },
-                    )
-                }
-            }
-            FeedbackOverlay(
-                feedback = state.feedback,
-                detail = state.feedbackDetail,
-                onConsumed = viewModel::clearFeedback,
-                modifier = Modifier.align(Alignment.BottomCenter),
-            )
-        }
-        if (state.softKeys && state.status.isRunning) {
-            HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
-            QuickKeyStrip(
-                ctrlActive = stickyCtrl,
-                appCursorKeys = { viewModel.controller.withBuffer { it.applicationCursorKeys } },
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 5.dp),
-                onToggleCtrl = { stickyCtrl = !stickyCtrl },
-                onPayload = viewModel::onKeyPayload,
-                onVoiceInput = launchVoiceInput,
-                onPaste = pasteFromClipboard,
-                onKeyTapped = {
-                    stickyCtrl = false
-                    stickyAlt = false
                     focusTicket += 1
                 },
+                onNewTab = {
+                    viewModel.createQuickTab()
+                    focusTicket += 1
+                },
+                onCloseTab = { name ->
+                    viewModel.closeTab(name)
+                    focusTicket += 1
+                },
+                onToggleKeepAwake = viewModel::toggleKeepAwake,
+                onToggleSoftKeys = viewModel::toggleSoftKeys,
+                onOpenControls = { openControls(false) },
             )
-        }
-    }
-
-        BackHandler(enabled = sheetOpen) {
-            sheetOpen = false
-        }
-        AnimatedVisibility(
-            visible = sheetOpen,
-            enter = fadeIn(animationSpec = tween(SHEET_FADE_IN_MS)),
-            exit = fadeOut(animationSpec = tween(SHEET_FADE_OUT_MS)),
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.65f))
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = { sheetOpen = false },
-                    ),
-            )
-        }
-        AnimatedVisibility(
-            visible = sheetOpen,
-            enter = slideInVertically(animationSpec = tween(SHEET_SLIDE_IN_MS)) { it },
-            exit = slideOutVertically(animationSpec = tween(SHEET_SLIDE_OUT_MS)) { it },
-            modifier = Modifier.align(Alignment.BottomCenter),
-        ) {
-            Surface(
-                shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .fillMaxHeight(0.86f),
-            ) {
-                ControlsSheet(
+            HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
+            Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
+                TerminalPane(
                     state = state,
-                    activeSession = session,
-                    initiallyExpandAdvanced = expandAdvancedOnOpen || !state.paired,
-                    viewModel = viewModel,
-                    onSelectSession = { name ->
-                        sheetOpen = false
-                        viewModel.attach(name)
+                    ptyState = ptyState,
+                    revisionFlow = viewModel.revision,
+                    controller = viewModel.controller,
+                    stickyCtrl = stickyCtrl,
+                    stickyAlt = stickyAlt,
+                    focusTicket = focusTicket,
+                    onGeometry = viewModel::onGeometry,
+                    onKeyPayload = viewModel::onKeyPayload,
+                    onScroll = viewModel::onScroll,
+                    onStickyConsumed = {
+                        stickyCtrl = false
+                        stickyAlt = false
                     },
-                    onNewSession = { sessionDialogOpen = true },
-                    onEditContext = { contextDialogOpen = true },
-                    onOpenResize = { resizeDialogOpen = true },
-                    onClose = { sheetOpen = false },
+                    onPaste = pasteFromClipboard,
+                    onLongPress = { xPx, yPx, visibleRow, visibleRows ->
+                        terminalMenuAnchorX = xPx.roundToInt().coerceAtLeast(0)
+                        terminalMenuAnchorY = yPx.roundToInt().coerceAtLeast(0)
+                        terminalMenuRow = visibleRow
+                        terminalMenuVisibleRows = visibleRows
+                        terminalMenuOpen = true
+                    },
+                    onSingleTap = { visibleRow, col, visibleRows ->
+                        val url = viewModel.onSingleTap(visibleRow, col, visibleRows)
+                        if (url != null) {
+                            BrowserLauncher.launch(context, url, foreground = true)
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                    onStart = viewModel::startContainer,
+                    onRetry = { viewModel.refresh(syncService = true) },
+                    onReconnect = { viewModel.attach(session) },
+                    onOpenPairing = { openControls(true) },
+                )
+                Box(
+                    modifier = Modifier.offset {
+                        IntOffset(terminalMenuAnchorX, terminalMenuAnchorY)
+                    },
+                ) {
+                    DropdownMenu(
+                        expanded = terminalMenuOpen,
+                        onDismissRequest = { terminalMenuOpen = false },
+                        shape = RoundedCornerShape(14.dp),
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text(text = stringResource(R.string.action_paste)) },
+                            onClick = {
+                                terminalMenuOpen = false
+                                pasteFromClipboard()
+                                focusTicket += 1
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(text = stringResource(R.string.action_copy_line)) },
+                            onClick = {
+                                terminalMenuOpen = false
+                                copyTextToClipboard(
+                                    viewModel.currentLineText(terminalMenuRow, terminalMenuVisibleRows),
+                                )
+                                focusTicket += 1
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(text = stringResource(R.string.action_copy_screen)) },
+                            onClick = {
+                                terminalMenuOpen = false
+                                copyTextToClipboard(
+                                    viewModel.visibleScreenText(terminalMenuVisibleRows),
+                                )
+                                focusTicket += 1
+                            },
+                        )
+                    }
+                }
+            }
+            if (state.softKeys && state.status.isRunning) {
+                HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
+                QuickKeyStrip(
+                    ctrlActive = stickyCtrl,
+                    appCursorKeys = { viewModel.controller.withBuffer { it.applicationCursorKeys } },
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 5.dp),
+                    onToggleCtrl = { stickyCtrl = !stickyCtrl },
+                    onPayload = viewModel::onKeyPayload,
+                    onVoiceInput = launchVoiceInput,
+                    onPaste = pasteFromClipboard,
+                    onKeyTapped = {
+                        stickyCtrl = false
+                        stickyAlt = false
+                        focusTicket += 1
+                    },
                 )
             }
         }
+
+        BackHandler(enabled = controlsOpen) {
+            controlsOpen = false
+        }
+        AnimatedVisibility(
+            visible = controlsOpen,
+            enter = fadeIn(animationSpec = tween(CONTROLS_ENTER_MS)) +
+                slideInVertically(animationSpec = tween(CONTROLS_ENTER_MS)) { it / 16 },
+            exit = fadeOut(animationSpec = tween(CONTROLS_EXIT_MS)) +
+                slideOutVertically(animationSpec = tween(CONTROLS_EXIT_MS)) { it / 16 },
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                contentColor = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                ControlsScreen(
+                    state = state,
+                    selectedTab = selectedTab,
+                    onSelectTab = { selectedTab = it },
+                    initiallyExpandPairing = expandPairingOnOpen || !state.paired,
+                    viewModel = viewModel,
+                    onNewSession = { sessionDialogOpen = true },
+                    onEditContext = { contextDialogOpen = true },
+                    onOpenResize = { resizeDialogOpen = true },
+                    onClose = { controlsOpen = false },
+                )
+            }
+        }
+
+        FeedbackOverlay(
+            feedback = state.feedback,
+            detail = state.feedbackDetail,
+            onConsumed = viewModel::clearFeedback,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding(),
+        )
     }
 
     if (sessionDialogOpen) {
@@ -484,7 +485,7 @@ fun LinuxScreen(viewModel: LinuxViewModel) {
             onDismiss = { sessionDialogOpen = false },
             onConfirm = { name ->
                 sessionDialogOpen = false
-                sheetOpen = false
+                controlsOpen = false
                 viewModel.attach(name)
             },
         )
@@ -590,13 +591,32 @@ private fun TopStatusBar(
             StatusPill(state = state, onClick = onOpenControls)
             Spacer(modifier = Modifier.weight(1f))
         }
+        val alertDotColor = when {
+            !state.paired || state.daemonUpgradeRequired ||
+                state.status.fsckStatus == "failed" || isRootfsLowSpace(state.status) -> colors.error
+            state.update.appUpdateAvailable || state.update.daemonUpdateAvailable -> colors.primary
+            state.status.fsckStatus == "repaired" -> colors.tertiary
+            else -> null
+        }
         IconButton(onClick = onOpenControls, modifier = Modifier.size(ICON_BUTTON_SIZE)) {
-            Icon(
-                painter = painterResource(R.drawable.ic_tune),
-                contentDescription = stringResource(R.string.cd_controls),
-                tint = colors.onSurfaceVariant,
-                modifier = Modifier.size(ICON_SIZE),
-            )
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_tune),
+                    contentDescription = stringResource(R.string.cd_controls),
+                    tint = colors.onSurfaceVariant,
+                    modifier = Modifier.size(ICON_SIZE),
+                )
+                if (alertDotColor != null) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .offset(x = 3.dp, y = (-2).dp)
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(alertDotColor),
+                    )
+                }
+            }
         }
     }
 }
@@ -990,68 +1010,223 @@ private fun FeedbackOverlay(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ControlsSheet(
+private fun ControlsScreen(
     state: LinuxState,
-    activeSession: String,
-    initiallyExpandAdvanced: Boolean,
+    selectedTab: ControlsTab,
+    onSelectTab: (ControlsTab) -> Unit,
+    initiallyExpandPairing: Boolean,
     viewModel: LinuxViewModel,
-    onSelectSession: (String) -> Unit,
     onNewSession: () -> Unit,
     onEditContext: () -> Unit,
     onOpenResize: () -> Unit,
     onClose: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    val running = state.paired && state.reachable && state.status.isRunning
-    var tokenInput by remember { mutableStateOf("") }
+    val containerAlert = when {
+        state.paired && state.reachable &&
+            (state.status.fsckStatus == "failed" || isRootfsLowSpace(state.status)) -> colors.error
+        state.paired && state.reachable && state.status.fsckStatus == "repaired" -> colors.tertiary
+        else -> null
+    }
+    val systemAlert = when {
+        !state.paired || state.daemonUpgradeRequired -> colors.error
+        state.update.appUpdateAvailable || state.update.daemonUpdateAvailable -> colors.primary
+        else -> null
+    }
 
-    LazyColumn(
+    Box(
         modifier = Modifier
             .fillMaxSize()
+            .background(colors.surface)
             .navigationBarsPadding(),
-        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        contentAlignment = Alignment.TopCenter,
     ) {
-        item(key = "header") {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = CONTROLS_MAX_WIDTH),
+        ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(CONTROLS_TOP_BAR_HEIGHT)
+                    .padding(start = 4.dp, end = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                Spacer(modifier = Modifier.weight(1f))
-                Box(
-                    modifier = Modifier
-                        .size(width = 32.dp, height = 4.dp)
-                        .clip(CircleShape)
-                        .background(colors.outlineVariant),
-                )
-                Box(
+                IconButton(onClick = onClose, modifier = Modifier.size(40.dp)) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_back),
+                        contentDescription = stringResource(R.string.cd_back),
+                        tint = colors.onSurface,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                Text(
+                    text = stringResource(R.string.title_controls),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colors.onSurface,
                     modifier = Modifier.weight(1f),
-                    contentAlignment = Alignment.CenterEnd,
-                ) {
-                    IconButton(onClick = onClose, modifier = Modifier.size(30.dp)) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_close),
-                            contentDescription = stringResource(R.string.action_cancel),
-                            tint = colors.onSurfaceVariant,
-                            modifier = Modifier.size(16.dp),
-                        )
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                StatusPill(state = state)
+            }
+
+            CompactControlsTabs(
+                selectedTab = selectedTab,
+                containerAlert = containerAlert,
+                systemAlert = systemAlert,
+                onSelectTab = onSelectTab,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+            )
+
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                when (selectedTab) {
+                    ControlsTab.CONTAINER -> {
+                        item(key = "container_tab") {
+                            ContainerTabContent(
+                                state = state,
+                                viewModel = viewModel,
+                                onNewSession = onNewSession,
+                                onOpenResize = onOpenResize,
+                                onClose = onClose,
+                            )
+                        }
+                    }
+
+                    ControlsTab.TERMINAL -> {
+                        item(key = "terminal_tab") {
+                            TerminalTabContent(
+                                state = state,
+                                viewModel = viewModel,
+                                onEditContext = onEditContext,
+                            )
+                        }
+                    }
+
+                    ControlsTab.SYSTEM -> {
+                        item(key = "system_tab") {
+                            SystemTabContent(
+                                state = state,
+                                initiallyExpandPairing = initiallyExpandPairing,
+                                viewModel = viewModel,
+                            )
+                        }
                     }
                 }
             }
         }
-        item(key = "status") {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = if (running) colors.surfaceContainer else colors.surfaceContainerHigh,
-                ),
-            ) {
+    }
+}
+
+@Composable
+private fun CompactControlsTabs(
+    selectedTab: ControlsTab,
+    containerAlert: Color?,
+    systemAlert: Color?,
+    onSelectTab: (ControlsTab) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(36.dp),
+        shape = CircleShape,
+        color = colors.surfaceContainerLow,
+        border = BorderStroke(1.dp, colors.outlineVariant),
+    ) {
+        Row(
+            modifier = Modifier
+                .padding(3.dp)
+                .fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            ControlsTab.entries.forEach { tab ->
+                val selected = tab == selectedTab
+                val labelRes = when (tab) {
+                    ControlsTab.CONTAINER -> R.string.tab_container
+                    ControlsTab.TERMINAL -> R.string.tab_terminal
+                    ControlsTab.SYSTEM -> R.string.tab_system
+                }
+                val dotColor = when (tab) {
+                    ControlsTab.CONTAINER -> containerAlert
+                    ControlsTab.TERMINAL -> null
+                    ControlsTab.SYSTEM -> systemAlert
+                }
+                Surface(
+                    color = if (selected) colors.primaryContainer else Color.Transparent,
+                    contentColor = if (selected) colors.onPrimaryContainer else colors.onSurfaceVariant,
+                    shape = CircleShape,
+                    border = if (selected) BorderStroke(1.dp, colors.primary.copy(alpha = 0.42f)) else null,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(30.dp)
+                        .clip(CircleShape)
+                        .clickable { onSelectTab(tab) },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = stringResource(labelRes),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (dotColor != null) {
+                            Box(
+                                modifier = Modifier
+                                    .size(5.dp)
+                                    .clip(CircleShape)
+                                    .background(dotColor),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ContainerTabContent(
+    state: LinuxState,
+    viewModel: LinuxViewModel,
+    onNewSession: () -> Unit,
+    onOpenResize: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val running = state.paired && state.reachable && state.status.isRunning
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = CARD_SHAPE,
+            border = BorderStroke(
+                1.dp,
+                if (running) colors.primary.copy(alpha = 0.38f) else colors.outlineVariant,
+            ),
+            colors = CardDefaults.cardColors(
+                containerColor = if (running) colors.primaryContainer else colors.surfaceContainerLow,
+            ),
+        ) {
             Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(9.dp),
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1062,6 +1237,7 @@ private fun ControlsSheet(
                         Text(
                             text = formatDistroLabel(state.status.distro),
                             style = MaterialTheme.typography.titleMedium,
+                            color = colors.onSurface,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -1077,7 +1253,22 @@ private fun ControlsSheet(
                             )
                         }
                     }
-                    StatusPill(state = state)
+                    if (running) {
+                        Surface(
+                            onClick = onNewSession,
+                            shape = INNER_CONTROL_SHAPE,
+                            color = colors.surfaceContainerHigh,
+                            contentColor = colors.onSurface,
+                            border = BorderStroke(1.dp, colors.outlineVariant),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.action_named_session),
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
                 }
 
                 if (running) {
@@ -1091,18 +1282,38 @@ private fun ControlsSheet(
                                 onClose()
                             },
                             enabled = !state.busy && state.paired,
+                            shape = INNER_CONTROL_SHAPE,
                             border = BorderStroke(1.dp, colors.error.copy(alpha = 0.55f)),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.error),
-                            modifier = Modifier.weight(1f).heightIn(min = ACTION_HEIGHT),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = colors.errorContainer.copy(alpha = 0.35f),
+                                contentColor = colors.error,
+                            ),
+                            modifier = Modifier.weight(1f).height(CONTROLS_ACTION_HEIGHT),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                         ) {
-                            Text(text = stringResource(R.string.action_stop_container), maxLines = 1)
+                            Text(
+                                text = stringResource(R.string.action_stop_container),
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                            )
                         }
-                        FilledTonalButton(
+                        OutlinedButton(
                             onClick = viewModel::syncDns,
                             enabled = !state.busy && state.paired,
-                            modifier = Modifier.weight(1f).heightIn(min = ACTION_HEIGHT),
+                            shape = INNER_CONTROL_SHAPE,
+                            border = BorderStroke(1.dp, colors.outlineVariant),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = colors.surfaceContainerHigh,
+                                contentColor = colors.onSurface,
+                            ),
+                            modifier = Modifier.weight(1f).height(CONTROLS_ACTION_HEIGHT),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                         ) {
-                            Text(text = stringResource(R.string.action_sync_dns), maxLines = 1)
+                            Text(
+                                text = stringResource(R.string.action_sync_dns),
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                            )
                         }
                     }
                 } else {
@@ -1112,47 +1323,59 @@ private fun ControlsSheet(
                             onClose()
                         },
                         enabled = !state.busy && state.paired && state.reachable,
-                        modifier = Modifier.fillMaxWidth().heightIn(min = ACTION_HEIGHT),
+                        shape = INNER_CONTROL_SHAPE,
+                        modifier = Modifier.fillMaxWidth().height(CONTROLS_ACTION_HEIGHT),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
                     ) {
-                        Text(text = stringResource(R.string.action_start), maxLines = 1)
+                        Text(
+                            text = stringResource(R.string.action_start),
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                        )
                     }
                 }
             }
         }
-        }
 
-        if (state.paired && state.reachable && state.status.fsckStatus == "repaired") {
-            item(key = "fsck_repaired") {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = colors.tertiaryContainer,
-                        contentColor = colors.onTertiaryContainer,
-                    ),
+        if (state.paired && state.reachable &&
+            (state.status.fsckStatus == "repaired" || state.status.fsckStatus == "failed")
+        ) {
+            val failed = state.status.fsckStatus == "failed"
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = CARD_SHAPE,
+                border = BorderStroke(
+                    1.dp,
+                    if (failed) colors.error.copy(alpha = 0.40f) else colors.tertiary.copy(alpha = 0.40f),
+                ),
+                colors = CardDefaults.cardColors(
+                    containerColor = if (failed) colors.errorContainer else colors.tertiaryContainer,
+                    contentColor = if (failed) colors.onErrorContainer else colors.onTertiaryContainer,
+                ),
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    Column(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(3.dp),
-                    ) {
+                    Text(
+                        text = stringResource(
+                            if (failed) R.string.empty_fsck_failed_title else R.string.banner_fsck_repaired_title,
+                        ),
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    Text(
+                        text = stringResource(
+                            if (failed) R.string.empty_fsck_failed_body else R.string.banner_fsck_repaired_body,
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    if (state.status.fsckMessage.isNotBlank()) {
                         Text(
-                            text = stringResource(R.string.banner_fsck_repaired_title),
-                            style = MaterialTheme.typography.titleSmall,
+                            text = state.status.fsckMessage,
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
                         )
-                        Text(
-                            text = stringResource(R.string.banner_fsck_repaired_body),
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                        if (state.status.fsckMessage.isNotBlank()) {
-                            Text(
-                                text = state.status.fsckMessage,
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontFamily = FontFamily.Monospace,
-                                ),
-                                maxLines = 3,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
                     }
                 }
             }
@@ -1162,280 +1385,269 @@ private fun ControlsSheet(
             (state.status.rootfsTotalBytes > 0L || state.status.rootfsImageBytes > 0L ||
                 state.status.dataFreeBytes >= 0L)
         ) {
-            item(key = "storage") {
-                val total = state.status.rootfsTotalBytes
-                val imageBytes = if (state.status.rootfsImageBytes > 0L) {
-                    state.status.rootfsImageBytes
-                } else {
-                    total
-                }
-                val used = state.status.rootfsUsedBytes
-                val free = state.status.rootfsFreeBytes
-                val lowSpace = isRootfsLowSpace(state.status)
-                SectionCard(title = stringResource(R.string.label_storage)) {
-                    if (total > 0L) {
-                        val summary = if (used >= 0L && free >= 0L) {
-                            stringResource(
-                                R.string.value_rootfs_usage,
-                                formatBytes(used),
-                                formatBytes(total),
-                                formatBytes(free),
-                            )
-                        } else {
-                            stringResource(R.string.value_rootfs_image_unmeasured, formatBytes(total))
-                        }
-                        ReadoutRow(stringResource(R.string.label_rootfs_usage), summary)
-                        if (used >= 0L) {
-                            val fraction = (used.toFloat() / total.toFloat()).coerceIn(0f, 1f)
-                            LinearProgressIndicator(
-                                progress = { fraction },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(6.dp)
-                                    .clip(CircleShape),
-                                color = if (lowSpace) colors.error else colors.primary,
-                                trackColor = colors.surfaceContainerHighest,
-                            )
-                        }
-                        if (lowSpace) {
-                            Text(
-                                text = stringResource(R.string.warning_rootfs_low_space),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.error,
-                            )
-                        }
-                    }
-                    if (state.status.dataFreeBytes >= 0L) {
-                        ReadoutRow(
-                            stringResource(R.string.label_phone_storage_free),
-                            formatBytes(state.status.dataFreeBytes),
-                        )
-                    }
-                    if (imageBytes > 0L) {
-                        FilledTonalButton(
-                            onClick = onOpenResize,
-                            enabled = !state.busy && !state.update.updatingDaemon,
-                            modifier = Modifier.fillMaxWidth().heightIn(min = ACTION_HEIGHT),
+            val total = state.status.rootfsTotalBytes
+            val imageBytes = if (state.status.rootfsImageBytes > 0L) {
+                state.status.rootfsImageBytes
+            } else {
+                total
+            }
+            val used = state.status.rootfsUsedBytes
+            val free = state.status.rootfsFreeBytes
+            val lowSpace = isRootfsLowSpace(state.status)
+            SectionCard(
+                title = stringResource(R.string.label_storage),
+                trailing = { FsckChip(fsckStatus = state.status.fsckStatus) },
+            ) {
+                if (total > 0L) {
+                    if (used >= 0L && free >= 0L) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(text = stringResource(R.string.action_expand_rootfs), maxLines = 1)
+                            Text(
+                                text = "${formatBytes(used)} / ${formatBytes(total)}",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = colors.onSurface,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                            )
+                            Text(
+                                text = stringResource(R.string.value_free_short, formatBytes(free)),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (lowSpace) colors.error else colors.onSurfaceVariant,
+                                maxLines = 1,
+                            )
                         }
-                    }
-                }
-            }
-        }
-
-        if (running) {
-            item(key = "sessions") {
-            SectionCard(title = stringResource(R.string.label_sessions)) {
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    state.tabs.forEach { name ->
-                        val selected = name == activeSession
-                        FilterChip(
-                            selected = selected,
-                            onClick = { onSelectSession(name) },
-                            label = { Text(text = name, maxLines = 1) },
-                            trailingIcon = if (state.tabs.size > 1) {
-                                {
-                                    Icon(
-                                        painter = painterResource(R.drawable.ic_close),
-                                        contentDescription = stringResource(R.string.cd_close_tab),
-                                        modifier = Modifier
-                                            .size(14.dp)
-                                            .clickable { viewModel.closeTab(name) },
-                                    )
-                                }
-                            } else {
-                                null
-                            },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = colors.primaryContainer,
-                                selectedLabelColor = colors.onPrimaryContainer,
-                            ),
+                        val fraction = (used.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                        LinearProgressIndicator(
+                            progress = { fraction },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(5.dp)
+                                .clip(CircleShape),
+                            color = if (lowSpace) colors.error else colors.primary,
+                            trackColor = colors.surfaceContainerHighest,
+                            gapSize = 0.dp,
+                            drawStopIndicator = {},
+                        )
+                    } else {
+                        Text(
+                            text = stringResource(R.string.value_rootfs_image_unmeasured, formatBytes(total)),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.onSurfaceVariant,
                         )
                     }
-                    FilterChip(
-                        selected = false,
-                        onClick = onNewSession,
-                        label = { Text(text = stringResource(R.string.action_new_session), maxLines = 1) },
-                    )
+                    if (lowSpace) {
+                        Text(
+                            text = stringResource(R.string.warning_rootfs_low_space),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.error,
+                        )
+                    }
                 }
-            }
-            }
-        }
-
-        item(key = "preferences") {
-        SectionCard(title = stringResource(R.string.label_preferences)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     Text(
-                        text = stringResource(R.string.label_keep_awake),
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    Text(
-                        text = stringResource(R.string.subtitle_keep_awake),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.onSurfaceVariant,
-                    )
-                }
-                Switch(
-                    checked = state.keepAwake,
-                    enabled = running && !state.busy,
-                    onCheckedChange = { viewModel.toggleKeepAwake() },
-                )
-            }
-
-            HorizontalDivider(thickness = 1.dp, color = colors.outlineVariant)
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = stringResource(R.string.label_fullscreen),
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    Text(
-                        text = stringResource(R.string.subtitle_fullscreen),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.onSurfaceVariant,
-                    )
-                }
-                Switch(
-                    checked = state.fullscreen,
-                    onCheckedChange = { viewModel.toggleFullscreen() },
-                )
-            }
-
-            HorizontalDivider(thickness = 1.dp, color = colors.outlineVariant)
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = stringResource(R.string.label_allow_sudo),
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    Text(
-                        text = if (state.sudoRestartRequired) {
-                            stringResource(R.string.subtitle_allow_sudo_restart)
+                        text = if (state.status.dataFreeBytes >= 0L) {
+                            stringResource(
+                                R.string.value_phone_free_short,
+                                formatBytes(state.status.dataFreeBytes),
+                            )
                         } else {
-                            stringResource(R.string.subtitle_allow_sudo)
+                            ""
                         },
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (state.sudoRestartRequired) colors.primary else colors.onSurfaceVariant,
+                        color = colors.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
+                    if (imageBytes > 0L) {
+                        OutlinedButton(
+                            onClick = onOpenResize,
+                            enabled = !state.busy && !state.update.updatingDaemon,
+                            shape = INNER_CONTROL_SHAPE,
+                            border = BorderStroke(1.dp, colors.outlineVariant),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = colors.surfaceContainerHigh,
+                                contentColor = colors.onSurface,
+                            ),
+                            modifier = Modifier.height(COMPACT_ACTION_HEIGHT),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.action_expand),
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                            )
+                        }
+                    }
                 }
-                Switch(
+            }
+        }
+
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = CARD_SHAPE,
+            border = BorderStroke(1.dp, colors.outlineVariant),
+            colors = CardDefaults.cardColors(containerColor = colors.surfaceContainerLow),
+        ) {
+            Box(modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
+                SwitchSettingRow(
+                    title = stringResource(R.string.label_allow_sudo),
+                    subtitle = if (state.sudoRestartRequired) {
+                        stringResource(R.string.subtitle_allow_sudo_restart)
+                    } else {
+                        stringResource(R.string.subtitle_allow_sudo)
+                    },
+                    subtitleColor = if (state.sudoRestartRequired) colors.primary else colors.onSurfaceVariant,
                     checked = state.allowSudo,
                     enabled = state.paired && state.reachable && !state.busy,
                     onCheckedChange = { viewModel.toggleAllowSudo() },
                 )
             }
+        }
+    }
+}
 
-            HorizontalDivider(thickness = 1.dp, color = colors.outlineVariant)
+@Composable
+private fun TerminalTabContent(
+    state: LinuxState,
+    viewModel: LinuxViewModel,
+    onEditContext: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val running = state.paired && state.reachable && state.status.isRunning
+    val dividerColor = colors.outlineVariant.copy(alpha = 0.7f)
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = CARD_SHAPE,
+            border = BorderStroke(1.dp, colors.outlineVariant),
+            colors = CardDefaults.cardColors(containerColor = colors.surfaceContainerLow),
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = stringResource(R.string.label_osc52_clipboard),
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    Text(
-                        text = stringResource(R.string.subtitle_osc52_clipboard),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.onSurfaceVariant,
-                    )
-                }
-                Switch(
-                    checked = state.osc52Clipboard,
-                    onCheckedChange = { viewModel.toggleOsc52Clipboard() },
-                )
-            }
-
-            HorizontalDivider(thickness = 1.dp, color = colors.outlineVariant)
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = stringResource(R.string.label_font_size),
-                    style = MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier.weight(1f),
-                )
-                Surface(
-                    shape = CircleShape,
-                    color = colors.surfaceContainerHigh,
-                    border = BorderStroke(1.dp, colors.outlineVariant),
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 38.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(
-                            onClick = { viewModel.stepFontSize(-1) },
-                            enabled = state.fontSizeSp > LinuxState.MIN_FONT_SP,
-                            modifier = Modifier.size(STEPPER_BUTTON_SIZE),
-                        ) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_minus),
-                                contentDescription = stringResource(R.string.cd_font_smaller),
-                                modifier = Modifier.size(16.dp),
+                    Text(
+                        text = stringResource(R.string.label_font_size),
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Surface(
+                        shape = INNER_CONTROL_SHAPE,
+                        color = colors.surfaceContainerHigh,
+                        border = BorderStroke(1.dp, colors.outlineVariant),
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = { viewModel.stepFontSize(-1) },
+                                enabled = state.fontSizeSp > LinuxState.MIN_FONT_SP,
+                                modifier = Modifier.size(30.dp),
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_minus),
+                                    contentDescription = stringResource(R.string.cd_font_smaller),
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
+                            Text(
+                                text = stringResource(R.string.value_font_sp, state.fontSizeSp),
+                                style = MaterialTheme.typography.labelLarge,
+                                modifier = Modifier.padding(horizontal = 6.dp),
                             )
-                        }
-                        Text(
-                            text = stringResource(R.string.value_font_sp, state.fontSizeSp),
-                            style = MaterialTheme.typography.labelLarge,
-                            modifier = Modifier.padding(horizontal = 4.dp),
-                        )
-                        IconButton(
-                            onClick = { viewModel.stepFontSize(1) },
-                            enabled = state.fontSizeSp < LinuxState.MAX_FONT_SP,
-                            modifier = Modifier.size(STEPPER_BUTTON_SIZE),
-                        ) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_plus),
-                                contentDescription = stringResource(R.string.cd_font_larger),
-                                modifier = Modifier.size(16.dp),
-                            )
+                            IconButton(
+                                onClick = { viewModel.stepFontSize(1) },
+                                enabled = state.fontSizeSp < LinuxState.MAX_FONT_SP,
+                                modifier = Modifier.size(30.dp),
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_plus),
+                                    contentDescription = stringResource(R.string.cd_font_larger),
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
                         }
                     }
                 }
-            }
 
-            HorizontalDivider(thickness = 1.dp, color = colors.outlineVariant)
+                HorizontalDivider(thickness = 1.dp, color = dividerColor)
 
-            val hasCustom = state.userContext.isNotBlank()
-            val contextSummary = when {
-                state.includeSystemContext && hasCustom -> stringResource(R.string.context_summary_both)
-                state.includeSystemContext -> stringResource(R.string.context_summary_app)
-                hasCustom -> stringResource(R.string.context_summary_user)
-                else -> stringResource(R.string.context_summary_off)
+                SwitchSettingRow(
+                    title = stringResource(R.string.label_fullscreen),
+                    subtitle = stringResource(R.string.subtitle_fullscreen),
+                    checked = state.fullscreen,
+                    enabled = true,
+                    onCheckedChange = { viewModel.toggleFullscreen() },
+                )
+
+                HorizontalDivider(thickness = 1.dp, color = dividerColor)
+
+                SwitchSettingRow(
+                    title = stringResource(R.string.label_keep_awake),
+                    subtitle = stringResource(R.string.subtitle_keep_awake),
+                    checked = state.keepAwake,
+                    enabled = running && !state.busy,
+                    onCheckedChange = { viewModel.toggleKeepAwake() },
+                )
+
+                HorizontalDivider(thickness = 1.dp, color = dividerColor)
+
+                SwitchSettingRow(
+                    title = stringResource(R.string.label_quick_keys),
+                    subtitle = stringResource(R.string.subtitle_quick_keys),
+                    checked = state.softKeys,
+                    enabled = true,
+                    onCheckedChange = { viewModel.toggleSoftKeys() },
+                )
+
+                HorizontalDivider(thickness = 1.dp, color = dividerColor)
+
+                SwitchSettingRow(
+                    title = stringResource(R.string.label_osc52_clipboard),
+                    subtitle = stringResource(R.string.subtitle_osc52_clipboard),
+                    checked = state.osc52Clipboard,
+                    enabled = true,
+                    onCheckedChange = { viewModel.toggleOsc52Clipboard() },
+                )
             }
+        }
+
+        val hasCustom = state.userContext.isNotBlank()
+        val contextSummary = when {
+            state.includeSystemContext && hasCustom -> stringResource(R.string.context_summary_both)
+            state.includeSystemContext -> stringResource(R.string.context_summary_app)
+            hasCustom -> stringResource(R.string.context_summary_user)
+            else -> stringResource(R.string.context_summary_off)
+        }
+        Card(
+            onClick = onEditContext,
+            modifier = Modifier.fillMaxWidth(),
+            shape = CARD_SHAPE,
+            border = BorderStroke(1.dp, colors.outlineVariant),
+            colors = CardDefaults.cardColors(containerColor = colors.surfaceContainerLow),
+        ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable(onClick = onEditContext)
-                    .padding(vertical = 4.dp),
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                     Text(
                         text = stringResource(R.string.label_agent_context),
                         style = MaterialTheme.typography.bodyMedium,
@@ -1455,31 +1667,35 @@ private fun ControlsSheet(
                 )
             }
         }
-        }
+    }
+}
 
-        item(key = "updates") {
+@Composable
+private fun SystemTabContent(
+    state: LinuxState,
+    initiallyExpandPairing: Boolean,
+    viewModel: LinuxViewModel,
+) {
+    val colors = MaterialTheme.colorScheme
+    var tokenInput by remember { mutableStateOf("") }
+    var pairingExpanded by rememberSaveable(initiallyExpandPairing) {
+        mutableStateOf(initiallyExpandPairing || !state.paired)
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         SectionCard(title = stringResource(R.string.label_updates)) {
             val daemonVersion = state.status.version.ifBlank { "—" }
             ReadoutRow(
                 stringResource(R.string.label_versions),
                 stringResource(R.string.value_versions, BuildConfig.VERSION_NAME, daemonVersion),
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Text(
-                    text = stringResource(R.string.label_include_prereleases),
-                    style = MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier.weight(1f),
-                )
-                Switch(
-                    checked = state.update.includePrereleases,
-                    enabled = !state.update.checking && !state.update.downloading && !state.update.updatingDaemon,
-                    onCheckedChange = { viewModel.toggleIncludePrereleases() },
-                )
-            }
+            SwitchSettingRow(
+                title = stringResource(R.string.label_include_prereleases),
+                subtitle = null,
+                checked = state.update.includePrereleases,
+                enabled = !state.update.checking && !state.update.downloading && !state.update.updatingDaemon,
+                onCheckedChange = { viewModel.toggleIncludePrereleases() },
+            )
             val latest = state.update.latestRelease
             val canSelfUpdateDaemon = latest != null &&
                 state.update.daemonUpdateAvailable &&
@@ -1492,7 +1708,9 @@ private fun ControlsSheet(
                 Button(
                     onClick = viewModel::downloadAndInstallUpdate,
                     enabled = !state.update.downloading && !state.update.checking && !state.update.updatingDaemon,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = ACTION_HEIGHT),
+                    shape = INNER_CONTROL_SHAPE,
+                    modifier = Modifier.fillMaxWidth().height(CONTROLS_ACTION_HEIGHT),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
                 ) {
                     Text(
                         text = if (state.update.downloading) {
@@ -1500,14 +1718,22 @@ private fun ControlsSheet(
                         } else {
                             stringResource(R.string.action_install_update, latest.tag)
                         },
+                        style = MaterialTheme.typography.labelLarge,
                         maxLines = 1,
                     )
                 }
             } else {
-                FilledTonalButton(
+                OutlinedButton(
                     onClick = viewModel::checkForUpdates,
                     enabled = !state.update.checking && !state.update.downloading && !state.update.updatingDaemon,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = ACTION_HEIGHT),
+                    shape = INNER_CONTROL_SHAPE,
+                    border = BorderStroke(1.dp, colors.outlineVariant),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = colors.surfaceContainerHigh,
+                        contentColor = colors.onSurface,
+                    ),
+                    modifier = Modifier.fillMaxWidth().height(CONTROLS_ACTION_HEIGHT),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
                 ) {
                     Text(
                         text = if (state.update.checking) {
@@ -1515,8 +1741,65 @@ private fun ControlsSheet(
                         } else {
                             stringResource(R.string.action_check_updates)
                         },
+                        style = MaterialTheme.typography.labelLarge,
                         maxLines = 1,
                     )
+                }
+            }
+            if (state.update.downloading || state.update.updatingDaemon) {
+                val dlBytes = state.update.downloadBytes
+                val dlTotal = state.update.downloadTotalBytes
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (dlTotal > 0L) {
+                        val fraction = (dlBytes.toFloat() / dlTotal.toFloat()).coerceIn(0f, 1f)
+                        val pct = (fraction * 100f).roundToInt()
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "${formatBytes(dlBytes)} / ${formatBytes(dlTotal)}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                            )
+                            Text(
+                                text = "$pct%",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.primary,
+                                maxLines = 1,
+                            )
+                        }
+                        LinearProgressIndicator(
+                            progress = { fraction },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(CircleShape),
+                            color = colors.primary,
+                            trackColor = colors.surfaceContainerHighest,
+                            gapSize = 0.dp,
+                            drawStopIndicator = {},
+                        )
+                    } else {
+                        if (dlBytes > 0L) {
+                            Text(
+                                text = formatBytes(dlBytes),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.onSurfaceVariant,
+                                maxLines = 1,
+                            )
+                        }
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(CircleShape),
+                            color = colors.primary,
+                            trackColor = colors.surfaceContainerHighest,
+                        )
+                    }
                 }
             }
             if (canSelfUpdateDaemon) {
@@ -1524,7 +1807,9 @@ private fun ControlsSheet(
                     onClick = viewModel::updateDaemon,
                     enabled = !state.update.updatingDaemon && !state.update.downloading &&
                         !state.update.checking && !state.busy,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = ACTION_HEIGHT),
+                    shape = INNER_CONTROL_SHAPE,
+                    modifier = Modifier.fillMaxWidth().height(CONTROLS_ACTION_HEIGHT),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
                 ) {
                     Text(
                         text = if (state.update.updatingDaemon) {
@@ -1532,6 +1817,7 @@ private fun ControlsSheet(
                         } else {
                             stringResource(R.string.action_update_daemon, latest.tag)
                         },
+                        style = MaterialTheme.typography.labelLarge,
                         maxLines = 1,
                     )
                 }
@@ -1560,72 +1846,186 @@ private fun ControlsSheet(
                 )
             }
         }
-        }
 
-        item(key = "advanced") {
-        ExpandableSection(
-            title = stringResource(R.string.label_advanced),
-            subtitle = if (state.mode == DaemonMode.UNIX) {
+        SectionCard(title = stringResource(R.string.label_connection)) {
+            val modeText = if (state.mode == DaemonMode.UNIX) {
                 stringResource(R.string.mode_unix, state.endpoint)
             } else {
                 stringResource(R.string.mode_loopback, state.endpoint)
-            },
-            initiallyExpanded = initiallyExpandAdvanced,
-        ) {
-            if (state.status.pid > 0) {
-                ReadoutRow(stringResource(R.string.label_pid), state.status.pid.toString())
             }
+            ReadoutRow(
+                stringResource(R.string.label_mode),
+                if (state.status.pid > 0) "$modeText · #${state.status.pid}" else modeText,
+            )
             if (state.status.fsckStatus.isNotBlank() && state.status.fsckStatus != "none") {
                 ReadoutRow(stringResource(R.string.label_fsck), state.status.fsckStatus)
                 if (state.status.fsckMessage.isNotBlank()) {
                     Text(
                         text = state.status.fsckMessage,
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontFamily = FontFamily.Monospace,
-                        ),
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                         color = colors.onSurfaceVariant,
-                        maxLines = 3,
+                        maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
-            ReadoutRow(
-                stringResource(R.string.label_mode),
-                if (state.mode == DaemonMode.UNIX) {
-                    stringResource(R.string.mode_unix, state.endpoint)
-                } else {
-                    stringResource(R.string.mode_loopback, state.endpoint)
-                },
+
+            HorizontalDivider(
+                thickness = 1.dp,
+                color = colors.outlineVariant.copy(alpha = 0.7f),
+                modifier = Modifier.padding(vertical = 1.dp),
             )
-            OutlinedTextField(
-                value = tokenInput,
-                onValueChange = { tokenInput = it.trim() },
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text(text = stringResource(R.string.hint_token)) },
-                singleLine = true,
-                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                Button(
-                    onClick = {
-                        viewModel.pair(tokenInput)
-                        tokenInput = ""
-                    },
-                    enabled = viewModel.isTokenShaped(tokenInput),
-                    modifier = Modifier.weight(1f).heightIn(min = ACTION_HEIGHT),
-                ) {
-                    Text(text = stringResource(R.string.action_verify), maxLines = 1)
-                }
-                OutlinedButton(
-                    onClick = viewModel::forgetToken,
-                    enabled = state.paired,
-                    modifier = Modifier.weight(1f).heightIn(min = ACTION_HEIGHT),
-                ) {
-                    Text(text = stringResource(R.string.action_forget), maxLines = 1)
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { pairingExpanded = !pairingExpanded }
+                    .padding(vertical = 3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(R.string.label_pairing),
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = stringResource(if (pairingExpanded) R.string.action_hide else R.string.action_show),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = colors.primary,
+                )
+            }
+
+            AnimatedVisibility(visible = pairingExpanded) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = tokenInput,
+                        onValueChange = { tokenInput = it.trim() },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text(text = stringResource(R.string.hint_token)) },
+                        singleLine = true,
+                        shape = INNER_CONTROL_SHAPE,
+                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        Button(
+                            onClick = {
+                                viewModel.pair(tokenInput)
+                                tokenInput = ""
+                            },
+                            enabled = viewModel.isTokenShaped(tokenInput),
+                            shape = INNER_CONTROL_SHAPE,
+                            modifier = Modifier.weight(1f).height(CONTROLS_ACTION_HEIGHT),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.action_verify),
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = viewModel::forgetToken,
+                            enabled = state.paired,
+                            shape = INNER_CONTROL_SHAPE,
+                            border = BorderStroke(1.dp, colors.outlineVariant),
+                            modifier = Modifier.weight(1f).height(CONTROLS_ACTION_HEIGHT),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.action_forget),
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                            )
+                        }
+                    }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SwitchSettingRow(
+    title: String,
+    subtitle: String?,
+    checked: Boolean,
+    enabled: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    subtitleColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = if (subtitle != null) 44.dp else 36.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .toggleable(
+                value = checked,
+                enabled = enabled,
+                role = Role.Switch,
+                onValueChange = onCheckedChange,
+            )
+            .padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                color = if (enabled) {
+                    MaterialTheme.colorScheme.onSurface
+                } else {
+                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f)
+                },
+            )
+            if (subtitle != null) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = subtitleColor,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
+        Switch(
+            checked = checked,
+            enabled = enabled,
+            onCheckedChange = null,
+            modifier = Modifier.scale(0.84f),
+        )
+    }
+}
+
+@Composable
+private fun FsckChip(fsckStatus: String) {
+    val colors = MaterialTheme.colorScheme
+    val spec = when (fsckStatus) {
+        "clean" -> Triple(R.string.chip_fsck_clean, colors.surfaceContainerHigh, colors.onSurfaceVariant)
+        "repaired" -> Triple(R.string.chip_fsck_repaired, colors.tertiaryContainer, colors.onTertiaryContainer)
+        "failed" -> Triple(R.string.chip_fsck_failed, colors.errorContainer, colors.onErrorContainer)
+        else -> return
+    }
+    val borderColor = when (fsckStatus) {
+        "repaired" -> colors.tertiary.copy(alpha = 0.40f)
+        "failed" -> colors.error.copy(alpha = 0.40f)
+        else -> colors.outlineVariant
+    }
+    Surface(
+        shape = CircleShape,
+        color = spec.second,
+        contentColor = spec.third,
+        border = BorderStroke(1.dp, borderColor),
+    ) {
+        Text(
+            text = stringResource(spec.first),
+            style = MaterialTheme.typography.labelSmall,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+        )
     }
 }
 
@@ -1633,80 +2033,35 @@ private fun ControlsSheet(
 private fun SectionCard(
     title: String,
     modifier: Modifier = Modifier,
+    trailing: (@Composable () -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
+    val colors = MaterialTheme.colorScheme
     Card(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        shape = CARD_SHAPE,
+        border = BorderStroke(1.dp, colors.outlineVariant),
+        colors = CardDefaults.cardColors(containerColor = colors.surfaceContainerLow),
     ) {
         Column(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            content()
-        }
-    }
-}
-
-@Composable
-private fun ExpandableSection(
-    title: String,
-    subtitle: String,
-    initiallyExpanded: Boolean,
-    content: @Composable ColumnScope.() -> Unit,
-) {
-    var expanded by rememberSaveable(title) { mutableStateOf(initiallyExpanded) }
-    val colors = MaterialTheme.colorScheme
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = colors.surfaceContainer),
-    ) {
-        Column {
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { expanded = !expanded }
-                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                    Text(text = title, style = MaterialTheme.typography.titleSmall)
-                    if (!expanded) {
-                        Text(
-                            text = subtitle,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
                 Text(
-                    text = if (expanded) {
-                        stringResource(R.string.action_hide)
-                    } else {
-                        stringResource(R.string.action_show)
-                    },
-                    style = MaterialTheme.typography.labelLarge,
-                    color = colors.primary,
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = colors.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
                 )
+                trailing?.invoke()
             }
-            AnimatedVisibility(visible = expanded) {
-                Column(
-                    modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    HorizontalDivider(thickness = 1.dp, color = colors.outlineVariant)
-                    content()
-                }
-            }
+            content()
         }
     }
 }
@@ -1988,9 +2343,13 @@ private val STEPPER_BUTTON_SIZE = 34.dp
 private val ACTION_HEIGHT = 44.dp
 private val CONTEXT_DIALOG_MAX_HEIGHT = 260.dp
 private const val FEEDBACK_MS = 2600L
-private const val SHEET_SLIDE_IN_MS = 180
-private const val SHEET_SLIDE_OUT_MS = 150
-private const val SHEET_FADE_IN_MS = 150
-private const val SHEET_FADE_OUT_MS = 130
-private const val SHEET_REFRESH_DELAY_MS = 220L
+private val CONTROLS_TOP_BAR_HEIGHT = 42.dp
+private val CONTROLS_ACTION_HEIGHT = 36.dp
+private val COMPACT_ACTION_HEIGHT = 32.dp
+private val CONTROLS_MAX_WIDTH = 560.dp
+private val CARD_SHAPE = RoundedCornerShape(16.dp)
+private val INNER_CONTROL_SHAPE = RoundedCornerShape(11.dp)
+private const val CONTROLS_ENTER_MS = 150
+private const val CONTROLS_EXIT_MS = 120
+private const val CONTROLS_REFRESH_DELAY_MS = 180L
 private const val CLIPBOARD_LABEL = "terminal"

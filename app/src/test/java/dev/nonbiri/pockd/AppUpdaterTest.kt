@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 package dev.nonbiri.pockd
 
+import java.io.File
+import java.security.MessageDigest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -188,5 +190,28 @@ class AppUpdaterTest {
         assertTrue(buffer.lineAt(0).trimmedText().contains("AFTER"))
         parser.feed("\u001b]0;win\u001b\u001b\\DONE")
         assertTrue(buffer.lineAt(0).trimmedText().contains("DONE"))
+    }
+
+    @Test
+    fun verifiesCachedUpdateFileAgainstExpectedSha256() {
+        val tmp = File.createTempFile("pockd-cache-test-", ".apk")
+        try {
+            val payload = "verified-apk-payload".toByteArray()
+            tmp.writeBytes(payload)
+            val expected = MessageDigest.getInstance("SHA-256")
+                .digest(payload)
+                .joinToString("") { "%02x".format(it) }
+
+            assertTrue(AppUpdater.cachedFileMatchesSha256(tmp, expected, 1024L))
+            assertTrue(AppUpdater.cachedFileMatchesSha256(tmp, expected.uppercase(), 1024L))
+            assertFalse(AppUpdater.cachedFileMatchesSha256(tmp, "0".repeat(64), 1024L))
+            assertFalse(AppUpdater.cachedFileMatchesSha256(tmp, expected, 4L))
+
+            tmp.writeBytes(ByteArray(0))
+            assertFalse(AppUpdater.cachedFileMatchesSha256(tmp, expected, 1024L))
+        } finally {
+            tmp.delete()
+        }
+        assertFalse(AppUpdater.cachedFileMatchesSha256(tmp, "0".repeat(64), 1024L))
     }
 }
