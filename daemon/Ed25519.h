@@ -81,7 +81,7 @@ class Sha512 {
   }
 
  private:
-  static std::uint64_t rotateRight(std::uint64_t value, unsigned int count) {
+  [[nodiscard]] static std::uint64_t rotateRight(std::uint64_t value, unsigned int count) {
     return (value >> count) | (value << (64u - count));
   }
 
@@ -180,7 +180,7 @@ inline void sha512Raw(std::string_view data, unsigned char out[kSha512DigestSize
   hash.finish(out);
 }
 
-inline std::string sha512Hex(std::string_view data) {
+[[nodiscard]] inline std::string sha512Hex(std::string_view data) {
   static const char kDigits[] = "0123456789abcdef";
   unsigned char digest[kSha512DigestSize] = {0};
   sha512Raw(data, digest);
@@ -235,11 +235,11 @@ struct Point {
   Fe t;
 };
 
-inline Fe feZero() { return Fe{{0, 0, 0, 0, 0}}; }
+[[nodiscard]] inline Fe feZero() { return Fe{{0, 0, 0, 0, 0}}; }
 
-inline Fe feOne() { return Fe{{1, 0, 0, 0, 0}}; }
+[[nodiscard]] inline Fe feOne() { return Fe{{1, 0, 0, 0, 0}}; }
 
-inline Fe feFromUint64(std::uint64_t value) {
+[[nodiscard]] inline Fe feFromUint64(std::uint64_t value) {
   return Fe{{value & kLimbMask, value >> 51, 0, 0, 0}};
 }
 
@@ -253,7 +253,7 @@ inline void feCarry(Fe& value) {
   value.limb[0] += carry * 19;
 }
 
-inline Fe feAdd(const Fe& left, const Fe& right) {
+[[nodiscard]] inline Fe feAdd(const Fe& left, const Fe& right) {
   Fe out = feZero();
   for (std::size_t index = 0; index < 5; ++index) {
     out.limb[index] = left.limb[index] + right.limb[index];
@@ -262,7 +262,7 @@ inline Fe feAdd(const Fe& left, const Fe& right) {
   return out;
 }
 
-inline Fe feSub(const Fe& left, const Fe& right) {
+[[nodiscard]] inline Fe feSub(const Fe& left, const Fe& right) {
   Fe out = feZero();
   out.limb[0] = left.limb[0] + kEightTimesPrimeLimb0 - right.limb[0];
   for (std::size_t index = 1; index < 5; ++index) {
@@ -272,7 +272,7 @@ inline Fe feSub(const Fe& left, const Fe& right) {
   return out;
 }
 
-inline Fe feMul(const Fe& left, const Fe& right) {
+[[nodiscard]] inline Fe feMul(const Fe& left, const Fe& right) {
   using Wide = unsigned __int128;
   const std::uint64_t scaled1 = 19ull * right.limb[1];
   const std::uint64_t scaled2 = 19ull * right.limb[2];
@@ -321,9 +321,9 @@ inline Fe feMul(const Fe& left, const Fe& right) {
   return out;
 }
 
-inline Fe feSquare(const Fe& value) { return feMul(value, value); }
+[[nodiscard]] inline Fe feSquare(const Fe& value) { return feMul(value, value); }
 
-inline Fe feNegate(const Fe& value) { return feSub(feZero(), value); }
+[[nodiscard]] inline Fe feNegate(const Fe& value) { return feSub(feZero(), value); }
 
 inline void feToBytes(unsigned char out[32], const Fe& value) {
   Fe reduced = value;
@@ -352,7 +352,7 @@ inline void feToBytes(unsigned char out[32], const Fe& value) {
   }
 }
 
-inline Fe feFromBytes(const unsigned char encoded[32]) {
+[[nodiscard]] inline Fe feFromBytes(const unsigned char encoded[32]) {
   std::uint64_t words[4] = {0, 0, 0, 0};
   for (std::size_t word = 0; word < 4; ++word) {
     for (std::size_t byte = 0; byte < 8; ++byte) {
@@ -369,7 +369,7 @@ inline Fe feFromBytes(const unsigned char encoded[32]) {
   return out;
 }
 
-inline bool feIsZero(const Fe& value) {
+[[nodiscard]] inline bool feIsZero(const Fe& value) {
   unsigned char encoded[32] = {0};
   feToBytes(encoded, value);
   unsigned int folded = 0;
@@ -379,15 +379,16 @@ inline bool feIsZero(const Fe& value) {
   return folded == 0;
 }
 
-inline bool feEquals(const Fe& left, const Fe& right) { return feIsZero(feSub(left, right)); }
+[[nodiscard]] inline bool feEquals(const Fe& left,
+                                   const Fe& right) { return feIsZero(feSub(left, right)); }
 
-inline bool feIsOdd(const Fe& value) {
+[[nodiscard]] inline bool feIsOdd(const Fe& value) {
   unsigned char encoded[32] = {0};
   feToBytes(encoded, value);
   return (encoded[0] & 1u) != 0u;
 }
 
-inline Fe fePow(const Fe& base, const unsigned char exponent[32]) {
+[[nodiscard]] inline Fe fePow(const Fe& base, const unsigned char exponent[32]) {
   Fe result = feOne();
   for (int bit = 255; bit >= 0; --bit) {
     result = feSquare(result);
@@ -398,22 +399,22 @@ inline Fe fePow(const Fe& base, const unsigned char exponent[32]) {
   return result;
 }
 
-inline Fe feInvert(const Fe& value) { return fePow(value, kInverseExponent); }
+[[nodiscard]] inline Fe feInvert(const Fe& value) { return fePow(value, kInverseExponent); }
 
-inline const Fe& curveD() {
+[[nodiscard]] inline const Fe& curveD() {
   static const Fe value =
       feNegate(feMul(feFromUint64(121665), feInvert(feFromUint64(121666))));
   return value;
 }
 
-inline const Fe& squareRootOfMinusOne() {
+[[nodiscard]] inline const Fe& squareRootOfMinusOne() {
   static const Fe value = fePow(feFromUint64(2), kSquareRootOfMinusOneExponent);
   return value;
 }
 
-inline Point pointIdentity() { return Point{feZero(), feOne(), feOne(), feZero()}; }
+[[nodiscard]] inline Point pointIdentity() { return Point{feZero(), feOne(), feOne(), feZero()}; }
 
-inline Point pointAdd(const Point& left, const Point& right) {
+[[nodiscard]] inline Point pointAdd(const Point& left, const Point& right) {
   const Fe productX = feMul(left.x, right.x);
   const Fe productY = feMul(left.y, right.y);
   const Fe scaledT = feMul(curveD(), feMul(left.t, right.t));
@@ -427,7 +428,7 @@ inline Point pointAdd(const Point& left, const Point& right) {
                feMul(crossSum, diagonal)};
 }
 
-inline Point pointScalarMult(const unsigned char scalar[32], const Point& base) {
+[[nodiscard]] inline Point pointScalarMult(const unsigned char scalar[32], const Point& base) {
   Point result = pointIdentity();
   for (int bit = 255; bit >= 0; --bit) {
     result = pointAdd(result, result);
@@ -446,18 +447,18 @@ inline void pointEncode(unsigned char out[32], const Point& point) {
   out[31] = static_cast<unsigned char>(out[31] | (feIsOdd(affineX) ? 0x80u : 0x00u));
 }
 
-inline bool pointIsIdentity(const Point& point) {
+[[nodiscard]] inline bool pointIsIdentity(const Point& point) {
   return feIsZero(point.x) && feEquals(point.y, point.z);
 }
 
-inline bool pointIsSmallOrder(const Point& point) {
+[[nodiscard]] inline bool pointIsSmallOrder(const Point& point) {
   Point multiple = pointAdd(point, point);
   multiple = pointAdd(multiple, multiple);
   multiple = pointAdd(multiple, multiple);
   return pointIsIdentity(multiple);
 }
 
-inline bool pointDecode(Point& out, const unsigned char encoded[32]) {
+[[nodiscard]] inline bool pointDecode(Point& out, const unsigned char encoded[32]) {
   const Fe affineY = feFromBytes(encoded);
   unsigned char canonical[32] = {0};
   feToBytes(canonical, affineY);
@@ -495,17 +496,19 @@ inline bool pointDecode(Point& out, const unsigned char encoded[32]) {
   return true;
 }
 
-inline const Point& basePoint() {
+[[nodiscard]] inline const Point& basePoint() {
   static const Point value = []() {
     Point decoded = pointIdentity();
-    pointDecode(decoded, kBasePointEncoded);
+    if (!pointDecode(decoded, kBasePointEncoded)) {
+      return pointIdentity();
+    }
     return decoded;
   }();
   return value;
 }
 
-inline int compareLittleEndian(const unsigned char* left, const unsigned char* right,
-                               std::size_t length) {
+[[nodiscard]] inline int compareLittleEndian(const unsigned char* left, const unsigned char* right,
+                                             std::size_t length) {
   for (std::size_t index = length; index > 0; --index) {
     if (left[index - 1] != right[index - 1]) {
       return left[index - 1] < right[index - 1] ? -1 : 1;
@@ -514,7 +517,7 @@ inline int compareLittleEndian(const unsigned char* left, const unsigned char* r
   return 0;
 }
 
-inline bool scalarIsCanonical(const unsigned char scalar[32]) {
+[[nodiscard]] inline bool scalarIsCanonical(const unsigned char scalar[32]) {
   return compareLittleEndian(scalar, kGroupOrder, 32) < 0;
 }
 
@@ -552,14 +555,15 @@ inline void reduceDigestModOrder(unsigned char out[32],
 
 }
 
-inline bool ed25519IsAcceptablePublicKey(const unsigned char publicKey[kEd25519PublicKeySize]) {
+[[nodiscard]] inline bool ed25519IsAcceptablePublicKey(
+    const unsigned char publicKey[kEd25519PublicKeySize]) {
   edwards::Point point = edwards::pointIdentity();
   return edwards::pointDecode(point, publicKey) && !edwards::pointIsSmallOrder(point);
 }
 
-inline bool ed25519Verify(const unsigned char publicKey[kEd25519PublicKeySize],
-                          const void* message, std::size_t messageLength,
-                          const unsigned char signature[kEd25519SignatureSize]) {
+[[nodiscard]] inline bool ed25519Verify(const unsigned char publicKey[kEd25519PublicKeySize],
+                                        const void* message, std::size_t messageLength,
+                                        const unsigned char signature[kEd25519SignatureSize]) {
   if (!edwards::scalarIsCanonical(signature + 32)) {
     return false;
   }
@@ -594,9 +598,9 @@ inline bool ed25519Verify(const unsigned char publicKey[kEd25519PublicKeySize],
   return difference == 0u;
 }
 
-inline bool ed25519Verify(const unsigned char publicKey[kEd25519PublicKeySize],
-                          std::string_view message,
-                          const unsigned char signature[kEd25519SignatureSize]) {
+[[nodiscard]] inline bool ed25519Verify(const unsigned char publicKey[kEd25519PublicKeySize],
+                                        std::string_view message,
+                                        const unsigned char signature[kEd25519SignatureSize]) {
   return ed25519Verify(publicKey, message.data(), message.size(), signature);
 }
 

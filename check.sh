@@ -25,7 +25,8 @@ Device-free verification suite for pockd.
 
 Stages:
   1. daemon/build-daemon.sh                 sanitized C++20 suite and NDK arm64 16 KB check
-  2. rootfs/tests                           live bridge and rootfs plan tests
+  2. rootfs/tests, tools/tests              live bridge, rootfs plan, and battery
+                                            benchmark harness tests
   3. gradlew testDebugUnitTest assembleDebug lintDebug
                                             Kotlin unit tests, live Kotlin-to-C++ PTY/bridge
                                             integration test, debug APK, and lint
@@ -145,11 +146,13 @@ fi
 [ -x "$HOST_BINARY" ] || fail "missing host daemon $HOST_BINARY, run without --skip-daemon"
 
 if [ "$SKIP_ROOTFS" -eq 0 ]; then
-  stage "rootfs: live bridge and rootfs plan tests"
+  stage "rootfs and tools: live bridge, rootfs plan, and battery bench harness tests"
   (cd "$SCRIPT_DIR" && python3 -m unittest discover -s "rootfs/tests" -v) ||
     fail "rootfs/tests"
+  (cd "$SCRIPT_DIR" && python3 -m unittest discover -s "tools/tests" -v) ||
+    fail "tools/tests"
 else
-  stage "rootfs: skipped"
+  stage "rootfs and tools: skipped"
 fi
 
 if [ "$SKIP_APP" -eq 0 ]; then
@@ -249,7 +252,9 @@ log "bash -n passed on $SHELL_COUNT shell files"
 
 cat "$SCRIPT_DIR/install.sh" | bash -s -- --help >/dev/null || fail "install.sh pipe --help"
 bash "$SCRIPT_DIR/install.sh" --dry-run --from-release --distro debian >/dev/null || fail "install.sh --dry-run"
-log "install.sh pipe and dry-run smoke tests passed"
+cat "$SCRIPT_DIR/install-handoff.sh" | bash -s -- --help >/dev/null || fail "install-handoff.sh pipe --help"
+bash "$SCRIPT_DIR/install-handoff.sh" --dry-run >/dev/null || fail "install-handoff.sh --dry-run"
+log "install.sh and install-handoff.sh pipe and dry-run smoke tests passed"
 
 PY_CACHE="$(mktemp -d "${TMPDIR:-/tmp}/pockd-pycompile.XXXXXX")"
 PY_COUNT=0

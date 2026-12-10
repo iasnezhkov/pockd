@@ -1,0 +1,1069 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 pockd Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+import argparse
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+import uuid
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import pockd_bridge
+import pockd_handoff as handoff
+import pockd_qr
+
+PAIR_PREFIX = "PKDK1:"
+PAIR_LABEL_MAX = 40
+DEFAULT_MAX_VERSION = 20
+PNG_MAX_VERSION = 40
+EMIT_TYPE = "emit"
+SHOW_QR_EXPIRES = 60
+TAIL_DEFAULT = 400
+TAIL_MAX = 4000
+
+USAGE_EPILOG = """exit codes:
+  0 ok   2 usage   3 bridge transport   4 rejected   5 timeout
+  6 secret scanner refusal   7 verification failure
+"""
+
+
+def report(message):
+    sys.stderr.write("pockd-handoff: %s\n" % message)
+
+
+def emit(message=""):
+    sys.stdout.write(message + "\n")
+
+
+def pair_key_path(home=None):
+    base = os.path.join(home or os.path.expanduser("~"), ".config", "pockd")
+    os.makedirs(base, mode=0o700, exist_ok=True)
+    return os.path.join(base, "handoff.key")
+
+
+def load_pair_store(path):
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return {"keys": {}}
+    try:
+        raw = os.read(descriptor, 65536)
+    finally:
+        os.close(descriptor)
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise handoff.HandoffError("the pairing key store is corrupt, run pair --reset")
+    if not isinstance(document, dict) or not isinstance(document.get("keys"), dict):
+        raise handoff.HandoffError("the pairing key store is corrupt, run pair --reset")
+    return document
+
+
+def save_pair_store(path, document):
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(descriptor, json.dumps(document, separators=(",", ":")).encode("utf-8"))
+    finally:
+        os.close(descriptor)
+    os.chmod(path, 0o600)
+
+
+def pair_keys(path):
+    document = load_pair_store(path)
+    out = {}
+    for label in document["keys"]:
+        entry = document["keys"][label]
+        if isinstance(entry, str) and handoff.HEX_PATTERN.match(entry) and len(entry) == 64:
+            out[label] = bytes.fromhex(entry)
+    return out
+
+
+def active_pair_key(path, label=None):
+    keys = pair_keys(path)
+    if not keys:
+        return None, None
+    if label:
+        if label not in keys:
+            raise handoff.HandoffError("no pairing key labelled %s" % label)
+        return label, keys[label]
+    chosen = sorted(keys)[0]
+    return chosen, keys[chosen]
+
+
+def encode_pair_payload(label, key):
+    raw = label.encode("utf-8")
+    if not raw or len(raw) > PAIR_LABEL_MAX:
+        raise handoff.HandoffError("pairing label must be 1..%d bytes" % PAIR_LABEL_MAX)
+    blob = bytes([handoff.ENVELOPE_VERSION, len(raw)]) + raw + key
+    return PAIR_PREFIX + handoff.base45_encode(blob).upper()
+
+
+def write_private_file(destination, payload):
+    try:
+        os.unlink(destination)
+    except OSError:
+        pass
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    try:
+        descriptor = os.open(destination, flags, 0o600)
+    except OSError as problem:
+        raise handoff.HandoffError("cannot write %s: %s" % (destination, problem.strerror))
+    try:
+        os.write(descriptor, payload)
+    finally:
+        os.close(descriptor)
+
+
+def render_qr(payload, max_version, level, invert, destination=None, scale=8):
+    needed = pockd_qr.required_version(payload, level, pockd_qr.MAX_VERSION)
+    if needed is None:
+        raise handoff.HandoffError(
+            "payload of %d characters does not fit any QR version at error correction %s"
+            % (len(payload), level)
+        )
+    if destination:
+        if needed > PNG_MAX_VERSION:
+            raise handoff.HandoffError("payload needs QR version %d, above the maximum" % needed)
+        code = pockd_qr.encode(payload, level, needed, PNG_MAX_VERSION)
+        write_private_file(destination, pockd_qr.render_png(code, scale))
+        emit("wrote %s (QR v%d, %d modules, mask %d, mode %s)"
+             % (destination, code.version, code.size, code.mask, code.mode))
+        return code
+    columns = shutil.get_terminal_size((80, 24)).columns
+    if os.environ.get("COLUMNS", "").isdigit():
+        columns = int(os.environ["COLUMNS"])
+    if needed > max_version:
+        code_size = needed * 4 + 17
+        raise handoff.HandoffError(
+            "brief needs QR v%d (%d modules, %d columns) but --max-version is %d and the "
+            "terminal has %d; trim the prompt, use --png, or use \"pockd-handoff send\""
+            % (needed, code_size, code_size + pockd_qr.QUIET_ZONE * 2, max_version, columns)
+        )
+    code = pockd_qr.encode(payload, level, needed, max_version)
+    art, width = pockd_qr.render_half_blocks(code, invert=invert)
+    if width > columns:
+        raise handoff.HandoffError(
+            "the QR needs %d terminal columns but this terminal has %d; widen the window, "
+            "use --png, or use \"pockd-handoff send\"" % (width, columns)
+        )
+    emit()
+    emit(art)
+    emit()
+    emit("QR v%d, %d modules, EC %s, mask %d, mode %s, %d columns"
+         % (code.version, code.size, code.level, code.mask, code.mode, width))
+    return code
+
+
+UNPINNED_DIGEST = b"\x00" * 32
+
+
+def open_image_file(path):
+    ok, detail = handoff.open_image_file(path)
+    if not ok:
+        report("saved QR image to %s (%s)" % (path, detail))
+
+
+def present_qr(args, payload, max_version=PNG_MAX_VERSION, identifier=None):
+    opened_path = None
+    if getattr(args, "open", False) and not args.png:
+        if identifier:
+            opened_path = handoff.handoff_path(identifier, ".png")
+        else:
+            fd, opened_path = tempfile.mkstemp(prefix="pockd-qr-", suffix=".png")
+            os.close(fd)
+        render_qr(payload, PNG_MAX_VERSION, args.ec, args.qr_invert, opened_path, args.scale)
+        open_image_file(opened_path)
+        if not args.qr:
+            return opened_path
+    if args.png:
+        render_qr(payload, PNG_MAX_VERSION, args.ec, args.qr_invert, args.png, args.scale)
+        if getattr(args, "open", False):
+            open_image_file(args.png)
+        if not args.qr:
+            return opened_path
+    render_qr(payload, max_version, args.ec, args.qr_invert)
+    return opened_path
+
+
+def record_emit(identifier, mode, payload, title, home=None):
+    document = {"v": handoff.SCHEMA_VERSION, "t": EMIT_TYPE, "mode": mode, "payload": payload,
+                "title": title, "created": int(time.time())}
+    return handoff.write_handoff_file(identifier, ".json",
+                                      json.dumps(document, separators=(",", ":")), home)
+
+
+def load_emit(identifier, home=None):
+    raw = handoff.read_handoff_file(identifier, ".json", home)
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise handoff.HandoffError("handoff record %s is not valid json" % identifier)
+    if not isinstance(document, dict) or document.get("t") != EMIT_TYPE:
+        raise handoff.HandoffError("handoff record %s is not a sender record" % identifier)
+    payload = document.get("payload")
+    if not isinstance(payload, str) or not payload:
+        raise handoff.HandoffError("handoff record %s carries no payload" % identifier)
+    return document
+
+
+def latest_emit(home=None):
+    base = handoff.handoff_dir(home)
+    best = None
+    for name in sorted(os.listdir(base)):
+        if not name.endswith(".json") or len(name) != 21:
+            continue
+        identifier = name[:-5]
+        if not handoff.ID_PATTERN.match(identifier):
+            continue
+        try:
+            document = load_emit(identifier, home)
+        except handoff.HandoffError:
+            continue
+        if best is None or document["created"] >= best[1]["created"]:
+            best = (identifier, document)
+    if best is None:
+        raise handoff.HandoffError("no sender record is stored yet")
+    return best
+
+
+def bridge_show_qr(mode, payload, title, socket_override=None):
+    request = {"cmd": "show_qr", "mode": mode, "payload": payload, "title": title,
+               "expires_sec": SHOW_QR_EXPIRES}
+    code, document = pockd_bridge.run_command(request, socket_override)
+    if code != pockd_bridge.EXIT_OK:
+        return code, 0
+    return pockd_bridge.EXIT_OK, int(document.get("delivered", 0))
+
+
+def allowed_secret_kinds(values):
+    allowed = set(values or ())
+    unknown = sorted(allowed - set(pockd_secrets_names()) - {"secret-file"})
+    if unknown:
+        raise handoff.HandoffError("unknown secret kind %s" % unknown[0])
+    return allowed
+
+
+def pockd_secrets_names():
+    return [rule.name for rule in handoff.pockd_secrets.RULES]
+
+
+def read_prompt(source):
+    if source == "-":
+        return sys.stdin.read()
+    descriptor = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        return os.read(descriptor, handoff.MAX_PROMPT + 1).decode("utf-8", "replace")
+    finally:
+        os.close(descriptor)
+
+
+def resolve_prompt(args):
+    if getattr(args, "prompt", None) and args.prompt_file:
+        raise handoff.HandoffError("pass either --prompt or --prompt-file, not both",
+                                   handoff.EXIT_USAGE)
+    if getattr(args, "prompt", None):
+        return args.prompt
+    if args.prompt_file:
+        return read_prompt(args.prompt_file)
+    return ""
+
+
+def command_brief(args):
+    allowed = allowed_secret_kinds(args.allow_secret)
+    snapshot = handoff.repo_snapshot(args.repo_dir, allow_non_git=True)
+    prompt = resolve_prompt(args)
+    if not prompt.strip():
+        raise handoff.HandoffError(
+            "a handoff brief needs a prompt, pass --prompt or --prompt-file",
+            handoff.EXIT_USAGE,
+        )
+    hint = os.path.relpath(os.path.abspath(args.repo_dir), os.path.dirname(snapshot["top"]))
+    brief = handoff.build_brief(
+        repo=snapshot["repo"],
+        branch=snapshot["branch"],
+        agent=args.agent,
+        prompt=prompt.strip(),
+        commit=snapshot["commit"],
+        url=snapshot["url"],
+        cwd_hint=hint if hint and not hint.startswith("..") else snapshot["repo"],
+        title=args.title or "",
+        done=args.done,
+        next_steps=args.next,
+    )
+    brief, manifest = handoff.gate_brief(brief, allowed, args.redact)
+    if manifest:
+        report("redacted %s" % ", ".join(handoff.pockd_secrets.manifest_lines(manifest)))
+    label, key = active_pair_key(pair_key_path(), args.key_label)
+    payload = handoff.encode_brief(brief, key, text_form=args.text)
+    identifier = handoff.new_handoff_id()
+    record_emit(identifier, "brief", payload, brief.get("title") or brief["repo"])
+    handoff.prune_handoff_dir()
+    explicit_local = bool(args.qr or args.png or getattr(args, "open", False))
+    if args.show:
+        code, delivered = bridge_show_qr("brief", payload, brief.get("title") or brief["repo"],
+                                         args.socket)
+        if code != pockd_bridge.EXIT_OK:
+            return code
+        emit("show_qr delivered to %d listener(s)" % delivered)
+        if args.text:
+            emit(payload)
+        elif explicit_local or delivered == 0:
+            present_qr(args, payload, args.max_version, identifier=identifier)
+    elif args.text:
+        emit(payload)
+    else:
+        present_qr(args, payload, args.max_version, identifier=identifier)
+    emit("handoff %s signed by %s" % (identifier, label or "nobody (unverified sender)"))
+    return handoff.EXIT_OK
+
+
+def build_bundle_members(args, snapshot, allowed):
+    members = {}
+    manifest = {
+        "v": handoff.SCHEMA_VERSION,
+        "t": "bundle",
+        "repo": snapshot["repo"],
+        "branch": snapshot["branch"],
+        "commit": snapshot["commit"],
+        "dirty": snapshot["dirty"],
+        "agent": args.agent,
+        "created": int(time.time()),
+    }
+    prompt = resolve_prompt(args)
+    if not (args.diff or args.staged or args.session or prompt.strip()):
+        raise handoff.HandoffError(
+            "nothing to send: pass --diff, --staged, --session latest, --prompt, or --prompt-file",
+            handoff.EXIT_USAGE,
+        )
+    default_prompt = (
+        "Continue the work described by the attached diff."
+        if (args.diff or args.staged)
+        else "Continue the attached session."
+    )
+    brief = handoff.build_brief(
+        repo=snapshot["repo"],
+        branch=snapshot["branch"],
+        agent=args.agent,
+        prompt=prompt.strip() or default_prompt,
+        commit=snapshot["commit"],
+        url=snapshot["url"],
+        title=args.title or "",
+    )
+    brief, redactions = handoff.gate_brief(brief, allowed, args.redact)
+    if redactions:
+        manifest["redacted"] = handoff.pockd_secrets.manifest_lines(redactions)
+    members["brief.md"] = handoff.brief_markdown(brief).encode("utf-8")
+    if args.diff or args.staged:
+        patch, names = handoff.collect_diff(args.repo_dir, args.staged)
+        if patch.strip():
+            handoff.gate_diff(patch, names, allowed)
+            members["diff/work.patch"] = patch.encode("utf-8")
+            manifest["diff"] = handoff.diffstat(patch)
+            manifest["files"] = names[:BUNDLE_FILE_LIST_MAX]
+    if args.session:
+        transcript = collect_transcript(args, snapshot)
+        if transcript is not None:
+            handoff.gate_diff(transcript["body"].decode("utf-8", "replace"), [], allowed,
+                              "transcript")
+            members["transcript/session.jsonl"] = transcript["body"]
+            manifest["transcript"] = {"records": transcript["records"],
+                                      "session": transcript["session"],
+                                      "cwd": transcript["cwd"]}
+    members["manifest.json"] = json.dumps(manifest, separators=(",", ":"),
+                                          sort_keys=True).encode("utf-8")
+    return members, manifest
+
+
+BUNDLE_FILE_LIST_MAX = 32
+
+
+def collect_transcript(args, snapshot):
+    if args.agent != "claude":
+        report("transcript bundling is currently supported for claude only; skipping for %s"
+               % args.agent)
+        return None
+    requested = os.path.abspath(args.repo_dir)
+    candidates = [requested]
+    if snapshot["top"] != requested:
+        candidates.append(snapshot["top"])
+    project = None
+    source_cwd = snapshot["top"]
+    for path in candidates:
+        found = handoff.find_claude_project_dir(path)
+        if found is not None:
+            project = found
+            source_cwd = path
+            break
+    if project is None:
+        for path in candidates:
+            slug = handoff.compute_claude_slug(path)
+            if os.path.isdir(os.path.join(handoff.claude_projects_dir(), slug)):
+                project = slug
+                source_cwd = path
+                break
+    if project is None:
+        project = handoff.compute_claude_slug(snapshot["top"])
+    directory = os.path.join(handoff.claude_projects_dir(), project)
+    if not os.path.isdir(directory):
+        report("no claude transcript directory for %s" % source_cwd)
+        return None
+    sessions = sorted(
+        (name for name in os.listdir(directory) if name.endswith(".jsonl")),
+        key=lambda name: os.path.getmtime(os.path.join(directory, name)),
+    )
+    if not sessions:
+        report("no claude transcript in %s" % directory)
+        return None
+    if args.session == "latest":
+        chosen = sessions[-1]
+    else:
+        chosen = args.session + ".jsonl"
+        if chosen not in sessions:
+            raise handoff.HandoffError("no transcript %s in %s" % (chosen, directory))
+    with open(os.path.join(directory, chosen), "r", encoding="utf-8", errors="replace") as handle:
+        lines = handle.read().splitlines()
+    tail = max(1, min(args.tail, TAIL_MAX))
+    sliced = handoff.trim_transcript_lines(lines, tail)
+    body = "\n".join(sliced) + "\n"
+    return {"body": body.encode("utf-8"), "records": len(sliced),
+            "session": chosen[:-6], "cwd": source_cwd}
+
+
+def command_send(args):
+    allowed = allowed_secret_kinds(args.allow_secret)
+    snapshot = handoff.repo_snapshot(args.repo_dir, allow_non_git=not (args.diff or args.staged))
+    members, manifest = build_bundle_members(args, snapshot, allowed)
+    tar_bytes = handoff.pack_bundle(members)
+    label, key = active_pair_key(pair_key_path(), args.key_label)
+    sealed = handoff.seal_bundle(tar_bytes, key, args.ttl)
+    bind_ip = handoff.resolve_bind_address(args.bind)
+    state = {"opened_path": None}
+
+    def announce(port):
+        pointer = handoff.build_pointer("get", bind_ip, port, sealed["key"], sealed["nonce"],
+                                        sealed["digest"], sealed["size"], sealed["expires_at"],
+                                        key)
+        state["pointer"] = pointer
+        identifier = handoff.new_handoff_id()
+        record_emit(identifier, "bundle", pointer, snapshot["repo"])
+        emit("serving %d bytes on %s:%d for %d seconds (signed by %s)"
+             % (sealed["size"], bind_ip, port, args.ttl, label or "nobody"))
+        explicit_local = bool(args.qr or args.png or getattr(args, "open", False))
+        if args.show:
+            code, delivered = bridge_show_qr("bundle", pointer, snapshot["repo"], args.socket)
+            if code == pockd_bridge.EXIT_OK:
+                emit("show_qr delivered to %d listener(s)" % delivered)
+            if explicit_local or code != pockd_bridge.EXIT_OK or delivered == 0:
+                state["opened_path"] = present_qr(args, pointer)
+        else:
+            state["opened_path"] = present_qr(args, pointer)
+
+    try:
+        delivered = handoff.serve_bundle_once(sealed["blob"], sealed["path_token"], bind_ip,
+                                              args.port, args.ttl, announce)
+    finally:
+        if state["opened_path"]:
+            try:
+                os.unlink(state["opened_path"])
+            except OSError:
+                pass
+    emit("diffstat %s" % json.dumps(manifest.get("diff", {}), separators=(",", ":")))
+    if not delivered:
+        report("nobody fetched the bundle before the %d second deadline" % args.ttl)
+        return handoff.EXIT_TIMEOUT
+    emit("bundle delivered once, the sender has burned the url")
+    return handoff.EXIT_OK
+
+
+def command_recv(args):
+    key = handoff.secrets.token_bytes(handoff.KEY_SIZE)
+    nonce = handoff.secrets.token_bytes(handoff.NONCE_SIZE)
+    bind_ip = handoff.resolve_bind_address(args.bind)
+    label, pair = active_pair_key(pair_key_path(), args.key_label)
+    kid_hex = handoff.derive_kid(pair).hex() if pair else None
+    expires_at = int(time.time()) + args.ttl
+
+    state = {"opened_path": None}
+
+    def announce(port):
+        pointer = handoff.build_pointer("put", bind_ip, port, key, nonce, UNPINNED_DIGEST,
+                                        handoff.BUNDLE_SERVED_MAX, expires_at, pair)
+        emit("listening on %s:%d for %d seconds (signed by %s)"
+             % (bind_ip, port, args.ttl, label or "nobody"))
+        state["opened_path"] = present_qr(args, pointer)
+
+    try:
+        tar_bytes = handoff.receive_bundle_once(key, nonce, expires_at, kid_hex, bind_ip, args.port,
+                                                args.ttl, announce)
+    finally:
+        if state["opened_path"]:
+            try:
+                os.unlink(state["opened_path"])
+            except OSError:
+                pass
+    if tar_bytes is None:
+        report("nobody uploaded a bundle before the %d second deadline" % args.ttl)
+        return handoff.EXIT_TIMEOUT
+    target = os.path.abspath(args.into)
+    os.makedirs(target, mode=0o700, exist_ok=True)
+    written = handoff.unpack_bundle(tar_bytes, target)
+    emit("received %d members into %s" % (len(written), target))
+    for name in written:
+        emit("  %s" % name)
+    return handoff.EXIT_OK
+
+
+def command_apply(args):
+    identifier = handoff.validate_handoff_id(args.identifier)
+    compressed = handoff.read_handoff_file(identifier, ".pkdz")
+    tar_bytes = handoff.inflate_raw(compressed, handoff.BUNDLE_TAR_MAX)
+    entries = handoff.index_bundle(tar_bytes)
+    raw_manifest = handoff.read_bundle_member(tar_bytes, "manifest.json") or b"{}"
+    try:
+        manifest = json.loads(raw_manifest.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise handoff.HandoffError("bundle manifest is not valid json")
+    if not isinstance(manifest, dict):
+        raise handoff.HandoffError("bundle manifest is not a json object")
+    emit("bundle %s carries %d members" % (identifier, len(entries)))
+    for entry in entries:
+        emit("  %s (%d bytes)" % (entry["name"], entry["size"]))
+    brief_text = (handoff.read_bundle_member(tar_bytes, "brief.md") or b"").decode(
+        "utf-8", "replace")
+    patch = handoff.read_bundle_member(tar_bytes, "diff/work.patch")
+    notes = handoff.sanitize_for_display(brief_text)
+    repo_dir = handoff.resolve_repo_directory(
+        args.repo_dir,
+        str(manifest.get("repo", "")),
+        require_git=(patch is not None),
+    )
+    emit("target repository %s" % repo_dir)
+    transcript = handoff.read_bundle_member(tar_bytes, "transcript/session.jsonl")
+    prepared_transcript = None
+    if transcript is not None and not args.no_transcript:
+        prepared_transcript = prepare_transcript_import(args, manifest, transcript, repo_dir)
+    if patch is not None:
+        snapshot = handoff.repo_snapshot(repo_dir)
+        base = manifest.get("commit") or ""
+        if base:
+            code, _ = handoff.git_output(["cat-file", "-e", base + "^{commit}"], repo_dir,
+                                         allow_failure=True)
+            if code != 0:
+                raise handoff.VerifyError(
+                    "the diff was taken at %s which is not present locally; run "
+                    "\"git fetch --all\" in %s and apply again" % (base[:12], repo_dir)
+                )
+        if snapshot["dirty"]:
+            if not args.stash:
+                raise handoff.HandoffError(
+                    "%s has uncommitted changes; commit them or pass --stash" % repo_dir
+                )
+            _, stashed = handoff.git_output(["stash", "push", "-u", "-m",
+                                             "pockd-handoff " + identifier], repo_dir)
+            emit("stashed the dirty worktree: %s" % stashed.strip())
+        patch_path = handoff.write_handoff_file(identifier, ".patch", patch)
+        check, output = handoff.git_output(
+            ["apply", "--check", "--3way", "--whitespace=nowarn", patch_path], repo_dir,
+            allow_failure=True)
+        if check != 0:
+            raise handoff.VerifyError("git apply --check refused the diff: %s" % output.strip())
+        handoff.git_output(["apply", "--3way", "--whitespace=nowarn", patch_path], repo_dir)
+        os.unlink(patch_path)
+        emit("applied %s" % json.dumps(manifest.get("diff", {}), separators=(",", ":")))
+    resume_uuid = ""
+    if prepared_transcript is not None:
+        resume_uuid, translation_note = write_prepared_transcript(prepared_transcript)
+        notes += translation_note
+    brief_path = handoff.write_handoff_file(identifier, ".md", notes)
+    handoff.prune_handoff_dir()
+    emit("brief written to %s" % brief_path)
+    if args.no_launch:
+        return handoff.EXIT_OK
+    agent = getattr(args, "agent", None) or str(manifest.get("agent", "claude"))
+    if agent not in handoff.AGENTS:
+        agent = "claude"
+    effective_resume = resume_uuid if agent == "claude" else ""
+    return launch(agent, brief_path, "file", "", effective_resume, "", exact_target=repo_dir)
+
+
+def prepare_transcript_import(args, manifest, transcript, repo_dir):
+    details = manifest.get("transcript")
+    if not isinstance(details, dict):
+        return None
+    session = str(details.get("session", ""))
+    if not handoff.SESSION_UUID_PATTERN.match(session):
+        report("the transcript session id is not a plain uuid, skipping the import")
+        return None
+    old_prefix = str(details.get("cwd", ""))
+    if not old_prefix.startswith("/"):
+        report("the transcript has no absolute source path, skipping the import")
+        return None
+    project = args.project_dir or handoff.find_claude_project_dir(repo_dir) or \
+        handoff.compute_claude_slug(repo_dir)
+    directory = os.path.join(handoff.claude_projects_dir(), project)
+    target = os.path.join(directory, session + ".jsonl")
+    forked_session = ""
+    if os.path.exists(target):
+        forked_session = str(uuid.uuid4())
+        session = forked_session
+        target = os.path.join(directory, session + ".jsonl")
+    body, rewritten = handoff.rewrite_transcript(
+        transcript.decode("utf-8", "replace"),
+        old_prefix,
+        repo_dir,
+        new_session_id=forked_session,
+    )
+    return {
+        "directory": directory,
+        "target": target,
+        "session": session,
+        "body": body,
+        "rewritten": rewritten,
+        "old_prefix": old_prefix,
+        "repo_dir": repo_dir,
+    }
+
+
+def write_prepared_transcript(prepared):
+    os.makedirs(prepared["directory"], mode=0o700, exist_ok=True)
+    descriptor = os.open(
+        prepared["target"],
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        0o600,
+    )
+    try:
+        os.write(descriptor, prepared["body"].encode("utf-8"))
+    finally:
+        os.close(descriptor)
+    emit("imported transcript %s into %s (%d records rewritten)"
+         % (prepared["session"], prepared["directory"], prepared["rewritten"]))
+    note = handoff.path_translation_note(
+        prepared["old_prefix"],
+        prepared["repo_dir"],
+        prepared["rewritten"],
+    )
+    return prepared["session"], note
+
+
+def import_transcript(args, manifest, transcript, repo_dir):
+    prepared = prepare_transcript_import(args, manifest, transcript, repo_dir)
+    if prepared is None:
+        return ""
+    _, note = write_prepared_transcript(prepared)
+    return note
+
+
+def command_resume(args):
+    identifier = handoff.validate_handoff_id(args.identifier)
+    brief_path = handoff.handoff_path(identifier, ".md")
+    agent = args.agent
+    prompt_text = ""
+    cwd_hint = ""
+    if not os.path.isfile(brief_path):
+        raw = handoff.read_handoff_file(identifier, ".json")
+        try:
+            document = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            raise handoff.HandoffError("handoff %s is not valid json" % identifier)
+        brief = handoff.parse_brief(document)
+        agent = agent or brief["agent"]
+        prompt_text = brief["prompt"]
+        cwd_hint = brief.get("cwd_hint", "")
+        handoff.write_handoff_file(identifier, ".md", handoff.brief_markdown(brief))
+    return launch(agent or "claude", brief_path, args.prompt_mode, prompt_text,
+                  args.resume_session, cwd_hint)
+
+
+def launch(agent, brief_path, prompt_mode, prompt_text, resume_session, cwd_hint,
+           exact_target=None):
+    target = exact_target if (exact_target and os.path.isdir(exact_target)) else \
+        handoff.resolve_target_directory(cwd_hint)
+    try:
+        binary, argv = handoff.build_launch_argv(agent, brief_path, prompt_mode, prompt_text,
+                                                 resume_session)
+    except handoff.HandoffError as problem:
+        report(str(problem))
+        emit(brief_path)
+        return handoff.EXIT_OK
+    if binary is None:
+        emit(brief_path)
+        return handoff.EXIT_OK
+    emit("launching %s in %s with the brief at %s" % (agent, target, brief_path))
+    sys.stdout.flush()
+    os.chdir(target)
+    os.execvp(binary, argv)
+    raise handoff.HandoffError("exec of %s failed" % binary, handoff.EXIT_TRANSPORT)
+
+
+def command_show(args):
+    if args.last:
+        identifier, document = latest_emit()
+    else:
+        identifier = handoff.validate_handoff_id(args.identifier or "")
+        document = load_emit(identifier)
+    code, delivered = bridge_show_qr(document["mode"], document["payload"],
+                                     document.get("title") or identifier, args.socket)
+    if code != pockd_bridge.EXIT_OK:
+        return code
+    if delivered == 0:
+        report("no paired app is listening, falling back to terminal rendering")
+        present_qr(args, document["payload"], args.max_version)
+        return handoff.EXIT_OK
+    emit("show_qr delivered to %d listener(s)" % delivered)
+    return handoff.EXIT_OK
+
+
+def command_pair(args):
+    path = pair_key_path()
+    document = load_pair_store(path)
+    if args.reset:
+        save_pair_store(path, {"keys": {}})
+        emit("cleared every pairing key")
+        return handoff.EXIT_OK
+    label = args.label or "laptop"
+    if len(label.encode("utf-8")) > PAIR_LABEL_MAX or not label.strip():
+        raise handoff.HandoffError("pairing label must be 1..%d bytes" % PAIR_LABEL_MAX,
+                                   handoff.EXIT_USAGE)
+    if args.show:
+        keys = pair_keys(path)
+        if label not in keys:
+            raise handoff.HandoffError("no pairing key labelled %s, run pair first" % label)
+        key = keys[label]
+    else:
+        key = handoff.secrets.token_bytes(handoff.KEY_SIZE)
+        document["keys"][label] = key.hex()
+        save_pair_store(path, document)
+        emit("stored a new pairing key for %s in %s" % (label, path))
+    payload = encode_pair_payload(label, key)
+    emit("kid %s" % handoff.derive_kid(key).hex())
+    present_qr(args, payload, args.max_version)
+    report("scan this QR once on the phone, then never display it again")
+    return handoff.EXIT_OK
+
+
+def load_import_payload(args):
+    if args.clipboard:
+        raw = handoff.read_clipboard_text()
+    elif args.payload is None or args.payload == "-":
+        raw = sys.stdin.read()
+    else:
+        raw = args.payload
+    text = raw.strip()
+    if not text:
+        raise handoff.HandoffError("handoff payload is empty", handoff.EXIT_USAGE)
+    return text
+
+
+def confirm_prompt(question, assume_yes):
+    if assume_yes:
+        return True
+    if not sys.stdin.isatty():
+        raise handoff.HandoffError("refusing to apply without confirmation; pass --yes in non-interactive shells",
+                                   handoff.EXIT_REJECTED)
+    sys.stderr.write("%s [y/N] " % question)
+    sys.stderr.flush()
+    answer = sys.stdin.readline().strip().lower()
+    return answer in ("y", "yes")
+
+
+def command_import(args):
+    payload = load_import_payload(args)
+    keys = pair_keys(pair_key_path())
+    if payload.startswith(handoff.POINTER_PREFIX):
+        pointer = handoff.parse_pointer(payload, keys)
+        if pointer["role"] != "get":
+            raise handoff.HandoffError(
+                "this pointer expects an upload (r=put); use \"pockd-handoff push\" instead",
+                handoff.EXIT_USAGE,
+            )
+        sender = pointer["sender"] or "UNVERIFIED SENDER"
+        emit("bundle pointer from %s (%s:%d, %d bytes)"
+             % (sender, pointer["ip"], pointer["port"], pointer["size"]))
+        if not confirm_prompt("Fetch encrypted bundle over local Wi-Fi?", args.yes):
+            return handoff.EXIT_REJECTED
+        blob = handoff.fetch_bundle(pointer)
+        tar_bytes = handoff.open_bundle(blob, pointer)
+        entries = handoff.index_bundle(tar_bytes)
+        emit("verified %d bundle member(s):" % len(entries))
+        for entry in entries:
+            emit("  %s (%d bytes)" % (entry["name"], entry["size"]))
+        if not confirm_prompt("Apply bundle to %s?" % os.path.abspath(args.repo_dir), args.yes):
+            return handoff.EXIT_REJECTED
+        identifier = handoff.new_handoff_id()
+        handoff.write_handoff_file(identifier, ".pkdz", handoff.deflate_raw(tar_bytes))
+        apply_args = argparse.Namespace(
+            identifier=identifier,
+            repo_dir=args.repo_dir,
+            project_dir=args.project_dir,
+            agent=args.agent,
+            stash=args.stash,
+            no_transcript=args.no_transcript,
+            no_launch=args.no_launch,
+        )
+        return command_apply(apply_args)
+    brief, verified, sender = handoff.decode_brief(payload, keys)
+    emit("sender: %s" % (sender if verified else "UNVERIFIED SENDER"))
+    emit("repo:   %s (%s%s)"
+         % (brief["repo"], brief["branch"],
+            (" @ " + brief["commit"][:12]) if brief.get("commit") else ""))
+    if brief.get("title"):
+        emit("title:  %s" % handoff.sanitize_for_display(brief["title"]))
+    emit("prompt: %s" % handoff.sanitize_for_display(brief["prompt"]))
+    if not confirm_prompt("Save brief and continue?", args.yes):
+        return handoff.EXIT_REJECTED
+    identifier = handoff.new_handoff_id()
+    brief_path = handoff.write_handoff_file(identifier, ".md", handoff.brief_markdown(brief))
+    handoff.prune_handoff_dir()
+    emit("brief written to %s" % brief_path)
+    if args.no_launch:
+        return handoff.EXIT_OK
+    agent = args.agent or brief["agent"]
+    exact_dir = os.path.abspath(args.repo_dir) if args.repo_dir else None
+    return launch(agent, brief_path, "file", "", "", brief.get("cwd_hint", ""),
+                  exact_target=exact_dir)
+
+
+def command_push(args):
+    allowed = allowed_secret_kinds(args.allow_secret)
+    keys = pair_keys(pair_key_path())
+    pointer = handoff.parse_pointer(args.pointer.strip(), keys)
+    if pointer["role"] != "put":
+        raise handoff.HandoffError(
+            "push requires an r=put pointer minted by \"pockd-handoff recv\"",
+            handoff.EXIT_USAGE,
+        )
+    snapshot = handoff.repo_snapshot(args.repo_dir, allow_non_git=not (args.diff or args.staged))
+    members, manifest = build_bundle_members(args, snapshot, allowed)
+    tar_bytes = handoff.pack_bundle(members)
+    blob = handoff.seal_for_upload(tar_bytes, pointer["key"], pointer["nonce"],
+                                   pointer["expires_at"], pointer.get("kid"))
+    handoff.upload_bundle(pointer, blob)
+    emit("uploaded %d bytes to %s:%d (diffstat %s)"
+         % (len(blob), pointer["ip"], pointer["port"],
+            json.dumps(manifest.get("diff", {}), separators=(",", ":"))))
+    return handoff.EXIT_OK
+
+
+SKILL_REL_PATH = os.path.join("skills", "pockd-handoff", "SKILL.md")
+SKILL_DESTINATIONS = (
+    ("claude", (".claude", "skills", "pockd-handoff", "SKILL.md")),
+    ("antigravity", (".gemini", "skills", "pockd-handoff", "SKILL.md")),
+    ("codex", (".codex", "skills", "pockd-handoff", "SKILL.md")),
+)
+
+
+def load_skill_markdown():
+    try:
+        import pockd_handoff_skill
+        return pockd_handoff_skill.SKILL_TEXT
+    except ImportError:
+        pass
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    candidate = os.path.join(repo_root, SKILL_REL_PATH)
+    if os.path.isfile(candidate):
+        with open(candidate, "r", encoding="utf-8") as handle:
+            return handle.read()
+    raise handoff.HandoffError("bundled SKILL.md was not found")
+
+
+def command_install_skill(args):
+    content = load_skill_markdown()
+    if args.print_only:
+        sys.stdout.write(content)
+        return handoff.EXIT_OK
+    home = os.path.expanduser("~")
+    explicit = set()
+    if args.claude:
+        explicit.add("claude")
+    if args.antigravity or args.gemini:
+        explicit.add("antigravity")
+    if args.codex:
+        explicit.add("codex")
+    targets = []
+    for name, parts in SKILL_DESTINATIONS:
+        root_dir = os.path.join(home, parts[0])
+        if args.all or name in explicit or (not explicit and os.path.isdir(root_dir)):
+            targets.append((name, os.path.join(home, *parts)))
+    if not targets:
+        targets = [("claude", os.path.join(home, *SKILL_DESTINATIONS[0][1]))]
+    for name, dest in targets:
+        os.makedirs(os.path.dirname(dest), mode=0o755, exist_ok=True)
+        with open(dest, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        emit("installed pockd-handoff skill for %s -> %s" % (name, dest))
+    return handoff.EXIT_OK
+
+
+def command_gc(args):
+    removed = handoff.prune_handoff_dir()
+    emit("pruned %d stale handoff file(s) from %s" % (len(removed), handoff.handoff_dir()))
+    for name in removed:
+        emit("  %s" % name)
+    return handoff.EXIT_OK
+
+
+def add_qr_options(parser):
+    parser.add_argument("--qr", action="store_true")
+    parser.add_argument("--png")
+    parser.add_argument("--open", action="store_true")
+    parser.add_argument("--scale", type=int, default=8)
+    parser.add_argument("--max-version", type=int, default=DEFAULT_MAX_VERSION)
+    parser.add_argument("--ec", choices=("L", "M"), default="M")
+    parser.add_argument("--qr-invert", action="store_true")
+
+
+def add_secret_options(parser):
+    parser.add_argument("--redact", action="store_true")
+    parser.add_argument("--allow-secret", action="append", default=[])
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="pockd-handoff",
+        description="Offline QR handoff between a laptop and the pockd container.",
+        epilog=USAGE_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    brief = commands.add_parser("brief", help="render a self-contained Mode A brief")
+    brief.add_argument("--repo-dir", default=".")
+    brief.add_argument("--agent", choices=handoff.AGENTS, default="claude")
+    brief.add_argument("--prompt")
+    brief.add_argument("--prompt-file")
+    brief.add_argument("--title")
+    brief.add_argument("--done", action="append", default=[])
+    brief.add_argument("--next", action="append", default=[])
+    brief.add_argument("--text", action="store_true")
+    brief.add_argument("--show", action="store_true")
+    brief.add_argument("--key-label")
+    brief.add_argument("--socket")
+    add_qr_options(brief)
+    add_secret_options(brief)
+    brief.set_defaults(handler=command_brief)
+
+    send = commands.add_parser("send", help="serve a one-shot encrypted Mode B bundle")
+    send.add_argument("--repo-dir", default=".")
+    send.add_argument("--agent", choices=handoff.AGENTS, default="claude")
+    send.add_argument("--prompt")
+    send.add_argument("--prompt-file")
+    send.add_argument("--title")
+    send.add_argument("--session")
+    send.add_argument("--diff", action="store_true")
+    send.add_argument("--staged", action="store_true")
+    send.add_argument("--tail", type=int, default=TAIL_DEFAULT)
+    send.add_argument("--bind", default="auto")
+    send.add_argument("--port", type=int, default=0)
+    send.add_argument("--ttl", type=int, default=handoff.DEFAULT_TTL_SECONDS)
+    send.add_argument("--show", action="store_true")
+    send.add_argument("--key-label")
+    send.add_argument("--socket")
+    add_qr_options(send)
+    add_secret_options(send)
+    send.set_defaults(handler=command_send)
+
+    recv = commands.add_parser("recv", help="accept a one-shot encrypted Mode B upload")
+    recv.add_argument("--into", default=".")
+    recv.add_argument("--bind", default="auto")
+    recv.add_argument("--port", type=int, default=0)
+    recv.add_argument("--ttl", type=int, default=handoff.DEFAULT_TTL_SECONDS)
+    recv.add_argument("--key-label")
+    add_qr_options(recv)
+    recv.set_defaults(handler=command_recv)
+
+    push = commands.add_parser("push", help="upload an encrypted Mode B bundle to a recv pointer")
+    push.add_argument("pointer")
+    push.add_argument("--repo-dir", default=".")
+    push.add_argument("--agent", choices=handoff.AGENTS, default="claude")
+    push.add_argument("--prompt")
+    push.add_argument("--prompt-file")
+    push.add_argument("--title")
+    push.add_argument("--session")
+    push.add_argument("--diff", action="store_true")
+    push.add_argument("--staged", action="store_true")
+    push.add_argument("--tail", type=int, default=TAIL_DEFAULT)
+    add_secret_options(push)
+    push.set_defaults(handler=command_push)
+
+    imp = commands.add_parser("import", help="verify and import a PKD1/PKD1B brief or bundle pointer")
+    imp.add_argument("payload", nargs="?")
+    imp.add_argument("--clipboard", action="store_true")
+    imp.add_argument("--repo-dir", default=".")
+    imp.add_argument("--project-dir")
+    imp.add_argument("--agent", choices=handoff.AGENTS)
+    imp.add_argument("--stash", action="store_true")
+    imp.add_argument("--no-transcript", action="store_true")
+    imp.add_argument("--no-launch", action="store_true")
+    imp.add_argument("--yes", action="store_true")
+    imp.set_defaults(handler=command_import)
+
+    apply_parser = commands.add_parser("apply", help="verify and apply a received bundle")
+    apply_parser.add_argument("identifier")
+    apply_parser.add_argument("--repo-dir", default=".")
+    apply_parser.add_argument("--project-dir")
+    apply_parser.add_argument("--agent", choices=handoff.AGENTS)
+    apply_parser.add_argument("--stash", action="store_true")
+    apply_parser.add_argument("--no-transcript", action="store_true")
+    apply_parser.add_argument("--no-launch", action="store_true")
+    apply_parser.set_defaults(handler=command_apply)
+
+    resume = commands.add_parser("resume", help="launch the agent on a received brief")
+    resume.add_argument("identifier")
+    resume.add_argument("--agent", choices=handoff.AGENTS)
+    resume.add_argument("--prompt-mode", choices=("file", "argv"), default="file")
+    resume.add_argument("--resume-session", default="")
+    resume.set_defaults(handler=command_resume)
+
+    show = commands.add_parser("show", help="beam a stored payload to the phone")
+    show.add_argument("identifier", nargs="?")
+    show.add_argument("--last", action="store_true")
+    show.add_argument("--socket")
+    add_qr_options(show)
+    show.set_defaults(handler=command_show)
+
+    pair = commands.add_parser("pair", help="manage the long term pairing key")
+    pair.add_argument("--show", action="store_true")
+    pair.add_argument("--reset", action="store_true")
+    pair.add_argument("--label")
+    add_qr_options(pair)
+    pair.set_defaults(handler=command_pair)
+
+    skill = commands.add_parser("install-skill", help="install the pockd-handoff skill for desktop AI agents")
+    skill.add_argument("--all", action="store_true")
+    skill.add_argument("--claude", action="store_true")
+    skill.add_argument("--antigravity", action="store_true")
+    skill.add_argument("--gemini", action="store_true")
+    skill.add_argument("--codex", action="store_true")
+    skill.add_argument("--print", dest="print_only", action="store_true")
+    skill.set_defaults(handler=command_install_skill)
+
+    gc_parser = commands.add_parser("gc", help="prune stale handoff files")
+    gc_parser.set_defaults(handler=command_gc)
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    try:
+        handoff.refuse_root()
+        return args.handler(args)
+    except handoff.HandoffError as problem:
+        report(str(problem))
+        return problem.code
+    except BrokenPipeError:
+        return handoff.EXIT_TRANSPORT
+    except OSError as problem:
+        report("%s" % problem)
+        return handoff.EXIT_TRANSPORT
+    except KeyboardInterrupt:
+        report("interrupted")
+        return handoff.EXIT_TRANSPORT
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

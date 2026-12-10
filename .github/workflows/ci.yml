@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "release/*"]
   pull_request:
 
 permissions:
@@ -44,10 +44,17 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m unittest discover -s rootfs/tests -v
-          python3 -m py_compile rootfs/build-rootfs.py rootfs/bin/pockd_bridge.py rootfs/bin/open-url rootfs/bin/notify-android rootfs/bin/ask-android rootfs/bin/keep-awake tools/hygiene-check.py tools/sign-daemon.py web-installer/serve.py
-          bash -n check.sh install.sh daemon/build-daemon.sh rootfs/bin/xdg-open
+          python3 -m unittest discover -s tools/tests -v
+          python3 -m py_compile rootfs/build-rootfs.py rootfs/bin/pockd-kit rootfs/bin/pockd_bridge.py rootfs/bin/pockd_handoff.py rootfs/bin/pockd_qr.py rootfs/bin/pockd_secrets.py rootfs/bin/pockd_aesgcm.py rootfs/bin/pockd-handoff rootfs/bin/open-url rootfs/bin/notify-android rootfs/bin/ask-android rootfs/bin/keep-awake tools/hygiene-check.py tools/sign-daemon.py tools/pockd-handoff.py tools/build-handoff-pyz.py tools/gen-handoff-vectors.py web-installer/serve.py
+          python3 tools/build-handoff-pyz.py --output /tmp/pockd-handoff.pyz
+          /tmp/pockd-handoff.pyz --help >/dev/null
+          /tmp/pockd-handoff.pyz install-skill --print | grep -q "name: pockd-handoff"
+          rm -f /tmp/pockd-handoff.pyz
+          bash -n check.sh install.sh install-handoff.sh daemon/build-daemon.sh rootfs/bin/xdg-open
           cat install.sh | bash -s -- --help >/dev/null
           bash install.sh --dry-run --from-release --distro debian >/dev/null
+          cat install-handoff.sh | bash -s -- --help >/dev/null
+          bash install-handoff.sh --dry-run >/dev/null
           node --test web-installer/tests/*.test.mjs
           python3 tools/hygiene-check.py
 
@@ -65,8 +72,7 @@ jobs:
       - name: Build host daemon for live E2E test
         run: |
           set -euo pipefail
-          mkdir -p daemon/build
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -DPOCKD_ALLOW_TEST_PUBKEY -I daemon -o daemon/build/pockd-host daemon/pockd.cpp
+          CXX=g++ bash daemon/build-daemon.sh --host-only
       - name: Run Android unit tests, lint, and debug APK build
         run: |
           set -euo pipefail

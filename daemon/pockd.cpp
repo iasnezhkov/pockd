@@ -27,24 +27,6 @@ void onTerminationSignal(int signalNumber) {
   errno = savedErrno;
 }
 
-bool isSameOrAncestorPath(const std::string& directory, const std::string& path) {
-  if (directory.empty() || path.empty()) {
-    return false;
-  }
-  std::string base = directory;
-  while (base.size() > 1 && base.back() == '/') {
-    base.pop_back();
-  }
-  if (path == base) {
-    return true;
-  }
-  if (base == "/") {
-    return path.size() > 1 && path.front() == '/';
-  }
-  return path.size() > base.size() && path.compare(0, base.size(), base) == 0 &&
-         path[base.size()] == '/';
-}
-
 void installSignalHandlers() {
   struct sigaction action {};
   action.sa_handler = onTerminationSignal;
@@ -99,6 +81,17 @@ void printUsage() {
       "  --dns <address>           Override Android net.dns lookup, repeatable\n"
       "  --auto-start              Start the container during daemon start-up\n"
       "\n"
+      "USB passthrough options:\n"
+      "  --no-usb                  Refuse USB_LIST, USB_GRANT and USB_REVOKE outright\n"
+      "  --usb-max-grants <n>      Concurrent per-device grants, 1 to 8 (default 8)\n"
+      "  --usb-hard-revoke         Hang up a granted serial port on USB_REVOKE (TIOCVHANGUP)\n"
+      "\n"
+      "Diagnostics options:\n"
+      "  --log-file <path>         Append diagnostics here with bounded rotation\n"
+      "  --log-max-bytes <n>       Rotate above this size (default 1048576, 0 disables,\n"
+      "                            clamped to 65536..16777216)\n"
+      "  --log-keep <n>            Generations to keep (default 1, max 3)\n"
+      "\n"
       "Host test options:\n"
       "  --host-pty                Serve a real pty from the host without mounts or namespaces\n"
       "  --host-shell <path>       Shell used by --host-pty (default /bin/sh)\n"
@@ -106,12 +99,16 @@ void printUsage() {
 #ifdef POCKD_ALLOW_TEST_PUBKEY
       "  --update-pubkey-file <p>  Replace the pinned SELF_UPDATE key with 64 hex from this file\n"
 #endif
+#ifdef POCKD_ALLOW_TEST_USB_ROOT
+      "  --usb-sysfs-root <path>   Enumerate USB devices under this fake sysfs root\n"
+      "  --usb-dev-root <path>     Resolve USB device nodes under this fake dev root\n"
+#endif
       "\n"
       "  -V, --version             Print daemon version\n"
       "  -h, --help                Print this message\n");
 }
 
-bool parseInt(const char* text, int& out) {
+[[nodiscard]] bool parseInt(const char* text, int& out) {
   if (text == nullptr || text[0] == '\0') {
     return false;
   }
@@ -124,7 +121,7 @@ bool parseInt(const char* text, int& out) {
   return true;
 }
 
-bool parseUnsigned(const char* text, unsigned int& out) {
+[[nodiscard]] bool parseUnsigned(const char* text, unsigned int& out) {
   if (text == nullptr || text[0] == '\0') {
     return false;
   }
@@ -138,7 +135,7 @@ bool parseUnsigned(const char* text, unsigned int& out) {
 }
 
 #ifdef POCKD_ALLOW_TEST_PUBKEY
-bool readPublicKeyHexFile(const char* path, std::string& out) {
+[[nodiscard]] bool readPublicKeyHexFile(const char* path, std::string& out) {
   if (path == nullptr || path[0] == '\0') {
     return false;
   }
@@ -165,7 +162,30 @@ bool readPublicKeyHexFile(const char* path, std::string& out) {
 }
 #endif
 
-bool parseUid(const char* text, std::int64_t& out) {
+[[nodiscard]] bool parseSize(const char* text, std::size_t& out) {
+  if (text == nullptr || text[0] == '\0') {
+    return false;
+  }
+  for (const char* cursor = text; *cursor != '\0'; ++cursor) {
+    if (*cursor < '0' || *cursor > '9') {
+      return false;
+    }
+  }
+  errno = 0;
+  char* end = nullptr;
+  const unsigned long long value = std::strtoull(text, &end, 10);
+  if (end == nullptr || *end != '\0') {
+    return false;
+  }
+  if (errno == ERANGE || value > static_cast<unsigned long long>(pockd::LogSink::kMaxMaxBytes)) {
+    out = pockd::LogSink::kMaxMaxBytes;
+    return true;
+  }
+  out = static_cast<std::size_t>(value);
+  return true;
+}
+
+[[nodiscard]] bool parseUid(const char* text, std::int64_t& out) {
   if (text == nullptr || text[0] == '\0') {
     return false;
   }
@@ -189,6 +209,9 @@ int main(int argc, char** argv) {
   std::string stateDir = "/data/local/tmp/pockd-state";
   std::string mountPoint;
   std::string bridgeSocket;
+  std::string logFilePath;
+  std::size_t logMaxBytes = pockd::LogSink::kDefaultMaxBytes;
+  int logKeep = pockd::LogSink::kDefaultKeep;
   bool rootfsImageGiven = false;
   bool rootfsDirGiven = false;
   bool homeExplicit = false;
@@ -441,6 +464,70 @@ int main(int argc, char** argv) {
       config.autoStart = true;
       continue;
     }
+    if (std::strcmp(option, "--no-usb") == 0) {
+      config.runtime.usbEnabled = false;
+      continue;
+    }
+    if (std::strcmp(option, "--usb-hard-revoke") == 0) {
+      config.runtime.usbHardRevoke = true;
+      continue;
+    }
+    if (std::strcmp(option, "--usb-max-grants") == 0) {
+      const char* value = requireValue(option, index);
+      unsigned int grants = 0;
+      if (value == nullptr || !parseUnsigned(value, grants) || grants < 1 ||
+          grants > pockd::kUsbMaxGrants) {
+        std::fprintf(stderr, "pockd: --usb-max-grants must be between 1 and %zu\n",
+                     pockd::kUsbMaxGrants);
+        return 2;
+      }
+      config.runtime.usbMaxGrants = grants;
+      continue;
+    }
+#ifdef POCKD_ALLOW_TEST_USB_ROOT
+    if (std::strcmp(option, "--usb-sysfs-root") == 0) {
+      const char* value = requireValue(option, index);
+      if (value == nullptr) {
+        return 2;
+      }
+      config.runtime.usbSysfsRoot = value;
+      config.runtime.usbEnforceSysfsMagic = false;
+      continue;
+    }
+    if (std::strcmp(option, "--usb-dev-root") == 0) {
+      const char* value = requireValue(option, index);
+      if (value == nullptr) {
+        return 2;
+      }
+      config.runtime.usbDevRoot = value;
+      config.runtime.usbEnforceSysfsMagic = false;
+      continue;
+    }
+#endif
+    if (std::strcmp(option, "--log-file") == 0) {
+      const char* value = requireValue(option, index);
+      if (value == nullptr) {
+        return 2;
+      }
+      logFilePath = value;
+      continue;
+    }
+    if (std::strcmp(option, "--log-max-bytes") == 0) {
+      const char* value = requireValue(option, index);
+      if (value == nullptr || !parseSize(value, logMaxBytes)) {
+        std::fprintf(stderr, "pockd: invalid --log-max-bytes value\n");
+        return 2;
+      }
+      continue;
+    }
+    if (std::strcmp(option, "--log-keep") == 0) {
+      const char* value = requireValue(option, index);
+      if (value == nullptr || !parseInt(value, logKeep)) {
+        std::fprintf(stderr, "pockd: invalid --log-keep value\n");
+        return 2;
+      }
+      continue;
+    }
     if (std::strcmp(option, "--host-pty") == 0) {
       config.runtime.hostPtyMode = true;
       config.strictTokenMode = false;
@@ -511,13 +598,13 @@ int main(int argc, char** argv) {
     config.runtime.mount.mountShared = false;
   } else {
     const std::string& runtimeHost = config.runtime.mount.runtimeHostPath;
-    if (isSameOrAncestorPath(runtimeHost, config.tokenFilePath)) {
+    if (pockd::isSameOrAncestorPath(runtimeHost, config.tokenFilePath)) {
       std::fprintf(stderr,
                    "pockd: the bridge runtime directory %s must not contain the token file %s\n",
                    runtimeHost.c_str(), config.tokenFilePath.c_str());
       return 2;
     }
-    if (isSameOrAncestorPath(runtimeHost, config.runtime.mount.rootfsPath)) {
+    if (pockd::isSameOrAncestorPath(runtimeHost, config.runtime.mount.rootfsPath)) {
       std::fprintf(stderr,
                    "pockd: the bridge runtime directory %s must not contain the rootfs %s\n",
                    runtimeHost.c_str(), config.runtime.mount.rootfsPath.c_str());
@@ -527,6 +614,22 @@ int main(int argc, char** argv) {
     if (::geteuid() == 0) {
       pockd::applyOomScoreAdjust(pockd::kDaemonOomScoreAdjust);
     }
+  }
+
+  if (!logFilePath.empty()) {
+    std::string collision;
+    if (pockd::LogSink::pathCollides(logFilePath, config.runtime.mount.runtimeHostPath,
+                                     config.tokenFilePath, config.runtime.mount.rootfsPath,
+                                     collision)) {
+      std::fprintf(stderr, "pockd: %s\n", collision.c_str());
+      return 2;
+    }
+    std::string logError;
+    if (!pockd::activeLogSink().open(logFilePath, logMaxBytes, logKeep, logError)) {
+      std::fprintf(stderr, "pockd: %s\n", logError.c_str());
+      return 2;
+    }
+    std::ignore = pockd::activeLogSink().maybeRotate(true);
   }
 
   installSignalHandlers();

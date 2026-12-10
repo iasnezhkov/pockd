@@ -21,6 +21,7 @@
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #ifdef __APPLE__
@@ -30,6 +31,7 @@
 #include "ContainerRuntime.h"
 #include "Ed25519.h"
 #include "TokenAuth.h"
+#include "UniqueFd.h"
 
 namespace pockd {
 
@@ -74,7 +76,8 @@ struct SemanticVersion {
 
 class SelfUpdate {
  public:
-  static bool decodeHexLower(std::string_view hex, unsigned char* out, std::size_t outLength) {
+  [[nodiscard]] static bool decodeHexLower(std::string_view hex, unsigned char* out,
+                                           std::size_t outLength) {
     if (hex.size() != outLength * 2) {
       return false;
     }
@@ -97,7 +100,7 @@ class SelfUpdate {
     return true;
   }
 
-  static const char* expectedArch() {
+  [[nodiscard]] static const char* expectedArch() {
 #if defined(__ANDROID__) && defined(__aarch64__)
     return "arm64";
 #else
@@ -105,7 +108,7 @@ class SelfUpdate {
 #endif
   }
 
-  static std::uint64_t minimumBinaryBytes() {
+  [[nodiscard]] static std::uint64_t minimumBinaryBytes() {
 #if defined(__ANDROID__) && defined(__aarch64__)
     return kMinUpdateBinaryBytesDevice;
 #else
@@ -113,12 +116,12 @@ class SelfUpdate {
 #endif
   }
 
-  static bool isValidSemver(std::string_view text) {
+  [[nodiscard]] static bool isValidSemver(std::string_view text) {
     SemanticVersion parsed;
     return parseSemver(text, parsed);
   }
 
-  static bool parseSemver(std::string_view text, SemanticVersion& out) {
+  [[nodiscard]] static bool parseSemver(std::string_view text, SemanticVersion& out) {
     out = SemanticVersion{};
     std::string_view core = text;
     std::string_view prerelease;
@@ -183,7 +186,7 @@ class SelfUpdate {
     return true;
   }
 
-  static int compareSemver(std::string_view left, std::string_view right) {
+  [[nodiscard]] static int compareSemver(std::string_view left, std::string_view right) {
     SemanticVersion parsedLeft;
     SemanticVersion parsedRight;
     if (!parseSemver(left, parsedLeft) || !parseSemver(right, parsedRight)) {
@@ -219,7 +222,8 @@ class SelfUpdate {
     return parsedLeft.prerelease.size() < parsedRight.prerelease.size() ? -1 : 1;
   }
 
-  static bool parseManifest(std::string_view raw, UpdateManifest& out, std::string& error) {
+  [[nodiscard]] static bool parseManifest(std::string_view raw, UpdateManifest& out,
+                                          std::string& error) {
     out = UpdateManifest{};
     if (raw.empty() || raw.back() != '\n') {
       error = "update manifest must end with a newline";
@@ -299,7 +303,7 @@ class SelfUpdate {
     return true;
   }
 
-  static std::string resolveSelfExePath() {
+  [[nodiscard]] static std::string resolveSelfExePath() {
     std::string path;
 #ifdef __APPLE__
     char raw[PATH_MAX] = {0};
@@ -336,7 +340,7 @@ class SelfUpdate {
     return path;
   }
 
-  static bool supported(const std::string& stateDir, const std::string& selfExePath) {
+  [[nodiscard]] static bool supported(const std::string& stateDir, const std::string& selfExePath) {
     if (stateDir.empty() || selfExePath.empty() || selfExePath.front() != '/') {
       return false;
     }
@@ -394,7 +398,8 @@ class SelfUpdate {
     return stateInfo.st_dev == parentInfo.st_dev;
   }
 
-  static bool hasExpectedExecutableHeader(const unsigned char* head, std::size_t length) {
+  [[nodiscard]] static bool hasExpectedExecutableHeader(const unsigned char* head,
+                                                        std::size_t length) {
     if (head == nullptr || length < kUpdateHeaderProbeBytes) {
       return false;
     }
@@ -407,10 +412,10 @@ class SelfUpdate {
 #endif
   }
 
-  static bool createStagedFile(const std::string& stateDir, std::string& stagedPath, int& fd,
-                               std::string& error) {
+  [[nodiscard]] static bool createStagedFile(const std::string& stateDir, std::string& stagedPath,
+                                             UniqueFd& fd, std::string& error) {
     stagedPath.clear();
-    fd = -1;
+    fd.reset();
     for (int attempt = 0; attempt < 8; ++attempt) {
       const std::string candidate = MountPlan::joinPath(
           stateDir, std::string(kUpdateStagePrefix) + randomHexToken(8) + kUpdateStageSuffix);
@@ -418,7 +423,7 @@ class SelfUpdate {
                                 O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
       if (opened >= 0) {
         stagedPath = candidate;
-        fd = opened;
+        fd.reset(opened);
         return true;
       }
       if (errno != EEXIST) {
@@ -430,7 +435,7 @@ class SelfUpdate {
     return false;
   }
 
-  static std::string previousBinaryPath(const std::string& stateDir) {
+  [[nodiscard]] static std::string previousBinaryPath(const std::string& stateDir) {
     return MountPlan::joinPath(stateDir, kPreviousBinaryName);
   }
 
@@ -467,8 +472,9 @@ class SelfUpdate {
     ::closedir(directory);
   }
 
-  static bool probeStagedBinary(const std::string& stagedPath, const std::string& expectedVersion,
-                                std::string& error) {
+  [[nodiscard]] static bool probeStagedBinary(const std::string& stagedPath,
+                                              const std::string& expectedVersion,
+                                              std::string& error) {
     int outputPipe[2] = {-1, -1};
     if (!createCloseOnExecPipe(outputPipe)) {
       error = std::string("pipe for the update probe failed: ") + std::strerror(errno);
@@ -608,10 +614,11 @@ class SelfUpdate {
     return true;
   }
 
-  static bool installStagedBinary(const std::string& stagedPath, const std::string& selfExePath,
-                                  const std::string& stateDir, int& verifiedExeFdOut,
-                                  std::string& error) {
-    verifiedExeFdOut = -1;
+  [[nodiscard]] static bool installStagedBinary(const std::string& stagedPath,
+                                                const std::string& selfExePath,
+                                                const std::string& stateDir,
+                                                UniqueFd& verifiedExeFdOut, std::string& error) {
+    verifiedExeFdOut.reset();
     struct stat exeInfo {};
     if (::lstat(selfExePath.c_str(), &exeInfo) != 0 || !S_ISREG(exeInfo.st_mode)) {
       error = "the running binary " + selfExePath + " is not a regular file";
@@ -645,30 +652,29 @@ class SelfUpdate {
       error = "the staged binary " + stagedPath + " is not a regular file";
       return false;
     }
-    const int verifiedFd = ::open(stagedPath.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (verifiedFd < 0) {
+    UniqueFd verifiedFd(::open(stagedPath.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    if (!verifiedFd.valid()) {
       error = "cannot pin the staged binary " + stagedPath + ": " + std::strerror(errno);
       return false;
     }
     struct stat pinnedInfo {};
-    if (::fstat(verifiedFd, &pinnedInfo) != 0 || !S_ISREG(pinnedInfo.st_mode) ||
+    if (::fstat(verifiedFd.get(), &pinnedInfo) != 0 || !S_ISREG(pinnedInfo.st_mode) ||
         pinnedInfo.st_dev != stagedInfo.st_dev || pinnedInfo.st_ino != stagedInfo.st_ino) {
-      ::close(verifiedFd);
       error = "the staged binary " + stagedPath + " changed before it could be installed";
       return false;
     }
     if (::rename(stagedPath.c_str(), selfExePath.c_str()) != 0) {
-      ::close(verifiedFd);
       error = "cannot install " + stagedPath + " over " + selfExePath + ": " +
               std::strerror(errno);
       return false;
     }
     syncDirectoryOf(selfExePath);
-    verifiedExeFdOut = verifiedFd;
+    verifiedExeFdOut = std::move(verifiedFd);
     return true;
   }
 
-  static bool restorePreviousBinary(const std::string& stateDir, const std::string& selfExePath) {
+  [[nodiscard]] static bool restorePreviousBinary(const std::string& stateDir,
+                                                  const std::string& selfExePath) {
     const std::string previous = previousBinaryPath(stateDir);
     struct stat info {};
     if (::lstat(previous.c_str(), &info) != 0 || !S_ISREG(info.st_mode)) {
@@ -683,20 +689,19 @@ class SelfUpdate {
 
   static void syncDirectoryOf(const std::string& path) {
     const std::string parent = parentDirectory(path);
-    const int parentFd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (parentFd >= 0) {
-      ::fsync(parentFd);
-      ::close(parentFd);
+    const UniqueFd parentFd(::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (parentFd.valid()) {
+      ::fsync(parentFd.get());
     }
   }
 
-  static std::string randomHexToken(std::size_t byteCount) {
+  [[nodiscard]] static std::string randomHexToken(std::size_t byteCount) {
     std::vector<unsigned char> raw(byteCount, 0);
     std::size_t total = 0;
-    const int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) {
+    const UniqueFd fd(::open("/dev/urandom", O_RDONLY | O_CLOEXEC));
+    if (fd.valid()) {
       while (total < raw.size()) {
-        const ssize_t received = ::read(fd, raw.data() + total, raw.size() - total);
+        const ssize_t received = ::read(fd.get(), raw.data() + total, raw.size() - total);
         if (received <= 0) {
           if (received < 0 && errno == EINTR) {
             continue;
@@ -705,7 +710,6 @@ class SelfUpdate {
         }
         total += static_cast<std::size_t>(received);
       }
-      ::close(fd);
     }
     if (total != raw.size()) {
       const std::uint64_t fallback = static_cast<std::uint64_t>(monotonicMillisecondsNow()) ^
@@ -718,7 +722,7 @@ class SelfUpdate {
   }
 
  private:
-  static int compareIdentifiers(const std::string& left, const std::string& right) {
+  [[nodiscard]] static int compareIdentifiers(const std::string& left, const std::string& right) {
     const bool leftNumeric = isAllDigits(left);
     const bool rightNumeric = isAllDigits(right);
     if (leftNumeric && rightNumeric) {
@@ -741,7 +745,7 @@ class SelfUpdate {
     return left < right ? -1 : 1;
   }
 
-  static bool isAllDigits(const std::string& text) {
+  [[nodiscard]] static bool isAllDigits(const std::string& text) {
     if (text.empty()) {
       return false;
     }
@@ -753,7 +757,7 @@ class SelfUpdate {
     return true;
   }
 
-  static std::string_view stripLeadingZeros(const std::string& text) {
+  [[nodiscard]] static std::string_view stripLeadingZeros(const std::string& text) {
     std::string_view view(text);
     while (view.size() > 1 && view.front() == '0') {
       view.remove_prefix(1);
@@ -761,7 +765,8 @@ class SelfUpdate {
     return view;
   }
 
-  static bool isElf64LittleEndian(const unsigned char* head, unsigned int requiredMachine) {
+  [[nodiscard]] static bool isElf64LittleEndian(const unsigned char* head,
+                                                unsigned int requiredMachine) {
     if (head[0] != 0x7Fu || head[1] != 'E' || head[2] != 'L' || head[3] != 'F') {
       return false;
     }
@@ -781,7 +786,7 @@ class SelfUpdate {
     return machine == requiredMachine;
   }
 
-  static bool isMachObject(const unsigned char* head) {
+  [[nodiscard]] static bool isMachObject(const unsigned char* head) {
     const std::uint32_t magic = static_cast<std::uint32_t>(head[0]) |
                                 (static_cast<std::uint32_t>(head[1]) << 8) |
                                 (static_cast<std::uint32_t>(head[2]) << 16) |
@@ -790,32 +795,29 @@ class SelfUpdate {
            magic == 0xbebafecau;
   }
 
-  static bool copyRegularFile(const std::string& source, const std::string& destination) {
-    const int readFd = ::open(source.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (readFd < 0) {
+  [[nodiscard]] static bool copyRegularFile(const std::string& source,
+                                            const std::string& destination) {
+    const UniqueFd readFd(::open(source.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    if (!readFd.valid()) {
       return false;
     }
     struct stat sourceInfo {};
-    if (::fstat(readFd, &sourceInfo) != 0 || !S_ISREG(sourceInfo.st_mode)) {
-      ::close(readFd);
+    if (::fstat(readFd.get(), &sourceInfo) != 0 || !S_ISREG(sourceInfo.st_mode)) {
       return false;
     }
-    const int writeFd =
-        ::open(destination.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0700);
-    if (writeFd < 0) {
-      ::close(readFd);
+    const UniqueFd writeFd(
+        ::open(destination.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0700));
+    if (!writeFd.valid()) {
       return false;
     }
     struct stat destinationInfo {};
-    if (::fstat(writeFd, &destinationInfo) != 0 || !S_ISREG(destinationInfo.st_mode)) {
-      ::close(readFd);
-      ::close(writeFd);
+    if (::fstat(writeFd.get(), &destinationInfo) != 0 || !S_ISREG(destinationInfo.st_mode)) {
       return false;
     }
     bool ok = true;
     char buffer[65536];
     while (true) {
-      const ssize_t received = ::read(readFd, buffer, sizeof(buffer));
+      const ssize_t received = ::read(readFd.get(), buffer, sizeof(buffer));
       if (received == 0) {
         break;
       }
@@ -826,14 +828,12 @@ class SelfUpdate {
         ok = false;
         break;
       }
-      if (!writeAllFd(writeFd, buffer, static_cast<std::size_t>(received))) {
+      if (!writeAllFd(writeFd.get(), buffer, static_cast<std::size_t>(received))) {
         ok = false;
         break;
       }
     }
-    ok = ok && ::fsync(writeFd) == 0;
-    ::close(readFd);
-    ::close(writeFd);
+    ok = ok && ::fsync(writeFd.get()) == 0;
     if (!ok) {
       ::unlink(destination.c_str());
     }

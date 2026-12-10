@@ -21,6 +21,7 @@ MAX_URL_LENGTH = 2048
 MAX_TITLE_LENGTH = 120
 MAX_BODY_LENGTH = 500
 MAX_TAG_LENGTH = 64
+MAX_SESSION_NAME_LENGTH = 32
 MAX_CHOICES = 3
 MAX_CHOICE_LENGTH = 40
 MAX_REPLY_LENGTH = 500
@@ -118,6 +119,18 @@ def validate_url(url):
     if not has_non_empty_host(authority):
         return "url has no host"
     return None
+
+
+def current_session():
+    value = os.environ.get("POCKD_SESSION") or ""
+    if not value or len(value) > MAX_SESSION_NAME_LENGTH:
+        return ""
+    if value[0] in "-.":
+        return ""
+    for character in value:
+        if not (character.isascii() and (character.isalnum() or character in "._-")):
+            return ""
+    return value
 
 
 def validate_tag(tag):

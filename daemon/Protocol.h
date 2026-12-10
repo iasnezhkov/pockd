@@ -40,7 +40,7 @@ struct Frame {
   std::string payload;
 };
 
-inline bool isValidFrameType(std::uint8_t raw) {
+[[nodiscard]] inline bool isValidFrameType(std::uint8_t raw) {
   return raw >= static_cast<std::uint8_t>(FrameType::kData) &&
          raw <= static_cast<std::uint8_t>(FrameType::kError);
 }
@@ -57,7 +57,7 @@ inline void appendBigEndian16(std::string& out, std::uint16_t value) {
   out.push_back(static_cast<char>(value & 0xFFu));
 }
 
-inline std::uint32_t readBigEndian32(const char* data) {
+[[nodiscard]] inline std::uint32_t readBigEndian32(const char* data) {
   const auto* bytes = reinterpret_cast<const unsigned char*>(data);
   return (static_cast<std::uint32_t>(bytes[0]) << 24) |
          (static_cast<std::uint32_t>(bytes[1]) << 16) |
@@ -65,13 +65,13 @@ inline std::uint32_t readBigEndian32(const char* data) {
          static_cast<std::uint32_t>(bytes[3]);
 }
 
-inline std::uint16_t readBigEndian16(const char* data) {
+[[nodiscard]] inline std::uint16_t readBigEndian16(const char* data) {
   const auto* bytes = reinterpret_cast<const unsigned char*>(data);
   return static_cast<std::uint16_t>((static_cast<std::uint16_t>(bytes[0]) << 8) |
                                     static_cast<std::uint16_t>(bytes[1]));
 }
 
-inline std::string encodeFrame(FrameType type, std::string_view payload) {
+[[nodiscard]] inline std::string encodeFrame(FrameType type, std::string_view payload) {
   std::string out;
   if (payload.size() > kMaxFramePayload) {
     return out;
@@ -83,15 +83,15 @@ inline std::string encodeFrame(FrameType type, std::string_view payload) {
   return out;
 }
 
-inline std::string encodeDataFrame(std::string_view payload) {
+[[nodiscard]] inline std::string encodeDataFrame(std::string_view payload) {
   return encodeFrame(FrameType::kData, payload);
 }
 
-inline std::string encodeHeartbeatFrame() {
+[[nodiscard]] inline std::string encodeHeartbeatFrame() {
   return encodeFrame(FrameType::kHeartbeat, std::string_view());
 }
 
-inline std::string encodeResizeFrame(std::uint16_t cols, std::uint16_t rows) {
+[[nodiscard]] inline std::string encodeResizeFrame(std::uint16_t cols, std::uint16_t rows) {
   std::string payload;
   payload.reserve(4);
   appendBigEndian16(payload, cols);
@@ -99,14 +99,14 @@ inline std::string encodeResizeFrame(std::uint16_t cols, std::uint16_t rows) {
   return encodeFrame(FrameType::kResize, payload);
 }
 
-inline std::string encodeExitFrame(std::int32_t code) {
+[[nodiscard]] inline std::string encodeExitFrame(std::int32_t code) {
   std::string payload;
   payload.reserve(4);
   appendBigEndian32(payload, static_cast<std::uint32_t>(code));
   return encodeFrame(FrameType::kExit, payload);
 }
 
-inline std::string encodeErrorFrame(std::string_view message) {
+[[nodiscard]] inline std::string encodeErrorFrame(std::string_view message) {
   std::string_view trimmed = message;
   if (trimmed.size() > kMaxFramePayload) {
     trimmed = trimmed.substr(0, kMaxFramePayload);
@@ -114,7 +114,7 @@ inline std::string encodeErrorFrame(std::string_view message) {
   return encodeFrame(FrameType::kError, trimmed);
 }
 
-inline FrameDecodeStatus decodeFrame(std::string& buffer, Frame& out) {
+[[nodiscard]] inline FrameDecodeStatus decodeFrame(std::string& buffer, Frame& out) {
   if (buffer.size() < kFrameHeaderSize) {
     return FrameDecodeStatus::kNeedMore;
   }
@@ -135,7 +135,8 @@ inline FrameDecodeStatus decodeFrame(std::string& buffer, Frame& out) {
   return FrameDecodeStatus::kOk;
 }
 
-inline bool parseResizePayload(std::string_view payload, std::uint16_t& cols, std::uint16_t& rows) {
+[[nodiscard]] inline bool parseResizePayload(std::string_view payload, std::uint16_t& cols,
+                                             std::uint16_t& rows) {
   if (payload.size() != 4) {
     return false;
   }
@@ -152,7 +153,7 @@ inline bool parseResizePayload(std::string_view payload, std::uint16_t& cols, st
   return true;
 }
 
-inline bool parseExitPayload(std::string_view payload, std::int32_t& code) {
+[[nodiscard]] inline bool parseExitPayload(std::string_view payload, std::int32_t& code) {
   if (payload.size() != 4) {
     return false;
   }
@@ -165,18 +166,18 @@ struct ControlCommand {
   std::string argument;
 };
 
-inline bool isAsciiSpace(char c) {
+[[nodiscard]] inline bool isAsciiSpace(char c) {
   return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
 }
 
-inline char asciiUpper(char c) {
+[[nodiscard]] inline char asciiUpper(char c) {
   if (c >= 'a' && c <= 'z') {
     return static_cast<char>(c - 'a' + 'A');
   }
   return c;
 }
 
-inline std::string_view trimAscii(std::string_view text) {
+[[nodiscard]] inline std::string_view trimAscii(std::string_view text) {
   std::size_t begin = 0;
   std::size_t end = text.size();
   while (begin < end && isAsciiSpace(text[begin])) {
@@ -188,7 +189,7 @@ inline std::string_view trimAscii(std::string_view text) {
   return text.substr(begin, end - begin);
 }
 
-inline ControlCommand parseControlCommand(std::string_view line) {
+[[nodiscard]] inline ControlCommand parseControlCommand(std::string_view line) {
   ControlCommand command;
   const std::string_view trimmed = trimAscii(line);
   std::size_t split = 0;
@@ -204,7 +205,7 @@ inline ControlCommand parseControlCommand(std::string_view line) {
   return command;
 }
 
-inline std::vector<std::string> splitWhitespace(std::string_view text) {
+[[nodiscard]] inline std::vector<std::string> splitWhitespace(std::string_view text) {
   std::vector<std::string> words;
   std::size_t index = 0;
   while (index < text.size()) {
@@ -222,7 +223,8 @@ inline std::vector<std::string> splitWhitespace(std::string_view text) {
   return words;
 }
 
-inline bool parseBoundedUnsigned(std::string_view text, std::uint32_t maxValue, std::uint32_t& out) {
+[[nodiscard]] inline bool parseBoundedUnsigned(std::string_view text, std::uint32_t maxValue,
+                                               std::uint32_t& out) {
   if (text.empty() || text.size() > 10) {
     return false;
   }
@@ -240,7 +242,7 @@ inline bool parseBoundedUnsigned(std::string_view text, std::uint32_t maxValue, 
   return true;
 }
 
-inline bool isValidSessionName(std::string_view name) {
+[[nodiscard]] inline bool isValidSessionName(std::string_view name) {
   if (name.empty() || name.size() > kMaxSessionNameLength) {
     return false;
   }
@@ -260,7 +262,8 @@ struct AttachRequest {
   std::uint16_t rows = 24;
 };
 
-inline bool parseAttachArgument(std::string_view argument, AttachRequest& out, std::string& error) {
+[[nodiscard]] inline bool parseAttachArgument(std::string_view argument, AttachRequest& out,
+                                              std::string& error) {
   const std::vector<std::string> words = splitWhitespace(argument);
   if (words.size() != 3) {
     error = "expected ATTACH <session> <cols> <rows>";
@@ -290,7 +293,7 @@ class LineReader {
  public:
   explicit LineReader(std::size_t maxLineLength = kMaxControlLine) : maxLineLength_(maxLineLength) {}
 
-  bool append(const char* data, std::size_t length) {
+  [[nodiscard]] bool append(const char* data, std::size_t length) {
     buffer_.append(data, length);
     std::size_t segmentStart = 0;
     while (true) {
@@ -306,7 +309,7 @@ class LineReader {
     return buffer_.size() - segmentStart <= maxLineLength_;
   }
 
-  bool nextLine(std::string& out) {
+  [[nodiscard]] bool nextLine(std::string& out) {
     const std::size_t newline = buffer_.find('\n');
     if (newline == std::string::npos) {
       return false;
@@ -320,15 +323,25 @@ class LineReader {
     return true;
   }
 
-  std::string takeRemainder() {
+  [[nodiscard]] std::string takeRemainder() {
     std::string remainder = std::move(buffer_);
     buffer_.clear();
     return remainder;
   }
 
+  [[nodiscard]] bool restoreRemainder(std::string_view remainder) {
+    if (remainder.empty()) {
+      return true;
+    }
+    std::string merged(remainder);
+    merged.append(buffer_);
+    buffer_.clear();
+    return append(merged.data(), merged.size());
+  }
+
   void clear() { buffer_.clear(); }
 
-  std::size_t pending() const { return buffer_.size(); }
+  [[nodiscard]] std::size_t pending() const { return buffer_.size(); }
 
  private:
   std::string buffer_;

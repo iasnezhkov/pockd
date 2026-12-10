@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package dev.nonbiri.pockd
 
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.security.MessageDigest
 import org.junit.Assert.assertEquals
@@ -11,6 +12,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import dev.nonbiri.pockd.protocol.DaemonStatus
 import dev.nonbiri.pockd.service.AppUpdater
+import dev.nonbiri.pockd.service.UpdateCancelledException
 import dev.nonbiri.pockd.terminal.AnsiParser
 import dev.nonbiri.pockd.terminal.CellAttr
 import dev.nonbiri.pockd.terminal.TerminalBuffer
@@ -213,5 +215,231 @@ class AppUpdaterTest {
             tmp.delete()
         }
         assertFalse(AppUpdater.cachedFileMatchesSha256(tmp, "0".repeat(64), 1024L))
+    }
+
+    @Test
+    fun cachedFileMatchesSha256RejectsAnOversizeFile() {
+        val tmp = File.createTempFile("pockd-oversize-", ".bin")
+        try {
+            val payload = ByteArray(2048) { 7 }
+            tmp.writeBytes(payload)
+            val expected = MessageDigest.getInstance("SHA-256")
+                .digest(payload)
+                .joinToString("") { "%02x".format(it) }
+            assertTrue(AppUpdater.cachedFileMatchesSha256(tmp, expected, 2048L))
+            assertFalse(AppUpdater.cachedFileMatchesSha256(tmp, expected, 2047L))
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    @Test
+    fun prunesEverythingInTheUpdatesDirectoryAtStartup() {
+        withUpdatesDir { dir ->
+            File(dir, "old.apk").writeBytes(ByteArray(16))
+            File(dir, "pockd-daemon-update.bin").writeBytes(ByteArray(16))
+            File(dir, "stale.part").writeBytes(ByteArray(16))
+            AppUpdater.pruneUpdatesDir(dir)
+            assertEquals(emptyList<String>(), dir.list()?.sorted().orEmpty())
+        }
+    }
+
+    @Test
+    fun prunesANonEmptyDirectoryInTheCache() {
+        withUpdatesDir { dir ->
+            val nested = File(dir, "leftover")
+            assertTrue(nested.mkdirs())
+            File(nested, "inner.apk").writeBytes(ByteArray(8))
+            AppUpdater.pruneUpdatesDir(dir)
+            assertFalse(nested.exists())
+            assertEquals(emptyList<String>(), dir.list()?.sorted().orEmpty())
+        }
+    }
+
+    @Test
+    fun prunesAReadOnlyApk() {
+        withUpdatesDir { dir ->
+            val locked = File(dir, "locked.apk")
+            locked.writeBytes(ByteArray(32))
+            locked.setReadOnly()
+            AppUpdater.pruneUpdatesDir(dir)
+            assertFalse(locked.exists())
+        }
+    }
+
+    @Test
+    fun theStartupPruneAlwaysDropsAPartialDownload() {
+        assertTrue(
+            AppUpdater.isStaleUpdateArtifact(
+                name = "pockd-update.apk.part",
+                lastModifiedMs = NOW,
+                archiveVersionCode = 99L,
+                installedVersionCode = 1L,
+                nowMs = NOW,
+            ),
+        )
+    }
+
+    @Test
+    fun theStartupPruneKeepsAFreshlyStagedNewerApk() {
+        assertFalse(
+            AppUpdater.isStaleUpdateArtifact(
+                name = "pockd-0.3.0.apk",
+                lastModifiedMs = NOW - 5L * 60L * 1000L,
+                archiveVersionCode = 7L,
+                installedVersionCode = 6L,
+                nowMs = NOW,
+            ),
+        )
+    }
+
+    @Test
+    fun theStartupPruneDropsAnApkThatIsNoLongerNewerThanTheInstalledBuild() {
+        assertTrue(
+            AppUpdater.isStaleUpdateArtifact(
+                name = "pockd-0.3.0.apk",
+                lastModifiedMs = NOW,
+                archiveVersionCode = 6L,
+                installedVersionCode = 6L,
+                nowMs = NOW,
+            ),
+        )
+    }
+
+    @Test
+    fun theStartupPruneDropsAnythingOlderThanTheKeepWindow() {
+        assertTrue(
+            AppUpdater.isStaleUpdateArtifact(
+                name = "pockd-0.3.0.apk",
+                lastModifiedMs = NOW - AppUpdater.STARTUP_KEEP_WINDOW_MS - 1L,
+                archiveVersionCode = 9L,
+                installedVersionCode = 1L,
+                nowMs = NOW,
+            ),
+        )
+        assertTrue(
+            AppUpdater.isStaleUpdateArtifact(
+                name = "pockd-daemon-update.bin",
+                lastModifiedMs = NOW - AppUpdater.STARTUP_KEEP_WINDOW_MS - 1L,
+                archiveVersionCode = null,
+                installedVersionCode = 1L,
+                nowMs = NOW,
+            ),
+        )
+        assertFalse(
+            AppUpdater.isStaleUpdateArtifact(
+                name = "pockd-daemon-update.bin",
+                lastModifiedMs = NOW,
+                archiveVersionCode = null,
+                installedVersionCode = 1L,
+                nowMs = NOW,
+            ),
+        )
+    }
+
+    @Test
+    fun theStartupPruneDropsAFileStampedFarInTheFuture() {
+        assertTrue(
+            AppUpdater.isStaleUpdateArtifact(
+                name = "pockd-0.3.0.apk",
+                lastModifiedMs = NOW + AppUpdater.STARTUP_KEEP_WINDOW_MS + 1L,
+                archiveVersionCode = 9L,
+                installedVersionCode = 1L,
+                nowMs = NOW,
+            ),
+        )
+    }
+
+    @Test
+    fun keepsTheNamedSurvivor() {
+        withUpdatesDir { dir ->
+            File(dir, "x.apk").writeBytes(ByteArray(8))
+            File(dir, "y.apk").writeBytes(ByteArray(8))
+            File(dir, "x.apk.part").writeBytes(ByteArray(8))
+            AppUpdater.pruneUpdatesDir(dir, keepName = "x.apk")
+            assertEquals(listOf("x.apk"), dir.list()?.sorted().orEmpty())
+        }
+    }
+
+    @Test
+    fun cancellingADownloadDeletesThePartFile() {
+        withUpdatesDir { dir ->
+            val part = File(dir, "pockd-update.apk.part")
+            val source = ByteArrayInputStream(ByteArray(128 * 1024))
+            var thrown: Throwable? = null
+            try {
+                AppUpdater.streamToFileWithSha256(
+                    input = source,
+                    target = part,
+                    maxBytes = 1024L * 1024L,
+                    contentLength = -1L,
+                    isCancelled = { true },
+                )
+            } catch (error: Throwable) {
+                thrown = error
+            }
+            assertNotNull(thrown)
+            assertTrue(thrown is UpdateCancelledException)
+            assertFalse(part.exists())
+        }
+    }
+
+    @Test
+    fun streamsAndHashesAnUncancelledDownload() {
+        withUpdatesDir { dir ->
+            val target = File(dir, "payload.bin")
+            val payload = ByteArray(96 * 1024) { (it % 251).toByte() }
+            val expected = MessageDigest.getInstance("SHA-256")
+                .digest(payload)
+                .joinToString("") { "%02x".format(it) }
+            var lastTotal = 0L
+            val actual = AppUpdater.streamToFileWithSha256(
+                input = ByteArrayInputStream(payload),
+                target = target,
+                maxBytes = 1024L * 1024L,
+                contentLength = payload.size.toLong(),
+                isCancelled = { false },
+                onProgress = { bytes, _ -> lastTotal = bytes },
+            )
+            assertEquals(expected, actual)
+            assertEquals(payload.size.toLong(), target.length())
+            assertEquals(payload.size.toLong(), lastTotal)
+        }
+    }
+
+    @Test
+    fun rejectsAStreamThatExceedsTheSizeLimit() {
+        withUpdatesDir { dir ->
+            val target = File(dir, "huge.bin")
+            var thrown: Throwable? = null
+            try {
+                AppUpdater.streamToFileWithSha256(
+                    input = ByteArrayInputStream(ByteArray(64 * 1024)),
+                    target = target,
+                    maxBytes = 1024L,
+                    contentLength = -1L,
+                    isCancelled = { false },
+                )
+            } catch (error: Throwable) {
+                thrown = error
+            }
+            assertNotNull(thrown)
+            assertFalse(target.exists())
+        }
+    }
+
+    private fun withUpdatesDir(block: (File) -> Unit) {
+        val dir = File.createTempFile("pockd-updates-", "-dir")
+        assertTrue(dir.delete())
+        assertTrue(dir.mkdirs())
+        try {
+            block(dir)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    private companion object {
+        const val NOW: Long = 1_800_000_000_000L
     }
 }

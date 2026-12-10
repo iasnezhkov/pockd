@@ -13,9 +13,11 @@ import android.provider.Settings
 import androidx.core.content.FileProvider
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -37,6 +39,8 @@ data class VerifiedDaemonBundle(
     val binaryFile: File,
     val sigBytes: ByteArray,
 )
+
+class UpdateCancelledException : Exception("Download cancelled")
 
 sealed class AppInstallOutcome {
     object Launched : AppInstallOutcome()
@@ -72,6 +76,20 @@ object AppUpdater {
     private const val MAX_DAEMON_SIG_BYTES = 2048
     private const val MAX_SUMS_BYTES = 256 * 1024
     private const val UPDATES_DIR = "updates"
+    private const val DAEMON_UPDATE_NAME = "pockd-daemon-update.bin"
+    internal const val PART_SUFFIX = ".part"
+    internal const val STARTUP_KEEP_WINDOW_MS = 60L * 60L * 1000L
+    private val cancelRequested = AtomicBoolean(false)
+
+    fun cancelDownload() {
+        cancelRequested.set(true)
+    }
+
+    fun resetCancellation() {
+        cancelRequested.set(false)
+    }
+
+    fun isCancellationRequested(): Boolean = cancelRequested.get()
 
     fun isAllowedReleaseUrl(rawUrl: String): Boolean {
         val parsed = runCatching { URL(rawUrl) }.getOrNull() ?: return false
@@ -252,8 +270,12 @@ object AppUpdater {
     fun downloadVerifiedApk(
         context: Context,
         release: PockdRelease,
+        isCancelled: () -> Boolean = ::isCancellationRequested,
         onProgress: (Long, Long) -> Unit = { _, _ -> },
     ): File {
+        if (isCancelled()) {
+            throw UpdateCancelledException()
+        }
         val apkName = release.apkName ?: error("Release ${release.tag} has no APK asset")
         val apkUrl = release.apkUrl ?: error("Release ${release.tag} has no APK URL")
         val sumsUrl = release.sumsUrl ?: error("Release ${release.tag} has no SHA256SUMS asset")
@@ -271,13 +293,13 @@ object AppUpdater {
             return destFile
         }
         pruneUpdatesDir(updatesDir)
-        val tmpFile = File(updatesDir, "$safeName.part")
+        val tmpFile = File(updatesDir, "$safeName$PART_SUFFIX")
         if (tmpFile.exists()) {
             tmpFile.setWritable(true)
             tmpFile.delete()
         }
         val actualSha = try {
-            httpDownloadWithSha256(apkUrl, tmpFile, MAX_APK_BYTES, onProgress)
+            httpDownloadWithSha256(apkUrl, tmpFile, MAX_APK_BYTES, isCancelled, onProgress)
         } catch (error: Throwable) {
             tmpFile.delete()
             throw error
@@ -300,8 +322,12 @@ object AppUpdater {
     fun downloadVerifiedDaemonBundle(
         context: Context,
         release: PockdRelease,
+        isCancelled: () -> Boolean = ::isCancellationRequested,
         onProgress: (Long, Long) -> Unit = { _, _ -> },
     ): VerifiedDaemonBundle {
+        if (isCancelled()) {
+            throw UpdateCancelledException()
+        }
         val daemonName = release.daemonName ?: error("Release ${release.tag} has no daemon binary")
         val daemonUrl = release.daemonUrl ?: error("Release ${release.tag} has no daemon URL")
         val sigName = release.daemonSigName ?: error("Release ${release.tag} has no daemon signature")
@@ -321,19 +347,21 @@ object AppUpdater {
         }
 
         val updatesDir = File(context.cacheDir, UPDATES_DIR).apply { mkdirs() }
-        val destFile = File(updatesDir, "pockd-daemon-update.bin")
+        val destFile = File(updatesDir, DAEMON_UPDATE_NAME)
         if (cachedFileMatchesSha256(destFile, expectedDaemonSha, MAX_DAEMON_BYTES)) {
+            pruneUpdatesDir(updatesDir, keepName = DAEMON_UPDATE_NAME)
             val size = destFile.length()
             onProgress(size, size)
             return VerifiedDaemonBundle(destFile, sigBytes)
         }
-        val tmpFile = File(updatesDir, "pockd-daemon-update.bin.part")
+        pruneUpdatesDir(updatesDir)
+        val tmpFile = File(updatesDir, "$DAEMON_UPDATE_NAME$PART_SUFFIX")
         if (tmpFile.exists()) {
             tmpFile.setWritable(true)
             tmpFile.delete()
         }
         val actualDaemonSha = try {
-            httpDownloadWithSha256(daemonUrl, tmpFile, MAX_DAEMON_BYTES, onProgress)
+            httpDownloadWithSha256(daemonUrl, tmpFile, MAX_DAEMON_BYTES, isCancelled, onProgress)
         } catch (error: Throwable) {
             tmpFile.delete()
             throw error
@@ -386,14 +414,77 @@ object AppUpdater {
         return capped
     }
 
-    private fun pruneUpdatesDir(updatesDir: File, keepName: String? = null) {
+    internal fun pruneUpdatesDir(updatesDir: File, keepName: String? = null) {
         updatesDir.listFiles()?.forEach { child ->
             if (keepName != null && child.name == keepName) {
                 return@forEach
             }
             runCatching {
-                child.setWritable(true)
-                child.delete()
+                if (child.isDirectory) {
+                    child.deleteRecursively()
+                } else {
+                    child.setWritable(true)
+                    child.delete()
+                }
+            }
+        }
+    }
+
+    internal fun isStaleUpdateArtifact(
+        name: String,
+        lastModifiedMs: Long,
+        archiveVersionCode: Long?,
+        installedVersionCode: Long,
+        nowMs: Long,
+        maxAgeMs: Long = STARTUP_KEEP_WINDOW_MS,
+    ): Boolean {
+        if (name.endsWith(PART_SUFFIX)) {
+            return true
+        }
+        if (nowMs - lastModifiedMs > maxAgeMs || lastModifiedMs > nowMs + maxAgeMs) {
+            return true
+        }
+        if (archiveVersionCode == null) {
+            return false
+        }
+        return archiveVersionCode <= installedVersionCode
+    }
+
+    fun pruneUpdatesCacheOnStartup(context: Context) {
+        val updatesDir = File(context.cacheDir, UPDATES_DIR)
+        if (!updatesDir.isDirectory) {
+            return
+        }
+        val pm = context.packageManager
+        val installedVersionCode =
+            getPackageInfoCompat(pm, context.packageName)?.longVersionCode ?: Long.MAX_VALUE
+        val now = System.currentTimeMillis()
+        updatesDir.listFiles()?.forEach { child ->
+            val stale = if (child.isDirectory) {
+                true
+            } else {
+                isStaleUpdateArtifact(
+                    name = child.name,
+                    lastModifiedMs = child.lastModified(),
+                    archiveVersionCode = if (child.name.endsWith(".apk", ignoreCase = true)) {
+                        getArchiveInfoCompat(pm, child.path)?.longVersionCode
+                    } else {
+                        null
+                    },
+                    installedVersionCode = installedVersionCode,
+                    nowMs = now,
+                )
+            }
+            if (!stale) {
+                return@forEach
+            }
+            runCatching {
+                if (child.isDirectory) {
+                    child.deleteRecursively()
+                } else {
+                    child.setWritable(true)
+                    child.delete()
+                }
             }
         }
     }
@@ -542,37 +633,60 @@ object AppUpdater {
         rawUrl: String,
         target: File,
         maxBytes: Long,
+        isCancelled: () -> Boolean,
         onProgress: (Long, Long) -> Unit = { _, _ -> },
     ): String {
         val conn = openVerifiedConnection(rawUrl)
         return try {
             val contentLength = conn.contentLengthLong.takeIf { it in 1L..maxBytes } ?: -1L
             onProgress(0L, contentLength)
-            val digest = MessageDigest.getInstance("SHA-256")
-            val buf = ByteArray(16 * 1024)
-            var total = 0L
-            var lastReported = 0L
             conn.inputStream.use { input ->
-                FileOutputStream(target).use { output ->
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        total += n
-                        require(total <= maxBytes) { "Download exceeds size limit" }
-                        digest.update(buf, 0, n)
-                        output.write(buf, 0, n)
-                        if (total - lastReported >= PROGRESS_STEP_BYTES) {
-                            lastReported = total
-                            onProgress(total, contentLength)
-                        }
-                    }
-                }
+                streamToFileWithSha256(input, target, maxBytes, contentLength, isCancelled, onProgress)
             }
-            onProgress(total, if (contentLength > 0L) contentLength else total)
-            digest.digest().joinToString("") { "%02x".format(it) }
         } finally {
             conn.disconnect()
         }
+    }
+
+    internal fun streamToFileWithSha256(
+        input: InputStream,
+        target: File,
+        maxBytes: Long,
+        contentLength: Long,
+        isCancelled: () -> Boolean,
+        onProgress: (Long, Long) -> Unit = { _, _ -> },
+    ): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(16 * 1024)
+        var total = 0L
+        var lastReported = 0L
+        try {
+            FileOutputStream(target).use { output ->
+                while (true) {
+                    if (isCancelled()) {
+                        throw UpdateCancelledException()
+                    }
+                    val n = input.read(buf)
+                    if (n < 0) {
+                        break
+                    }
+                    total += n
+                    require(total <= maxBytes) { "Download exceeds size limit" }
+                    digest.update(buf, 0, n)
+                    output.write(buf, 0, n)
+                    if (total - lastReported >= PROGRESS_STEP_BYTES) {
+                        lastReported = total
+                        onProgress(total, contentLength)
+                    }
+                }
+            }
+        } catch (error: Throwable) {
+            runCatching { target.setWritable(true) }
+            runCatching { target.delete() }
+            throw error
+        }
+        onProgress(total, if (contentLength > 0L) contentLength else total)
+        return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
     private const val PROGRESS_STEP_BYTES = 64L * 1024L

@@ -98,11 +98,16 @@ After `OK`, the connection accepts any number of commands.
 | `STOP` | `OK` | n/a |
 | `SYNC_DNS` | `OK` | `ERR <message>` |
 | `SYNC_CONTEXT <json>` | `OK` | `ERR <message>` |
+| `PROBE_KITS` | `OK <kits-json>` | `ERR <message>` |
 | `KEEP_AWAKE on\|off\|status` | `OK {"keep_awake":<bool>}` | `ERR expected on, off or status` |
 | `SET_SUDO on\|off\|status` | `OK {"allow_sudo":<bool>,"active_allow_sudo":<bool>,"restart_required":<bool>}` | `ERR expected on, off or status` |
 | `LIST_SESSIONS` | `OK {"sessions":[...]}` | n/a |
 | `KILL_SESSION <session>` | `OK` | `ERR <message>` |
 | `RESIZE_ROOTFS <target_mb>` | `OK {"rootfs_total_bytes":...,"rootfs_used_bytes":-1,"rootfs_free_bytes":-1,"rootfs_image_bytes":...,"data_free_bytes":...}` | `ERR <message>` |
+| `USB_LIST` | `OK <inventory-json>` | `ERR <message>` |
+| `USB_GRANT <json>` | `OK <grant-json>` | `ERR <message>` |
+| `USB_REVOKE <json>` | `OK {"revision":<n>,"revoked":<count>,"holders":[...]}` | `ERR <message>` |
+| `HANDOFF_WRITE <id> <brief\|bundle> <bytes>` | `OK {"path":"<path>","bytes":<n>}` | `ERR <message>`, connection closed |
 | `SELF_UPDATE <binary_size> <sig_size>` | `OK {"version":"<ver>","restarting":true}` | `ERR <message>`, connection closed |
 | `SUBSCRIBE` | `OK`, then an event stream | n/a |
 | `BRIDGE_EMIT <json>` | `OK` | `ERR <message>` |
@@ -116,7 +121,7 @@ After `OK`, the connection accepts any number of commands.
 
 ```text
 C: STATUS
-S: OK {"state":"running","version":"0.1.0","distro":"debian","rootfs":"/data/misc/pockd/rootfs.img","keep_awake":false,"allow_sudo":true,"active_allow_sudo":true,"pivot_root":true,"pid_ns":true,"ipc_ns":true,"uts_ns":true,"hidepid":true,"direct_io":true,"fsck_status":"clean","fsck_message":"","rootfs_total_bytes":8589934592,"rootfs_used_bytes":3221225472,"rootfs_free_bytes":4931086336,"rootfs_image_bytes":8589934592,"data_free_bytes":41943040000,"self_update_supported":true,"uid":6500,"sessions":["work"],"pid":9183,"uptime_sec":412}
+S: OK {"state":"running","version":"0.1.0","distro":"debian","rootfs":"/data/misc/pockd/rootfs.img","keep_awake":false,"allow_sudo":true,"active_allow_sudo":true,"pivot_root":true,"pid_ns":true,"ipc_ns":true,"uts_ns":true,"hidepid":true,"direct_io":true,"fsck_status":"clean","fsck_message":"","rootfs_total_bytes":8589934592,"rootfs_used_bytes":3221225472,"rootfs_free_bytes":4931086336,"rootfs_image_bytes":8589934592,"data_free_bytes":41943040000,"self_update_supported":true,"usb_supported":true,"usb_policy":"full","usb_grants":1,"usb_revision":7,"usb_uevents":true,"uid":6500,"sessions":["work"],"pid":9183,"uptime_sec":412}
 ```
 
 | Field | Type | Meaning |
@@ -141,7 +146,12 @@ S: OK {"state":"running","version":"0.1.0","distro":"debian","rootfs":"/data/mis
 | `rootfs_free_bytes` | number | `f_bavail * f_frsize` from the last live measurement, `-1` under the same rules as `rootfs_used_bytes` |
 | `rootfs_image_bytes` | number | `stat(rootfs.img).st_size`, the size of the backing image file itself, measured on every `STATUS`, `0` in `--rootfs-dir` mode or when the image is missing. It differs from `rootfs_total_bytes` whenever `resize2fs` failed after the file had already grown |
 | `data_free_bytes` | number | `f_bavail * f_frsize` of the filesystem holding the rootfs image or directory, measured on every `STATUS`, `-1` when `statvfs` fails |
-| `self_update_supported` | bool | `true` only when `SELF_UPDATE` can replace this binary atomically (see [2.12](#212-self_update)) |
+| `self_update_supported` | bool | `true` only when `SELF_UPDATE` can replace this binary atomically (see [2.13](#213-self_update)) |
+| `usb_supported` | bool | As in `USB_LIST` (see [2.14](#214-usb_list-usb_grant-and-usb_revoke)) |
+| `usb_policy` | string | `off`, `serial`, or `full` |
+| `usb_grants` | number | Active per-device USB grants, always `0` while the container is stopped |
+| `usb_revision` | number | Lets the app skip `USB_LIST` while nothing changed |
+| `usb_uevents` | bool | `true` when the `NETLINK_KOBJECT_UEVENT` reader is live. When `false` the only unplug detector is the sweep, which then runs every 500 ms instead of every 2 s, and the app says so |
 | `uid` | number | Container user UID (default `6500`) |
 | `sessions` | array of string | Known live tmux sessions (attached and detached) |
 | `pid` | number | Host pid of container init, `0` when stopped |
@@ -164,7 +174,7 @@ If the container supervisor dies unexpectedly, the next `STATUS` or `LIST_SESSIO
    - **Free space.** `statvfs` on the image's parent directory warns on stderr below `256 MiB` and refuses to start below `32 MiB`.
    - **Exclusive image lock.** `flock(LOCK_EX | LOCK_NB)` on `rootfs.img`, held for the entire mounted lifetime and released only after `unmountHostScope()` confirms a clean unmount and loop detach. A second daemon pointed at the same image is refused instead of double-mounting it.
    - **Stale state recovery.** `/proc/self/mountinfo` is scanned for the mount point and `/dev/block/loop*` plus `/dev/loop*` are probed with `LOOP_GET_STATUS64`, matching the exact `(lo_device, lo_inode)` pair against `fstat` of the image. A mount or loop device left behind by a crash is cleaned up with `syncfs`, `umount2(target, 0)`, and `LOOP_CLR_FD`. If the mount point is **still** mounted, or **any** loop device still backs that `(st_dev, st_ino)` pair afterwards, `START` refuses — `pockd` never double-mounts an `ext4` image.
-   - **`e2fsck -p`.** The first of `/system/bin/e2fsck`, `/vendor/bin/e2fsck`, `/sbin/e2fsck`, `/usr/sbin/e2fsck` runs in a helper child (`prctl(PR_SET_NAME, "pockd-fsck")`, signals reset, all descriptors above `stderr` closed, up to 4 KiB of combined output captured through a pipe) under a `60`-second timeout.
+   - **`e2fsck -p`.** The first of `/system/bin/e2fsck`, `/vendor/bin/e2fsck`, `/sbin/e2fsck`, `/usr/sbin/e2fsck`, `/usr/bin/e2fsck`, `/bin/e2fsck` runs in a helper child (`prctl(PR_SET_NAME, "pockd-fsck")`, signals reset, all descriptors above `stderr` closed, up to 4 KiB of combined output captured through a pipe) under a `60`-second timeout.
 
      | `e2fsck(8)` exit | `fsck_status` | Result |
      |---|---|---|
@@ -227,15 +237,21 @@ When the container is mounted and no `--resolv-path` override is in effect, `/et
 
 ### 2.6 `SYNC_CONTEXT`
 
-`SYNC_CONTEXT {"content":"..."}` updates the app-managed agent context block (bounded at `20000` UTF-8 bytes, delimited by `<!-- pockd-context:start -->` and `<!-- pockd-context:end -->`) across global CLI agent instruction files under the container user's home directory (`.config/pockd/agent-context.md`, `.claude/CLAUDE.md`, `.gemini/GEMINI.md`, `.gemini/config/GEMINI.md`, and `AGENTS.md`). Existing manual lines outside the markers are preserved. Every directory component and target is opened with `O_NOFOLLOW` and pre-validated before any file is modified; updates use `openat(..., O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC)`, `fchmod`, `fchown`, and `renameat`.
+`SYNC_CONTEXT {"content":"..."}` updates the app-managed agent context block (bounded at `20000` UTF-8 bytes, delimited by `<!-- pockd-context:start -->` and `<!-- pockd-context:end -->`) across global CLI agent instruction files under the container user's home directory (`.config/pockd/agent-context.md`, `.claude/CLAUDE.md`, `.gemini/GEMINI.md`, `.gemini/config/GEMINI.md`, `.codex/AGENTS.md`, and `AGENTS.md`). Existing manual lines outside the markers are preserved.
+
+A target whose existing bytes contain `<!-- pockd-context:off -->` anywhere is **skipped entirely**: it is never written and never unlinked, not even by an empty `content` that clears every other target. The opt-out marker lives in the file it governs, so a user can pin one agent's instruction file without a separate allowlist. Every directory component and target is opened with `O_NOFOLLOW` and pre-validated before any file is modified; updates use `openat(..., O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC)`, `fchmod`, `fchown`, and `renameat`.
 
 When the container is mounted and no `--context-home` override is in effect, the home directory is reached from an `O_NOFOLLOW` handle on the mount point and every component of the container home path plus every context subdirectory is verified to stay on the rootfs `st_dev`. `ensureDirectory()` is never called on a raw concatenated path inside the mount point, so an intermediate symlink planted inside the rootfs cannot redirect a write onto Android storage.
 
-`content` must be well-formed UTF-8. It is rejected if it contains a C0 control other than tab, carriage return, or newline, `DEL`, a C1 control (`U+0080`..`U+009F`), a BiDi override or isolate (`U+202A`..`U+202E`, `U+2066`..`U+2069`), or either `<!-- pockd-context:start -->` or `<!-- pockd-context:end -->` — a payload cannot forge the managed-block markers to smuggle text outside the region the app controls.
+`content` must be well-formed UTF-8. It is rejected if it contains a C0 control other than tab, carriage return, or newline, `DEL`, a C1 control (`U+0080`..`U+009F`), a BiDi override or isolate (`U+202A`..`U+202E`, `U+2066`..`U+2069`), or any of `<!-- pockd-context:start -->`, `<!-- pockd-context:end -->`, `<!-- pockd-context:off -->` — a payload cannot forge the managed-block markers to smuggle text outside the region the app controls, and cannot opt every file out of future syncs.
 
 ### 2.7 `KEEP_AWAKE`
 
 `on` and `off` update the wake-lock flag; `status` leaves it unchanged. All three reply with the current value and publish a `keep_awake` event. The daemon tracks the requested state while the Android app holds the actual `PARTIAL_WAKE_LOCK`.
+
+The daemon's flag is a **request, not a guarantee**. The app holds the lock under a 15-minute hard lease that only its own guard loop renews, and it releases the lock when the configured low-battery cutoff or auto-timeout trips. That release is latched inside the app, so a later `KEEP_AWAKE on` from the container reports `true` here while the lock stays released until the user re-arms it (or, after a low-battery trip, until the device charges back above the cutoff plus a 3-point margin). The app answers at most one counter-`KEEP_AWAKE off` and one notification per 60 seconds and stops after three refusals. Use `STATUS.keep_awake` to read what was asked for, never to conclude that the CPU is being held awake.
+
+Toggling this verb cannot extend the auto-timeout. The app's arm clock is set once, persisted across its own process restarts, and only reset by an explicit user tap (or by a low-battery latch clearing on charge), so `KEEP_AWAKE off` followed by `KEEP_AWAKE on` resumes the original window instead of starting a new one.
 
 ### 2.8 `SET_SUDO`
 
@@ -254,24 +270,52 @@ S: OK {"allow_sudo":false,"active_allow_sudo":true,"restart_required":true}
 
 `status` reports both without changing anything. `restart_required` stays `true` until the next `STOP` + `START` cycle, so a client can tell the difference between "the switch is flipped" and "the running container is already isolated".
 
-The configured policy survives a `SELF_UPDATE` restart: the daemon reconciles `--no-sudo` into the `argv` it re-executes with (see [2.12](#212-self_update)), so `SET_SUDO off` is not silently undone by the new binary's defaults. It does not survive a process that is stopped and started by `init`, which re-reads the service's own `argv`.
+The configured policy survives a `SELF_UPDATE` restart: the daemon reconciles `--no-sudo` into the `argv` it re-executes with (see [2.13](#213-self_update)), so `SET_SUDO off` is not silently undone by the new binary's defaults. It does not survive a process that is stopped and started by `init`, which re-reads the service's own `argv`.
 
-### 2.9 `LIST_SESSIONS`
+### 2.9 `PROBE_KITS`
+
+```text
+C: PROBE_KITS
+S: OK {"schema":1,"helper_version":4,"catalog_version":3,"distro":"debian","libc":"glibc","node_major":22,"npm_prefix":"/home/pockd/.local","free_bytes":4123456789,"free_inodes":120344,"sudo_usable":true,"kits":[{"id":"agy","installed":false},{"id":"claude-code","installed":true,"version":"2.1.341","method":"vendor-release","path":"/home/pockd/.local/bin/claude","source":"symlink"},{"id":"codex","installed":true,"version":"0.175.0","method":"vendor-release","path":"/home/pockd/.local/bin/codex","source":"receipt"},{"id":"core-dev-stack","installed":true,"version":"1","method":"distro-packages","path":"/usr/bin/cc","source":"receipt"},{"id":"zai-glm","installed":false}]}
+```
+
+`PROBE_KITS` takes **no argument**; anything after the verb is `ERR PROBE_KITS takes no argument`. It is the only read path for kit status, and it never installs anything: installs run as a typed command in a visible PTY session named `kit-<id>`, so the terminal is the progress and audit surface.
+
+The daemon runs `/usr/local/bin/pockd-kit probe --json` by absolute path inside the container namespaces, as the container uid, under the same `applyCapabilityLockdown()` + `dropPrivileges()` lockdown as the tmux control helper, with `stdin` on `/dev/null`, a 3-second timeout, and a 16 KB output cap. Refusals:
+
+| Condition | Reply |
+|---|---|
+| `--host-pty` mode | `ERR kits are not available in host-pty mode` |
+| container stopped | `ERR container is not running` |
+| helper absent from the rootfs | `ERR kit helper is missing, update the daemon` |
+| helper exited non-zero, timed out, or was killed | `ERR kit probe did not complete` |
+
+The captured output is validated before it is forwarded: it is trimmed, refused above 16384 bytes, refused if it contains any byte below `0x20` or `0x7F` (so a helper cannot smuggle a second `OK ...` line into the control stream), parsed with the daemon's own JSON parser, required to be an object, and required to carry a numeric `schema`. Only then is the exact trimmed line passed through after `OK `. Successful replies are cached for 3000 ms, so the Android app can open its Tools & kits screen without adding per-poll cost.
+
+The probe itself performs **no network I/O and spawns no child processes**: binaries are resolved by `access(X_OK)` over a fixed candidate list (`~/.local/bin`, `~/.npm-global/bin`, `/usr/local/bin`) rather than `PATH`, npm versions are read from `<prefix>/lib/node_modules/<pkg>/package.json`, native versions from the install receipt `~/.local/share/pockd-kit/<id>.json`, free space and inodes from one `statvfs("/")`, the distro and libc from `/etc/pockd-rootfs.json`, and `sudo` usability from `/proc/self/mountinfo` plus the setuid bit of `sudo`.
+
+`rootfs/bin/pockd-kit` is the single source of truth for install recipes, pinned versions, and pinned `sha256` digests. Because `install.sh` preserves an existing `/data/misc/pockd/rootfs.img`, the helper is also **embedded in the daemon** (`daemon/KitHelperScript.h`, generated by `daemon/tools/embed-kit-helper.py` and regenerated on every `build-daemon.sh` run) and materialised into `usr/local/bin/pockd-kit` at mode `0755` on every container start when the on-disk `HELPER_VERSION` is older than the embedded one. Any directory the daemon has to create on that path stays `0:0`: directory ownership, not file ownership, governs `unlinkat`/`renameat`, so a container-owned `/usr/local/bin` would let the container replace the root-owned helper that sits ahead of `/usr/bin` on both `PATH` and sudo's `secure_path`. The `fchownat` that does apply to container-owned trees now runs only when the `mkdirat` actually created the directory, never on an `EEXIST`. A non-regular file at that path is refused without touching it, and a failure there degrades only the kits feature — container start never fails because of it.
+
+Official vendor-release kits (`claude-code`, `codex`, `agy`) fetch and validate the upstream vendor manifest (`downloads.claude.ai`, `api.github.com/repos/openai/codex`, and Google's Antigravity CLI manifest), verify SHA-256 or SHA-512 fail-closed before staging, and preserve native CLI self-updates. Pinned npm kits (`zai-glm` / `@z_ai/coding-helper`) are verified before tagging a release.
+
+### 2.10 `LIST_SESSIONS`
 
 ```text
 C: LIST_SESSIONS
-S: OK {"sessions":[{"name":"work","clients":1,"cols":100,"rows":40}]}
+S: OK {"sessions":[{"name":"work","clients":1,"cols":100,"rows":40,"activity":1796947217}]}
 ```
 
 Reports live sessions discovered from `tmux list-sessions` (cached for 2 seconds) merged with active attached clients. An empty list is `OK {"sessions":[]}`.
 
-### 2.10 `BRIDGE_EMIT` and `BRIDGE_REPLY`
+`activity` is `tmux`'s `#{session_activity}` for that session, in epoch seconds, and is **optional**: it is omitted when the daemon never saw a timestamp for the session (an attached-only session, `--host-pty` mode, or an older `tmux` whose format string yielded nothing). A client must treat a missing or non-positive `activity` as unknown rather than as "idle since the epoch". It exists so the app can show per-tab activity for sessions it is not currently streaming, since only one PTY is attached at a time.
+
+### 2.11 `BRIDGE_EMIT` and `BRIDGE_REPLY`
 
 `BRIDGE_EMIT <json>` injects a non-blocking bridge request (`open_url`, `notify`, `keep_awake`) through the same `BridgeValidator` path as the container socket. `ask` is rejected on `BRIDGE_EMIT` because it blocks for a reply on the Unix bridge socket.
 
 `BRIDGE_REPLY {"id":"ask-<nonce>-1","reply":"OLED Dark"}` answers a pending `ask` from the Android app (either a 1-tap notification choice button or an inline `RemoteInput` reply). Prompt IDs embed a 64-bit random per-boot nonce so stale notifications from prior daemon runs can never collide with new prompts. The daemon wakes the waiting bridge client with `{"ok":true,"id":"ask-<nonce>-1","reply":"OLED Dark"}`, emits `ask_closed` with `"reason":"answered"`, and replies `OK` (or `ERR unknown or expired ask id`).
 
-### 2.11 `RESIZE_ROOTFS`
+### 2.12 `RESIZE_ROOTFS`
 
 ```text
 C: RESIZE_ROOTFS 8192
@@ -293,7 +337,7 @@ Grows the `ext4` rootfs image offline. `<target_mb>` is a decimal number of mebi
 
 `e2fsck` and `resize2fs` are looked up in `/system/bin`, `/vendor/bin`, `/sbin`, `/usr/sbin`, `/usr/bin`, and `/bin`, in that order. `e2fsckPath`, `resize2fsPath`, `resizeFsckTimeoutMs`, and `resize2fsTimeoutMs` in `RuntimeConfig` override the search and the timeouts. Captured tool output reaching `fsck_message` is reduced to printable ASCII (`0x20`..`0x7E`); every other byte becomes a space, so a crafted filesystem label can neither smuggle a BiDi override into the Android UI nor leave a half-finished UTF-8 code point behind when the message is capped.
 
-### 2.12 `SELF_UPDATE`
+### 2.13 `SELF_UPDATE`
 
 ```text
 C: SELF_UPDATE 1048576 231
@@ -328,6 +372,142 @@ Replaces the running `pockd` binary with a newer, Ed25519-signed build and resta
 - **Runtime state carried across the restart.** `argv` is the original `argv` with one reconciliation: `--no-sudo` is appended when the current runtime policy is Lockdown and no `--no-sudo` is present, and every `--no-sudo` is removed when sudo is allowed. A `SET_SUDO off` issued at run time therefore survives `SELF_UPDATE` instead of silently reverting to the compiled-in default on the next boot of the new binary.
 - **`self_update_supported`** is `false`, and `SELF_UPDATE` is refused with `ERR self-update not supported on this installation`, unless all of the following hold: `/proc/self/exe` resolves to an absolute, existing, non-deleted regular file whose `readlink` was not truncated; `lstat` of that path is a regular file and, on Linux, has the same `(st_dev, st_ino)` as `stat("/proc/self/exe")`; the binary's parent directory is writable and not on a `ST_RDONLY` filesystem; and `<state-dir>` exists, is a directory, is writable, is not `ST_RDONLY` or `ST_NOEXEC`, and is on the same filesystem as the binary's directory. A Mode B ROM install at `/system_ext/bin/pockd` therefore reports `false` by design and is updated by flashing the ROM.
 
+### 2.14 `USB_LIST`, `USB_GRANT` and `USB_REVOKE`
+
+Per-device USB OTG passthrough: programmers, UART bridges, CCID/NFC readers and `libusb` probes. The three verbs are deliberately **not** `USB_ATTACH`/`USB_DETACH`, because `ATTACH` already means "attach a PTY session" ([5](#5-interactive-pty-frames)).
+
+| Request | Success | Failure | Auth |
+|---|---|---|---|
+| `USB_LIST` | `OK <inventory-json>` | `ERR <message>` | either handshake |
+| `USB_GRANT <json>` | `OK <grant-json>` | `ERR <message>` | **mutual only** |
+| `USB_REVOKE <json>` | `OK {"revision":<n>,"revoked":<count>,"holders":[...]}` | `ERR <message>` | **mutual only** |
+
+```text
+C: USB_LIST
+S: OK {"supported":true,"policy":"full","revision":7,"hidden":2,"devices":[
+     {"id":"1-1.2","vid":"1a86","pid":"7523","vendor":"","product":"USB Serial","serial":"",
+      "class":"ff","bus":1,"dev":9,"speed":"12","driver":"ch341",
+      "kinds":["usbfs","tty"],
+      "tty":[{"name":"ttyUSB0","major":188,"minor":0,"driver":"ch341"}],
+      "fingerprint":"9f3a1c2d4e5f6a7b8c9d0e1f2a3b4c5d","granted":false}],
+   "grants":[{"id":"1-3","kind":"usbfs","node":"bus/usb/001/011","vid":"0483","pid":"374b",
+              "since_sec":212,"label":"usb_device"}]}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `supported` | bool | `<sysfs-root>/bus/usb/devices` exists, is `sysfs` (`f_type == 0x62656572`), and `--no-usb` was not passed |
+| `policy` | string | `off`, `serial`, or `full` (see below) |
+| `revision` | number | Monotonic counter, bumped on every grant, revoke, unplug, or topology `add` |
+| `hidden` | number | Devices suppressed by policy. No details are leaked, so the app can say "3 devices hidden" without naming them |
+| `devices[].id` | string | sysfs name, `^[0-9]{1,3}-[0-9]{1,3}(\.[0-9]{1,3}){0,5}$`, at most 32 bytes |
+| `devices[].vid` / `pid` | string | Exactly 4 lower-case hex |
+| `devices[].vendor` / `product` / `serial` / `speed` / `driver` | string | USB descriptor text reduced to printable ASCII `0x20..0x7E`, runs of spaces collapsed, trimmed, capped at 64 bytes |
+| `devices[].class` | string | `bDeviceClass` as 2 lower-case hex |
+| `devices[].kinds` | array | `usbfs`, and `tty` when the kernel bound a serial driver. An empty `tty` array means this kernel has no serial driver for the device |
+| `devices[].fingerprint` | string | 32 lower-case hex, see below |
+| `devices[].granted` | bool | `true` while a grant for this device is live |
+| `grants[].node` | string | Path relative to the container `/dev` |
+| `grants[].label` | string | SELinux type the node actually got: `usb_device`, `default`, or `host-pty` |
+
+Enumeration is `openat` / `fdopendir` / `read` on `sysfs` with a `fstatfs` magic check. There are no shell-outs, no `lsusb`, and no `libudev`. Device symlinks are resolved and refused when they leave the sysfs root. Every attribute read is bounded (64 bytes for text, 16 for numbers), `busnum`/`devnum` are parsed by a bounded decimal reader that refuses leading zeros, whitespace and values above `255` / `999`, and `/dev` node paths are formatted from the parsed integers, never from sysfs text. Enumeration is capped at 128 devices and 8 serial children per device.
+
+**Fingerprint.** Per device, `SHA-256("pockd-usb-v1:" + sysname + ":" + idVendor + ":" + idProduct + ":" + busnum + ":" + devnum + ":" + serial + ":" + bDeviceClass + ":" + ttyNames)`, first 16 bytes as lower-case hex. `USB_GRANT` must echo it. A replug, a `devnum` reuse, or a serial port appearing or disappearing changes it, so the grant fails with `ERR usb device changed since it was listed`. It is an integrity echo, not a secret.
+
+```text
+C: USB_GRANT {"id":"1-1.2","fingerprint":"9f3a1c2d4e5f6a7b8c9d0e1f2a3b4c5d","kind":"tty","node":"ttyUSB0"}
+S: OK {"revision":8,"granted":{"id":"1-1.2","kind":"tty","node":"ttyUSB0","major":188,"minor":0,
+       "path":"/dev/ttyUSB0","uid":6500,"gid":6500,"mode":"0660","label":"usb_device"}}
+```
+
+`USB_GRANT` is parsed by the strict JSON parser from `daemon/BridgeValidator.h` (duplicate keys, trailing data, raw control characters, more than 64 members and depth above 32 are all refused) with an explicit allow-list of field names:
+
+| Field | Rule |
+|---|---|
+| `id` | required, the sysfs-name regex above |
+| `fingerprint` | required, exactly 32 lower-case hex |
+| `kind` | required, `usbfs` or `tty` |
+| `node` | required iff `kind == "tty"`, `^tty(ACM\|USB)[0-9]{1,3}$`, and must be a child of `id` |
+| anything else | `ERR unknown field <name> in usb request` |
+
+For `kind == "usbfs"` the container path is always `/dev/bus/usb/<bbb>/<ddd>` derived from the *sysfs* `busnum`/`devnum`, never from client input.
+
+`USB_REVOKE` takes `{"id":"1-1.2"}` or `{"all":true}`, never both and never neither. It is idempotent: revoking an unknown id replies `OK` with `"revoked":0`. The unlink is **authoritative**: the device node is removed from the container's `/dev` *before* the grant leaves the table, and `"revoked"` counts only grants whose node actually went away. If the unlink fails the grant is kept so the next sweep retries, and the reply is `ERR cannot remove the device node for <id>; the grant is kept and the next sweep retries` — a successful-looking revoke can therefore never leave an untracked node behind. `holders` lists container pids that still hold an open descriptor on the node, found by walking `/proc/<pid>/fd` for processes in the container's mount namespace, so the UI can tell the truth instead of claiming an access that is still live (see [SECURITY.md](../SECURITY.md) section 11).
+
+**Grant sequence, every step fail-closed:** take the daemon mutation lock shared with `START`, `RESIZE_ROOTFS` and `SELF_UPDATE`; re-read the device from a pinned `sysfs` directory descriptor; recompute and compare the fingerprint; apply the deny-list, then the allow-list, then the Lockdown rule, then the grant cap; `fstatat(AT_SYMLINK_NOFOLLOW)` the host node — **`stat`, never `open`**, because opening a USB serial node raises DTR and resets Arduino- and ESP32-class boards — and assert `S_ISCHR`, `st_rdev == makedev(sysfs MAJOR, sysfs MINOR)` and a major in `{189, 166, 188}`; create the node in a helper child that `setns`es into the container mount namespace, walks `/dev` with `O_NOFOLLOW` while asserting `st_dev` stays on the `/dev` `tmpfs`, writes `u:object_r:usb_device:s0` to `/proc/thread-self/attr/fscreate`, `mknodat`s `S_IFCHR|0660` and `fchownat`s it to the container uid/gid; re-read the identity and unlink again on any mismatch; then record the grant, bump `revision`, and publish a `usb` event.
+
+**Policy.** `usb_policy` is `off` (`--no-usb`, or no USB host bus), `serial` (the running container is in Lockdown), or `full`. In Lockdown serial port grants are allowed and raw `usbfs` grants are refused with `ERR raw usb access is refused in lockdown mode, grant the serial port instead`: a tty is a byte pipe plus `termios` and keeps serial consoles, `esptool` and `avrdude -c arduino` working, while raw `usbfs` allows arbitrary URB submission, `USBDEVFS_DISCONNECT_CLAIM` driver theft, device reset and DFU writes. The policy is keyed on `active_allow_sudo`, the policy the *running* container actually got, so a `SET_SUDO off` does not retroactively revoke; the next `START` begins with zero grants and `usb_policy:"serial"`.
+
+**Never listed, never grantable:** root hubs and host controllers (`^usb[0-9]+$`), any hub (`bDeviceClass 0x09`), block storage (interface class `0x08`, or driver `usb-storage` / `uas`), HID keyboards and mice by boot protocol regardless of subclass (`0x03` with `bInterfaceProtocol` `0x01` or `0x02`) plus any `0x03` interface that exposes an `input/input*` child in sysfs, Bluetooth and RNDIS (`0xE0`, drivers `btusb` / `rndis_host`), USB network adapters (`0x02` with subclass `0x06`/`0x0C`/`0x0D`/`0x0E`, or drivers `cdc_ether`, `cdc_ncm`, `cdc_mbim`, `r8152`, `asix`, `ax88179_178a`, `smsc95xx`), audio and video (`0x01`, `0x0E`, `0x10`), and another phone's adb/fastboot interface (`0xFF/0x42`). Grantable classes are `0x02` outside the network subclasses, `0x0A`, `0x03` with protocol `0x00` and no bound input device, `0x0B`, `0xFE`, and `0xFF` except subclass `0x42`; `0x00` and `0xEF` devices are judged by their interfaces and are grantable only when **every** interface is itself grantable, so an ST-Link V2-1 that exposes a mass-storage interface is correctly refused.
+
+**Hot unplug** has two independent detectors, both required. A `NETLINK_KOBJECT_UEVENT` reader bound to kernel group 1 (which needs no capability) revokes on `ACTION=remove` matching a granted devpath, tty name or `(major, minor)`; `ACTION=add` invalidates the cached list **and** forces an immediate re-validation sweep at the end of the current drain — one sweep per drain, however many interface and tty `add` events a single plug produced — so a `devnum` reused by a different device within the sweep window cannot keep speaking through a node created under the old grant. Because netlink *unicast* to a socket's port id needs no capability and the container shares the host network namespace, the reader is not trusted by group membership alone: the socket sets `SO_PASSCRED`, reads with `recvmsg`, and accepts a datagram only when `nl_pid == 0`, `nl_groups == 1`, neither the payload nor the control data was truncated, and the attached `SCM_CREDENTIALS` report `pid == 0 && uid == 0 && gid == 0` — i.e. the kernel. Everything else is counted and dropped, so container code cannot forge a `remove` to yank a node mid-flash. A 2-second sweep re-validates every grant exactly as the grant path does and is the authoritative check, because a netlink socket can drop broadcasts — an `ENOBUFS` additionally forces an immediate sweep, and when the netlink socket could not be established at all (`usb_uevents:false`) the sweep interval drops to 500 ms. A replug is **never** auto-granted: the fingerprint changed, so the user must grant again.
+
+**Teardown.** The grant table lives in memory only and is never persisted. It is dropped on `STOP`, when the supervisor is reaped unexpectedly, when the sweep finds the container gone, and on daemon shutdown, so a `START`, a `SELF_UPDATE` restart, or a daemon restart always begins with zero grants. The container bridge ([4](#4-container-bridge-socket)) has no USB verb at all, so container code can never request or escalate a grant. At most 8 grants are live at once (`--usb-max-grants`), one node per device.
+
+In `--host-pty` mode there is no container mount namespace, so the grant path records the grant and reports `"label":"host-pty"` without creating a node. This is how the device-free test suites exercise the verbs, the policy engine, the events and `STATUS` end to end.
+
+Stable error strings, all passed through the same `ERR` sanitiser:
+
+```text
+usb passthrough is disabled
+usb passthrough is not supported on this kernel
+mutual authentication required for usb grants
+container is not running
+another operation is in progress
+expected USB_GRANT <json>
+expected USB_REVOKE <json>
+invalid usb device id
+unknown field <name> in usb request
+unknown usb device
+usb device changed since it was listed
+usb device class is not eligible for passthrough
+raw usb access is refused in lockdown mode, grant the serial port instead
+usb node is not a character device
+usb node does not belong to this device
+usb node major <n> is not a usb device node
+usb device is already granted
+too many usb grants, revoke one first
+cannot create the usb node inside the container
+usb device disappeared while granting
+```
+
+### 2.15 `HANDOFF_WRITE`
+
+```text
+C: HANDOFF_WRITE 7f3a9c1e04b25d68 brief 1842
+C: <1842 bytes>
+S: OK {"path":"/home/pockd/.cache/pockd/handoff/7f3a9c1e04b25d68.json","bytes":1842}
+```
+
+Lands one offline-handoff payload inside the container so `pockd-handoff` can read it as a file. It is the **only** write path the Offline QR Handoff feature ([Track 2](HANDOFF.md)) has into the container, and it is deliberately write-only: there is no `HANDOFF_READ`, `HANDOFF_LIST`, or `HANDOFF_DELETE` verb. Garbage collection is the container's own `pockd-handoff gc`.
+
+Framed exactly like [`SELF_UPDATE`](#213-self_update): a length-prefixed body follows the command line, and any `ERR` writes the line, calls `shutdown(fd, SHUT_WR)`, drains up to 256 KiB or 250 ms, and closes, so unread body bytes can never be re-interpreted as commands. Bytes that arrive after the declared body on the same connection **are** parsed as the next command, so a client may pipeline.
+
+| Rule | Value |
+|---|---|
+| Auth | **mutual only** (`AUTH_CHALLENGE`/`AUTH_PROOF`); a legacy `AUTH <token>` session is refused with `ERR mutual authentication required for handoff write` |
+| `id` | exactly `[0-9a-f]{16}`, lower case only |
+| `kind` | `brief` → `<id>.json`, `1`..`65536` bytes · `bundle` → `<id>.pkdz`, `1`..`8388608` bytes. **The file extension is derived from `kind`, never from the client** |
+| Target | `<container-home>/.cache/pockd/handoff/`, created `0700` and owned `6500:6500`; each file is written `0600` `6500:6500` |
+| Write path | `openRootfsRoot()` → `openSubtreeNoFollow(<container home>, …)` → `openSubtreeNoFollow(".cache/pockd/handoff", createMissing = true)` → `writeFileAtomicInDir(fd, "<id>.<ext>", body, 0600, setOwnership = true, 6500, 6500, allowReplaceSymlink = false)`. Every component is opened `O_NOFOLLOW | O_DIRECTORY` and its `st_dev` is compared against the rootfs mount, so a symlink planted anywhere on the path, or a bind mount pointing off the image, fails with `ELOOP` or a device mismatch instead of writing outside the container |
+| Preconditions | the container must be running, or `--context-home` must be set for host tests; otherwise `ERR container is not running` |
+| Rate limit | daemon-wide token bucket, burst `4`, refill 1 per 2 s → `ERR handoff rate limit exceeded` |
+
+The daemon never parses the body. A `brief` body is the app's own re-serialised JSON (only allow-listed fields survive the Kotlin schema), and a `bundle` body is an opaque raw-deflate stream that the container-side unpacker running as uid 6500 validates before it writes anything. The error strings are:
+
+```text
+mutual authentication required for handoff write
+expected HANDOFF_WRITE <id> <brief|bundle> <bytes>
+handoff id must be exactly 16 lower-case hex characters
+handoff kind must be brief or bundle
+handoff size must be between 1 and <cap> bytes
+handoff rate limit exceeded
+container is not running
+handoff writes need a running container or --context-home
+refusing to traverse .cache/pockd/handoff inside the home
+cannot read the handoff body from the client
+```
+
 ## 3. Event stream
 
 `SUBSCRIBE` replies `OK` and switches the connection to newline-delimited JSON, one object per line, until either side closes. Queue depth per subscriber is `512` events; on overflow the oldest event is dropped. A `ping` event is emitted every 15 idle seconds.
@@ -336,20 +516,24 @@ Replaces the running `pockd` binary with a newer, Ed25519-signed build and resta
 |---|---|
 | `open_url` | `event`, `url`, `ts` |
 | `notify` | `event`, `title`, `body`, `ts`, plus `url` and `tag` only when present |
-| `ask` | `event`, `id`, `title`, `body`, `choices`, `allow_text`, `timeout_sec`, `ts`, plus `tag` when present |
+| `ask` | `event`, `id`, `title`, `body`, `choices`, `allow_text`, `timeout_sec`, `ts`, plus `tag` and `session` when present |
 | `ask_closed` | `event`, `id`, `reason` (`answered`, `timeout`, or `cancelled`), `ts` |
 | `keep_awake` | `event`, `keep_awake`, `ts` |
 | `state` | `event`, `state`, `ts` |
 | `ping` | `event`, `ts` |
+| `usb` | `event`, `action` (`granted`, `revoked`, `unplugged`, or `added`), `id`, `kind`, `revision`, `ts` |
+| `show_qr` | `event`, `mode` (`brief` or `bundle`), `payload`, `title`, `expires_sec`, `ts` |
 
 ```json
 {"event":"open_url","url":"http://127.0.0.1:52341/","ts":1796947200}
 {"event":"notify","title":"Preview ready","body":"Local server listening.","url":"http://127.0.0.1:52341/","tag":"agent:web","ts":1796947200}
-{"event":"ask","id":"ask-9f3a1c2d4e5f6a7b-1","title":"Pick theme","body":"Choose one or reply","choices":["OLED Dark","Warm Amber"],"allow_text":true,"timeout_sec":300,"tag":"agent:theme","ts":1796947200}
+{"event":"ask","id":"ask-9f3a1c2d4e5f6a7b-1","title":"Pick theme","body":"Choose one or reply","choices":["OLED Dark","Warm Amber"],"allow_text":true,"timeout_sec":300,"tag":"agent:theme","session":"work","ts":1796947200}
 {"event":"ask_closed","id":"ask-9f3a1c2d4e5f6a7b-1","reason":"answered","ts":1796947204}
 {"event":"keep_awake","keep_awake":true,"ts":1796947201}
 {"event":"state","state":"running","ts":1796947202}
 {"event":"ping","ts":1796947217}
+{"event":"usb","action":"unplugged","id":"1-1.2","kind":"tty","revision":9,"ts":1796947290}
+{"event":"show_qr","mode":"brief","payload":"PKD1:Z6AW50…","title":"pockd to mac","expires_sec":60,"ts":1796947300}
 ```
 
 `ts` is Unix seconds. `body` is always present on `notify` (`""` when empty). Control characters are JSON-escaped (`\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`, and `\u00XX` for other C0 bytes and `DEL`).
@@ -368,6 +552,7 @@ Bridge connections are accounted separately from control connections:
 | `notify` | burst `5`, refill 2 per s | same |
 | `ask` | burst `3`, refill 1 per 2 s | same |
 | `keep_awake` `on` / `off` | burst `3`, refill 1 per s | same; a read-only `keep_awake` `status` query is not charged |
+| `show_qr` | burst `2`, refill 1 per 5 s | same; the budget is independent of `notify` and `keep_awake` |
 | `focus_app` | once per 3 s | `{"ok":true,"delivered":0,"throttled":true}` |
 
 The token buckets are daemon-wide per command, so opening more bridge connections does not buy more budget. `BRIDGE_EMIT` from an authenticated control client is **not** rate limited; the limits exist to bound an untrusted container, not the paired app. A 17th bridge connection is refused with `{"ok":false,"error":"too many clients"}`.
@@ -377,9 +562,10 @@ The token buckets are daemon-wide per command, so opening more bridge connection
 ```json
 {"cmd":"open_url","url":"http://127.0.0.1:52341/"}
 {"cmd":"notify","title":"Build finished","body":"3 warnings","url":"https://nonbiri.dev/x","tag":"agent:build"}
-{"cmd":"ask","title":"Pick theme","body":"Choose one or type a reply","choices":["OLED Dark","Warm Amber"],"allow_text":true,"timeout_sec":300,"tag":"agent:theme"}
+{"cmd":"ask","title":"Pick theme","body":"Choose one or type a reply","choices":["OLED Dark","Warm Amber"],"allow_text":true,"timeout_sec":300,"tag":"agent:theme","session":"work"}
 {"cmd":"keep_awake","action":"on"}
 {"cmd":"focus_app"}
+{"cmd":"show_qr","mode":"brief","payload":"PKD1:Z6AW50…","title":"pockd to mac","expires_sec":60}
 ```
 
 Unknown fields are rejected. `body`, `url`, and `tag` may be `null` (treated as absent). The parser enforces strict JSON: duplicate keys, trailing data, raw control characters, unpaired surrogates, leading zeros in numbers, more than `64` members in a single object, and nesting deeper than 32 levels are rejected. Maximum document size is `65536` bytes. `focus_app` is rate-limited to once every 3 seconds.
@@ -397,8 +583,12 @@ Every text field must be well-formed UTF-8 (no overlong forms, no encoded surrog
 | `choices` | array of 0..3 strings, each 1..40 bytes, single line, no control characters |
 | `allow_text` | boolean (default `true`; must be `true` when `choices` is empty) |
 | `timeout_sec` | integer 1..3600 (default `300`) |
+| `session` | optional, the same charset and 32-byte cap as a PTY session name, never starting with `-` or `.`; an empty string is treated as unset. `ask-android` fills it from `POCKD_SESSION`, which the daemon exports into every PTY, so the app can raise the waiting indicator on exactly the tab that blocked |
 | `reply` | 1..500 bytes, no control characters except `\n` |
 | `action` | `on`, `off`, or `status` |
+| `mode` | `brief` or `bundle` |
+| `payload` | 16..2800 bytes. `PKD1:` → the rest must stay inside the RFC 9285 base45 alphabet (`0-9 A-Z space $%*+-./:`); `PKD1B:` → the rest must stay inside the base64url alphabet; `pockd-handoff://v1/` → at most 512 bytes of printable ASCII (`0x21..0x7E`) with the same unsafe-byte deny-list as `url`. Anything else, including the laptop-only `PKDK1:` pairing form, is refused — the container can never make the phone display a pairing key |
+| `expires_sec` | integer 1..300 (default `60`) |
 
 ### 4.3 Responses
 
@@ -412,7 +602,7 @@ Every text field must be well-formed UTF-8 (no overlong forms, no encoded surrog
 
 ### 4.4 Bridge CLI exit codes
 
-`open-url`, `notify-android`, `ask-android`, and `keep-awake` share one exit code contract:
+`open-url`, `notify-android`, `ask-android`, `keep-awake`, and `pockd-handoff` share one exit code contract:
 
 | Code | Meaning |
 |---|---|
@@ -420,7 +610,9 @@ Every text field must be well-formed UTF-8 (no overlong forms, no encoded surrog
 | `2` | Invalid arguments, rejected locally before any I/O |
 | `3` | Bridge socket missing, refused, timed out, or malformed response |
 | `4` | Daemon rejected or cancelled the request (`{"ok":false}`) |
-| `5` | `ask-android` timed out waiting for a user reply |
+| `5` | `ask-android` timed out waiting for a user reply, or a handoff transfer deadline passed |
+| `6` | `pockd-handoff` only: the secret scanner refused to export the payload |
+| `7` | `pockd-handoff` only: a hash, AEAD tag, MAC, or base commit failed verification |
 
 ## 5. Interactive PTY frames
 
@@ -513,10 +705,18 @@ On detach, the daemon sends `SIGHUP` to the attach process, waits up to 1 second
 | `--context-home <path>` | `<mount-point><home>` | Override home directory for `SYNC_CONTEXT` (host tests) |
 | `--dns <address>` | unset | Override Android `net.dns*` lookup (repeatable) |
 | `--auto-start` | off | Start the container automatically during daemon startup |
+| `--no-usb` | off | Hard disable: `usb_policy` reports `off` and all three USB verbs refuse with `ERR usb passthrough is disabled` |
+| `--usb-max-grants <n>` | `8` | Concurrent per-device USB grants, `1`..`8` |
+| `--usb-hard-revoke` | off | On `USB_REVOKE` of a serial port, also open the host tty `O_RDONLY \| O_NOCTTY \| O_NONBLOCK` and issue `TIOCVHANGUP`, so descriptors another process already holds return `EIO`. Off by default because `open()` on a USB serial node raises DTR and resets Arduino- and ESP32-class boards |
+| `--log-file <path>` | unset | Append diagnostics to this file with bounded rotation. Opened `O_WRONLY \| O_CREAT \| O_APPEND \| O_CLOEXEC \| O_NOFOLLOW \| O_NONBLOCK` and refused unless `fstat` reports a regular file, so a symlinked or FIFO path never becomes a log. Refused outright when it is inside the bridge runtime directory, equal to the token file, or inside the rootfs. `stdout` and `stderr` are `dup2`-ed onto it and survive the `SELF_UPDATE` re-exec, which reopens the same path |
+| `--log-max-bytes <n>` | `1048576` | Rotate once the log reaches this size. `0` disables rotation; any other value is clamped to `65536..16777216`. The size check runs at most once per 60 seconds from the poll loop plus once on shutdown |
+| `--log-keep <n>` | `1` | Rotated generations to keep as `<path>.1`..`<path>.<n>`, maximum `3`. Total bytes on disk are bounded by `(n + 1) × log_max_bytes`; any live log or generation already past that bound is unlinked at open and at every rotation rather than promoted, so a legacy unbounded log cannot be retained |
 | `--host-pty` | off | Serve a host PTY without container mounts or namespaces |
 | `--host-shell <path>` | `/bin/sh` | Shell used with `--host-pty` |
 | `--allow-loose-token-mode` | off | Warn instead of failing when token file is not mode `0600` |
 | `--update-pubkey-file <path>` | unset | Replace the pinned `SELF_UPDATE` key with 64 hex characters read from this file. Compiled only into `pockd-host` and `daemon_test` (`-DPOCKD_ALLOW_TEST_PUBKEY`); the release `arm64` binary rejects the option as unknown, which `daemon/build-daemon.sh` verifies |
+| `--usb-sysfs-root <path>` | `/sys` | Enumerate USB devices under a fake `sysfs` root and skip the `f_type` magic check. Compiled only into `pockd-host` and `daemon_test` (`-DPOCKD_ALLOW_TEST_USB_ROOT`); `daemon/build-daemon.sh` verifies the string is absent from the release `arm64` binary |
+| `--usb-dev-root <path>` | `/dev` | Resolve USB device nodes under a fake `/dev` root, same build guard and the same release assertion |
 | `-V`, `--version` | n/a | Print `pockd <version>` and exit |
 | `-h`, `--help` | n/a | Print usage summary and exit |
 
@@ -530,6 +730,7 @@ On detach, the daemon sends `SIGHUP` to the attach process, waits up to 1 second
 | PTY session | `pockd-pty` | `300` |
 | `tmux` helper | `pockd-tmux` | `300` |
 | `e2fsck` helper | `pockd-fsck` | inherited |
+| USB node helper | `pockd-usb` | inherited |
 
 Distinct process names mean `pkill -x pockd` can never hit container init, the supervisor, or a user session. Every forked child clears the inherited signal stop descriptor and resets `SIGTERM`, `SIGINT`, `SIGPWR`, `SIGHUP`, `SIGPIPE`, and `SIGCHLD` to `SIG_DFL` before `execve`, so container shell pipelines do not inherit the daemon's `SIGPIPE = SIG_IGN` (which would otherwise turn a normal `cmd | head` into a hung writer) and a child can never write into the daemon's stop pipe. Every child also closes all inherited descriptors above `stderr` using an allocation-free, async-signal-safe path: `SYS_close_range`, then a stack-buffered `SYS_getdents64` walk of `/proc/self/fd`, then a bounded `close()` loop.
 
@@ -540,10 +741,18 @@ Distinct process names mean `pkill -x pockd` can never hit container init, the s
 - `daemon/TokenAuth.h`: SHA-256 and HMAC-SHA256, the `AUTH_CHALLENGE` proof construction, 64-hex validation, constant-time compare, `0600` / uid-0 token file reader
 - `daemon/Ed25519.h`: SHA-512 and strict RFC 8032 Ed25519 verification in pure C++20 with no external library, 5x51-bit field arithmetic mod `2^255 - 19`, canonical point decoding, small-order rejection, `S < L` scalar checks
 - `daemon/SelfUpdate.h`: pinned release key, canonical six-line manifest parser, semantic version comparison, `/proc/self/exe` resolution, staging, `--version` smoke probe, atomic install and rollback
-- `daemon/BridgeValidator.h`: strict JSON parser/serialiser and bridge field validation
+- `daemon/BridgeValidator.h`: strict JSON parser/serialiser and bridge field validation, including `show_qr`
+- `daemon/HandoffValidator.h`: pure, syscall-free `HANDOFF_WRITE` argument parsing, handoff id and kind validation, and the `show_qr` payload charset rules
 - `daemon/Protocol.h`: binary PTY frame codec, control command parser, bounded line reader
 - `daemon/DnsSync.h`: `resolv.conf` formatting, IPv4/IPv6 validation, fallbacks
 - `daemon/MountPlan.h`: mount and unmount specification for host and container scopes
-- `daemon/ContainerRuntime.h`: loop device, mounts, namespaces, `pivot_root`, capability allow-list, atomic context sync, PTY sessions
-- `daemon/Server.h`: `poll()` + `std::thread` server, event bus, prompt correlation, session manager
+- `daemon/UsbPolicy.h`: pure, syscall-free USB policy engine — sysfs name, tty name, fingerprint and node validation, the device-class deny-list and allow-list, Lockdown rules, descriptor sanitising, `uevent` parsing, and the `USB_LIST` / `USB_GRANT` / `USB_REVOKE` wire serialisers
+- `daemon/UsbPassthrough.h`: `sysfs` enumeration without shell-outs or `libudev`, host node `fstatat` identity checks, the in-memory grant table, and the `NETLINK_KOBJECT_UEVENT` monitor with its periodic sweep
+- `daemon/ContainerRuntime.h` + `daemon/ContainerRuntime.cpp`: lifecycle, mounts, namespaces, `pivot_root`, capability allow-list, PTY sessions
+- `daemon/ContainerRuntimeFs.cpp`: rootfs image, loop device, `e2fsck`/`resize2fs`, atomic context sync, `O_NOFOLLOW` handoff writes, kit helper install
+- `daemon/ContainerRuntimeUsb.cpp`: USB device node `mknod`/`unlink`, TTY hangup, node holders
+- `daemon/Server.h` + `daemon/Server.cpp`: `poll()` + `std::thread` server, auth, event bus, session manager, self update
+- `daemon/ServerBridge.cpp`: bridge commands, prompt correlation, `ask`/`notify`/`open_url`/`show_qr`
+- `daemon/ServerUsb.cpp`: USB commands, grants, sweep, uevent monitor
+- `daemon/UniqueFd.h`: move-only RAII descriptor wrapper
 - `daemon/pockd.cpp`: CLI options, signals, `main`

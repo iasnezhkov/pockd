@@ -9,6 +9,7 @@ import {
   buildAuthChallengeLine,
   buildAuthProofLine,
   buildCheckRootfsUnmountedCommand,
+  buildCheckLogFileCommand,
   buildCheckSetsidCommand,
   buildCleanupStagedPathCommand,
   buildDaemonLogTailCommand,
@@ -681,11 +682,19 @@ export async function runInstallation({
 
         const setsidRes = await runRoot(buildCheckSetsidCommand());
         const hasSetsid = String(setsidRes.stdout ?? setsidRes.output ?? '').trim() === 'YES';
+        const logFileRes = await runRoot(buildCheckLogFileCommand());
+        const hasLogFile = String(logFileRes.stdout ?? logFileRes.output ?? '').trim() === 'YES';
+        log(
+          hasLogFile
+            ? `[launch] the daemon owns ${DEVICE_PATHS.LOG} with bounded rotation`
+            : `[launch] legacy daemon without --log-file; ${DEVICE_PATHS.LOG} is unbounded`,
+        );
         const startCmd = buildDaemonStartCommand({
           distro: validDistro,
           port: validPort,
           rootfsArgs: launchPlan.args,
           hasSetsid,
+          hasLogFile,
         });
         log(`[launch] starting pockd on 127.0.0.1:${validPort} (${launchPlan.launchMode})`);
         const startRes = await runRoot(startCmd);

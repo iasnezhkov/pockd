@@ -2,6 +2,7 @@
 /rootfs/build/
 /app/build/
 /build/
+/bench-out/
 /.gradle/
 /.kotlin/
 /.idea/
@@ -15,6 +16,7 @@
 *.img.gz
 *.img.xz
 *.apk
+*.pyz
 *.tar
 *.log
 __pycache__/

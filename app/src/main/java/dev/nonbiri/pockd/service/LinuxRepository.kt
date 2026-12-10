@@ -9,6 +9,8 @@ import android.net.ConnectivityManager
 import android.net.LinkProperties
 import androidx.core.content.edit
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -28,10 +30,22 @@ import dev.nonbiri.pockd.protocol.DaemonEndpoint
 import dev.nonbiri.pockd.protocol.DaemonEvent
 import dev.nonbiri.pockd.protocol.DaemonStatus
 import dev.nonbiri.pockd.protocol.DaemonUpgradeRequiredException
+import dev.nonbiri.pockd.protocol.HandoffCodec
+import dev.nonbiri.pockd.protocol.HandoffCrypto
+import dev.nonbiri.pockd.protocol.HandoffKind
+import dev.nonbiri.pockd.protocol.HandoffLanClient
+import dev.nonbiri.pockd.protocol.HandoffLaunch
+import dev.nonbiri.pockd.protocol.HandoffPairingStore
+import dev.nonbiri.pockd.protocol.HandoffPointerCodec
 import dev.nonbiri.pockd.protocol.KeepAwakeAction
+import dev.nonbiri.pockd.protocol.ProtocolFrames
 import dev.nonbiri.pockd.protocol.ResizeResult
 import dev.nonbiri.pockd.protocol.SessionInfo
 import dev.nonbiri.pockd.protocol.TokenStore
+import dev.nonbiri.pockd.protocol.UsbDeviceSummary
+import dev.nonbiri.pockd.protocol.UsbGrantResult
+import dev.nonbiri.pockd.protocol.UsbInventory
+import dev.nonbiri.pockd.protocol.UsbRevokeResult
 
 enum class DaemonMode {
     LOOPBACK,
@@ -58,6 +72,20 @@ enum class Feedback {
     UPDATE_PERMISSION_REQUIRED,
     DAEMON_UPDATED,
     ROOTFS_RESIZED,
+    KIT_LAUNCHED,
+    KIT_RELAUNCHED,
+    KIT_ATTACHED,
+    KIT_INSTALLED,
+    USB_GRANTED,
+    USB_REVOKED_HOLDERS,
+    USB_REVOKED,
+    USB_UNPLUGGED,
+    USB_LOCKDOWN_REFUSED,
+    HANDOFF_IMPORTED,
+    HANDOFF_LAUNCHED,
+    HANDOFF_PAIRED,
+    HANDOFF_FORGOTTEN,
+    HANDOFF_PUT_UNSUPPORTED,
     FAILED,
 }
 
@@ -71,6 +99,11 @@ data class LinuxState(
     val sessions: List<SessionInfo> = emptyList(),
     val tabs: List<String> = listOf(PtySessionController.DEFAULT_SESSION),
     val keepAwake: Boolean = false,
+    val keepAwakeTimeout: KeepAwakeTimeout = KeepAwakeTimeout.OFF,
+    val keepAwakeFloor: BatteryFloor = BatteryFloor.P15,
+    val keepAwakeTrip: GuardTrip = GuardTrip.NONE,
+    val keepAwakeRemainingMinutes: Int = -1,
+    val keepAwakeTripPercent: Int = -1,
     val allowSudo: Boolean = true,
     val sudoRestartRequired: Boolean = false,
     val osc52Clipboard: Boolean = false,
@@ -83,6 +116,11 @@ data class LinuxState(
     val includeSystemContext: Boolean = true,
     val userContext: String = "",
     val update: UpdateState = UpdateState(),
+    val kits: KitProbe? = null,
+    val kitsRefreshing: Boolean = false,
+    val kitsMessage: String? = null,
+    val usb: UsbState = UsbState(),
+    val handoff: HandoffState = HandoffState(),
 ) {
     companion object {
         const val DEFAULT_FONT_SP: Int = 13
@@ -103,7 +141,8 @@ class LinuxRepository(context: Context) {
     private val loopbackClient = DaemonClient(DaemonEndpoint.Tcp(), tokenStore::read)
     private val unixClient = DaemonClient(DaemonEndpoint.UnixSocket(), tokenStore::read)
 
-    val controller: PtySessionController = PtySessionController(scope, ::client, ::onTerminalClipboardWrite)
+    val controller: PtySessionController =
+        PtySessionController(scope, ::client, ::onTerminalClipboardWrite, ::onSessionOutput)
 
     private val stateFlow = MutableStateFlow(
         LinuxState(
@@ -111,6 +150,12 @@ class LinuxRepository(context: Context) {
             softKeys = preferences.getBoolean(KEY_SOFT_KEYS, true),
             fullscreen = preferences.getBoolean(KEY_FULLSCREEN, true),
             osc52Clipboard = preferences.getBoolean(KEY_OSC52_CLIPBOARD, false),
+            keepAwakeTimeout = WakeLockPolicy.timeoutFromMinutes(
+                preferences.getInt(KEY_KEEP_AWAKE_TIMEOUT_MIN, KeepAwakeTimeout.OFF.minutes),
+            ),
+            keepAwakeFloor = WakeLockPolicy.floorFromPercent(
+                preferences.getInt(KEY_KEEP_AWAKE_FLOOR_PCT, BatteryFloor.P15.percent),
+            ),
             includeSystemContext = preferences.getBoolean(KEY_INCLUDE_SYSTEM_CONTEXT, true),
             userContext = preferences.getString(KEY_USER_CONTEXT, "").orEmpty(),
             update = UpdateState(
@@ -122,6 +167,28 @@ class LinuxRepository(context: Context) {
 
     private val foregroundFlow = MutableStateFlow(false)
     val foreground: StateFlow<Boolean> = foregroundFlow.asStateFlow()
+
+    private val rearmFlow = MutableStateFlow(0L)
+    val keepAwakeRearm: StateFlow<Long> = rearmFlow.asStateFlow()
+
+    private val tabActivityFlow = MutableStateFlow<Map<String, TabActivitySignals>>(emptyMap())
+    val tabActivity: StateFlow<Map<String, TabActivitySignals>> = tabActivityFlow.asStateFlow()
+
+    @Volatile
+    private var pendingBundle: ByteArray? = null
+
+    private val launchedKits: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val pendingAskIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val pendingAskSessions = ConcurrentHashMap<String, String>()
+    private val kitDoneNotices = ConcurrentHashMap<String, Long>()
+    private val kitsAutoProbed = AtomicBoolean(false)
+    private val pendingAskSessionNames: Set<String> get() = pendingAskSessions.values.toSet()
+    private val kitMutex = Mutex()
+    private val usbMutex = Mutex()
+    private val handoffMutex = Mutex()
+
+    val pairingStore: HandoffPairingStore =
+        HandoffPairingStore(File(appContext.filesDir, HandoffPairingStore.FILE_NAME))
 
     fun client(): DaemonClient =
         if (File(DaemonEndpoint.DEFAULT_UNIX_PATH).exists()) unixClient else loopbackClient
@@ -158,10 +225,70 @@ class LinuxRepository(context: Context) {
         stateFlow.update { current -> current.copy(osc52Clipboard = enabled) }
     }
 
+    fun setKeepAwakeTimeout(timeout: KeepAwakeTimeout) {
+        preferences.edit { putInt(KEY_KEEP_AWAKE_TIMEOUT_MIN, timeout.minutes) }
+        stateFlow.update { current -> current.copy(keepAwakeTimeout = timeout) }
+    }
+
+    fun setKeepAwakeFloor(floor: BatteryFloor) {
+        preferences.edit { putInt(KEY_KEEP_AWAKE_FLOOR_PCT, floor.percent) }
+        stateFlow.update { current -> current.copy(keepAwakeFloor = floor) }
+    }
+
+    fun requestKeepAwakeRearm() {
+        rearmFlow.update { current -> current + 1L }
+    }
+
+    fun persistKeepAwakeArm(armedAtElapsedMs: Long, bootMarkerMs: Long) {
+        preferences.edit {
+            putLong(KEY_KEEP_AWAKE_ARMED_AT, armedAtElapsedMs)
+            putLong(KEY_KEEP_AWAKE_ARMED_BOOT, bootMarkerMs)
+        }
+    }
+
+    fun restoreKeepAwakeGuard(nowElapsedMs: Long, nowWallClockMs: Long): GuardState =
+        WakeLockPolicy.restore(
+            storedArmedAtElapsedMs = preferences.getLong(KEY_KEEP_AWAKE_ARMED_AT, 0L),
+            storedBootMarkerMs = preferences.getLong(KEY_KEEP_AWAKE_ARMED_BOOT, Long.MIN_VALUE),
+            nowElapsedMs = nowElapsedMs,
+            nowWallClockMs = nowWallClockMs,
+        )
+
+    fun publishKeepAwakeGuard(trip: GuardTrip, remainingMinutes: Int, trippedAtPercent: Int) {
+        stateFlow.update { current ->
+            if (current.keepAwakeTrip == trip &&
+                current.keepAwakeRemainingMinutes == remainingMinutes &&
+                current.keepAwakeTripPercent == trippedAtPercent
+            ) {
+                current
+            } else {
+                current.copy(
+                    keepAwakeTrip = trip,
+                    keepAwakeRemainingMinutes = remainingMinutes,
+                    keepAwakeTripPercent = trippedAtPercent,
+                )
+            }
+        }
+    }
+
+    fun cancelUpdateDownload() {
+        AppUpdater.cancelDownload()
+    }
+
     fun setIncludePrereleases(enabled: Boolean) {
         preferences.edit { putBoolean(KEY_INCLUDE_PRERELEASES, enabled) }
         stateFlow.update { current ->
             current.copy(update = current.update.copy(includePrereleases = enabled))
+        }
+    }
+
+    fun setUsbDialogOpen(open: Boolean) {
+        stateFlow.update { current ->
+            if (current.usb.dialogOpen == open) {
+                current
+            } else {
+                current.copy(usb = current.usb.copy(dialogOpen = open))
+            }
         }
     }
 
@@ -173,6 +300,134 @@ class LinuxRepository(context: Context) {
 
     fun publishFeedback(kind: Feedback, detail: String? = null) {
         stateFlow.update { current -> current.copy(feedback = kind, feedbackDetail = detail) }
+    }
+
+    private fun nowMs(): Long = System.nanoTime() / 1_000_000L
+
+    private fun onSessionOutput(session: String, atMs: Long) {
+        tabActivityFlow.update { current ->
+            TabActivityState.update(current, session) { TabActivityState.onOutput(it, atMs) }
+        }
+    }
+
+    fun noteTabFocus(session: String) {
+        if (session.isEmpty()) {
+            return
+        }
+        val at = nowMs()
+        tabActivityFlow.update { current ->
+            val cleared = TabActivityState.update(current, session) {
+                TabActivityState.onCleared(it, at)
+            }
+            if (pendingAskSessionNames.contains(session)) {
+                TabActivityState.reassert(cleared, session, at)
+            } else {
+                cleared
+            }
+        }
+    }
+
+    fun noteTabInput() {
+        noteTabFocus(controller.session.value)
+    }
+
+    private fun applySessionActivity(sessions: List<SessionInfo>) {
+        val activity = sessions
+            .filter { it.activityEpochSeconds > 0L }
+            .associate { it.name to it.activityEpochSeconds }
+        if (activity.isEmpty()) {
+            return
+        }
+        val wallClock = System.currentTimeMillis()
+        val monotonic = nowMs()
+        tabActivityFlow.update { current ->
+            TabActivityState.applyActivity(current, activity, wallClock, monotonic)
+        }
+    }
+
+    private fun raiseTabAttention(at: Long, askSession: String): String {
+        val current = stateFlow.value
+        val target = TabActivityState.attentionTarget(
+            tabActivityFlow.value,
+            current.tabs,
+            controller.session.value,
+            askSession,
+        ) ?: return ""
+        tabActivityFlow.update { signals ->
+            TabActivityState.update(signals, target) { TabActivityState.onAttention(it, at) }
+        }
+        return target
+    }
+
+    private fun clearAllTabAttention() {
+        val at = nowMs()
+        tabActivityFlow.update { signals ->
+            var next = signals
+            for (name in signals.keys) {
+                next = TabActivityState.update(next, name) {
+                    TabActivityState.onCleared(it, at)
+                }
+            }
+            next
+        }
+    }
+
+    suspend fun refreshKits(): Result<KitProbe> = kitMutex.withLock {
+        val current = stateFlow.value
+        if (!current.paired || !current.reachable || !current.status.isRunning) {
+            stateFlow.update { it.copy(kits = null, kitsRefreshing = false) }
+            return@withLock Result.failure(IllegalStateException("container is not running"))
+        }
+        stateFlow.update { it.copy(kitsRefreshing = true, kitsMessage = null) }
+        val reply = withContext(Dispatchers.IO) { client().probeKits() }
+        val parsed = reply.mapCatching { json -> KitProbeParser.parse(json).getOrThrow() }
+        parsed.fold(
+            onSuccess = { probe ->
+                stateFlow.update {
+                    it.copy(kits = probe, kitsRefreshing = false, kitsMessage = null)
+                }
+            },
+            onFailure = { error ->
+                stateFlow.update {
+                    it.copy(
+                        kits = null,
+                        kitsRefreshing = false,
+                        kitsMessage = error.message ?: "kit probe failed",
+                    )
+                }
+            },
+        )
+        parsed
+    }
+
+    fun launchKit(id: String): KitLaunchOutcome? {
+        val command = KitCatalog.installCommand(id) ?: return null
+        val session = KitCatalog.sessionName(id)
+        val known = stateFlow.value.sessions.any { it.name == session } ||
+            launchedKits.contains(session)
+        val signals = tabActivityFlow.value[session]
+        val kind = KitRules.launchKind(
+            sessionKnown = known,
+            lastOutputAtMs = signals?.lastOutputAtMs ?: TabActivitySignals.NEVER,
+            nowMs = nowMs(),
+        )
+        val cols = controller.currentCols()
+        val rows = controller.currentRows()
+        if (kind == KitLaunchKind.RESTARTED) {
+            launchedKits.add(session)
+            scope.launch {
+                withContext(Dispatchers.IO) { client().killSession(session) }
+                attachSession(session, cols, rows)
+                controller.sendText(command)
+            }
+            return KitLaunchOutcome(session, kind)
+        }
+        attachSession(session, cols, rows)
+        if (kind != KitLaunchKind.ATTACHED) {
+            launchedKits.add(session)
+            controller.sendText(command)
+        }
+        return KitLaunchOutcome(session, kind)
     }
 
     private fun onTerminalClipboardWrite(text: String) {
@@ -241,13 +496,28 @@ class LinuxRepository(context: Context) {
                 sudoRestartRequired = status.getOrNull()?.let {
                     it.isRunning && it.allowSudo != it.activeAllowSudo
                 } ?: false,
+                usb = UsbStateRules.applyStatus(current.usb, parsed),
             )
         }
-        if (status.isSuccess && parsed.isRunning) {
-            if (syncService) {
-                ensureServiceRunning()
-            }
-            syncContextIfNeeded()
+        val liveTabs = stateFlow.value.tabs
+        launchedKits.retainAll(liveTabs.toSet())
+        tabActivityFlow.update { current -> TabActivityState.retain(current, liveTabs) }
+        if (!status.isSuccess || !parsed.isRunning) {
+            kitsAutoProbed.set(false)
+            return
+        }
+        applySessionActivity(sessions)
+        if (syncService) {
+            ensureServiceRunning()
+        }
+        syncContextIfNeeded()
+        if (UsbStateRules.needsRelist(stateFlow.value.usb, parsed)) {
+            refreshUsb()
+        }
+        if (stateFlow.value.kits == null && !stateFlow.value.kitsRefreshing &&
+            kitsAutoProbed.compareAndSet(false, true)
+        ) {
+            refreshKits()
         }
     }
 
@@ -318,8 +588,18 @@ class LinuxRepository(context: Context) {
         val outcome = withContext(Dispatchers.IO) { client().stop() }
         outcome.onSuccess {
             preferences.edit { remove(KEY_SYNCED_CONTEXT_HASH) }
+            launchedKits.clear()
+            pendingAskIds.clear()
+            pendingAskSessions.clear()
+            tabActivityFlow.value = emptyMap()
             stateFlow.update { current ->
-                current.copy(tabs = listOf(PtySessionController.DEFAULT_SESSION))
+                current.copy(
+                    tabs = listOf(PtySessionController.DEFAULT_SESSION),
+                    kits = null,
+                    kitsRefreshing = false,
+                    kitsMessage = null,
+                    usb = current.usb.copy(grants = emptyList(), listed = false),
+                )
             }
             LinuxContainerService.stopService(appContext)
         }
@@ -378,6 +658,66 @@ class LinuxRepository(context: Context) {
         withContext(Dispatchers.IO) { client().resizeRootfs(targetMb) }
     }
 
+    suspend fun refreshUsb(): Result<UsbInventory> = usbMutex.withLock {
+        val current = stateFlow.value
+        if (!current.paired || !current.reachable || !current.status.usbSupported) {
+            stateFlow.update { it.copy(usb = it.usb.copy(listing = false, listed = false)) }
+            return@withLock Result.failure(IllegalStateException("usb passthrough is not supported"))
+        }
+        stateFlow.update { it.copy(usb = it.usb.copy(listing = true, lastError = null)) }
+        val reply = withContext(Dispatchers.IO) { client().usbList() }
+        reply.fold(
+            onSuccess = { inventory ->
+                stateFlow.update { it.copy(usb = UsbStateRules.applyInventory(it.usb, inventory)) }
+            },
+            onFailure = { error ->
+                stateFlow.update {
+                    it.copy(
+                        usb = it.usb.copy(
+                            listing = false,
+                            lastError = error.message ?: "usb list failed",
+                        ),
+                    )
+                }
+            },
+        )
+        reply
+    }
+
+    suspend fun grantUsb(
+        device: UsbDeviceSummary,
+        kindOverride: String? = null,
+        nodeOverride: String? = null,
+    ): Result<UsbGrantResult> = guarded {
+        val policy = stateFlow.value.usb.policy
+        val kind = kindOverride ?: UsbStateRules.grantKindFor(device, policy)
+            ?: return@guarded Result.failure(
+                IllegalStateException("raw usb access is refused in lockdown mode"),
+            )
+        val node = nodeOverride ?: UsbStateRules.grantNodeFor(device, kind)
+        val outcome = withContext(Dispatchers.IO) {
+            client().usbGrant(device.id, device.fingerprint, kind, node)
+        }
+        outcome.onSuccess { refreshUsb() }
+        outcome.onFailure { error ->
+            stateFlow.update {
+                it.copy(usb = it.usb.copy(lastError = error.message ?: "usb grant failed"))
+            }
+        }
+        outcome
+    }
+
+    suspend fun revokeUsb(id: String): Result<UsbRevokeResult> = guarded {
+        val outcome = withContext(Dispatchers.IO) { client().usbRevoke(id) }
+        outcome.onSuccess { refreshUsb() }
+        outcome.onFailure { error ->
+            stateFlow.update {
+                it.copy(usb = it.usb.copy(lastError = error.message ?: "usb revoke failed"))
+            }
+        }
+        outcome
+    }
+
     suspend fun checkForUpdates() {
         val includePre = stateFlow.value.update.includePrereleases
         stateFlow.update { current ->
@@ -434,6 +774,7 @@ class LinuxRepository(context: Context) {
         }
         try {
             val release = stateFlow.value.update.latestRelease ?: return
+            AppUpdater.resetCancellation()
             stateFlow.update { current ->
                 current.copy(
                     update = current.update.copy(
@@ -484,7 +825,7 @@ class LinuxRepository(context: Context) {
                                 downloading = false,
                                 downloadBytes = 0L,
                                 downloadTotalBytes = -1L,
-                                message = error.message ?: "Download failed",
+                                message = failureMessage(error, "Download failed"),
                             ),
                         )
                     }
@@ -533,6 +874,7 @@ class LinuxRepository(context: Context) {
                 }
                 return
             }
+            AppUpdater.resetCancellation()
             stateFlow.update { st ->
                 st.copy(
                     update = st.update.copy(
@@ -563,17 +905,17 @@ class LinuxRepository(context: Context) {
                             updatingDaemon = false,
                             downloadBytes = 0L,
                             downloadTotalBytes = -1L,
-                            message = error.message ?: "Daemon download failed",
+                            message = failureMessage(error, "Daemon download failed"),
                         ),
                     )
                 }
-                publishFeedback(Feedback.FAILED, error.message)
+                if (error !is UpdateCancelledException) {
+                    publishFeedback(Feedback.FAILED, error.message)
+                }
                 return
             }
             val result = withContext(Dispatchers.IO) { client().selfUpdate(bundle.binaryFile, bundle.sigBytes) }
-            if (result.isSuccess) {
-                runCatching { bundle.binaryFile.delete() }
-            }
+            runCatching { bundle.binaryFile.delete() }
             result.fold(
                 onSuccess = { outcome ->
                     controller.detach()
@@ -645,8 +987,36 @@ class LinuxRepository(context: Context) {
         }
     }
 
-    suspend fun replyToAsk(id: String, reply: String): Result<Unit> =
-        withContext(Dispatchers.IO) { client().bridgeReply(id, reply) }
+    suspend fun replyToAsk(id: String, reply: String): Result<Unit> {
+        val delivered = withContext(Dispatchers.IO) { client().bridgeReply(id, reply) }
+        if (delivered.isSuccess) {
+            resolveAsk(id)
+        }
+        return delivered
+    }
+
+    private fun acceptKitDoneNotice(kitId: String, atMs: Long): Boolean {
+        val previous = kitDoneNotices.put(kitId, atMs)
+        if (previous != null && atMs - previous < KIT_DONE_DEBOUNCE_MS) {
+            kitDoneNotices[kitId] = previous
+            return false
+        }
+        return true
+    }
+
+    private fun resolveAsk(id: String) {
+        pendingAskIds.remove(id)
+        val session = pendingAskSessions.remove(id)
+        val at = nowMs()
+        if (session != null) {
+            tabActivityFlow.update { signals ->
+                TabActivityState.update(signals, session) { TabActivityState.onCleared(it, at) }
+            }
+        }
+        if (pendingAskIds.isEmpty()) {
+            clearAllTabAttention()
+        }
+    }
 
     suspend fun saveAgentContext(includeSystem: Boolean, userPrompt: String): Result<Boolean> {
         preferences.edit {
@@ -669,8 +1039,12 @@ class LinuxRepository(context: Context) {
 
     private suspend fun syncContext(force: Boolean): Result<Unit> {
         val current = stateFlow.value
-        val composed = AgentContext.compose(current.includeSystemContext, current.userContext)
-        val digest = AgentContext.fingerprint(composed)
+        val composed = AgentContext.compose(
+            current.includeSystemContext,
+            current.userContext,
+            setOf(AgentCapability.HANDOFF),
+        )
+        val digest = AgentContext.syncFingerprint(composed, current.status.version)
         if (!force && preferences.getString(KEY_SYNCED_CONTEXT_HASH, "") == digest) {
             return Result.success(Unit)
         }
@@ -690,6 +1064,7 @@ class LinuxRepository(context: Context) {
             }
             current.copy(tabs = updated)
         }
+        noteTabFocus(session)
         controller.attach(session, cols, rows)
     }
 
@@ -788,7 +1163,380 @@ class LinuxRepository(context: Context) {
                     )
                 }
 
+            is DaemonEvent.Ask -> {
+                pendingAskIds.add(event.id)
+                val flagged = raiseTabAttention(nowMs(), event.session)
+                if (flagged.isNotEmpty()) {
+                    pendingAskSessions[event.id] = flagged
+                }
+            }
+
+            is DaemonEvent.AskClosed -> {
+                resolveAsk(event.id)
+            }
+
+            is DaemonEvent.Usb -> {
+                val previous = stateFlow.value.usb
+                val wasGranted = previous.grants.any { it.id == event.id }
+                val label = UsbStateRules.deviceLabel(previous, event.id)
+                stateFlow.update { current ->
+                    current.copy(usb = UsbStateRules.applyEvent(current.usb, event))
+                }
+                if (event.action == ProtocolFrames.USB_ACTION_UNPLUGGED && wasGranted) {
+                    publishFeedback(Feedback.USB_UNPLUGGED, label)
+                }
+                if (previous.dialogOpen || previous.listed) {
+                    scope.launch { refreshUsb() }
+                }
+            }
+
+            is DaemonEvent.Notify -> {
+                val kitId = KitCatalog.doneTagToId(event.tag)
+                if (kitId != null && acceptKitDoneNotice(kitId, nowMs())) {
+                    val label = KitCatalog.byId(kitId)?.titleRes
+                        ?.let { runCatching { appContext.getString(it) }.getOrNull() }
+                        ?: kitId
+                    scope.launch {
+                        val synced = syncContext(force = true)
+                        refreshKits()
+                        if (synced.isSuccess) {
+                            publishFeedback(Feedback.KIT_INSTALLED, label)
+                        } else {
+                            publishFeedback(
+                                Feedback.FAILED,
+                                synced.exceptionOrNull()?.message ?: label,
+                            )
+                        }
+                    }
+                }
+            }
+
             else -> Unit
+        }
+    }
+
+
+    fun openHandoffScan() {
+        stateFlow.update { current ->
+            current.copy(
+                handoff = current.handoff.copy(
+                    scanOpen = true,
+                    pasteOpen = false,
+                    message = null,
+                    notice = null,
+                    senders = pairingStore.senders(),
+                ),
+            )
+        }
+    }
+
+    fun openHandoffPaste() {
+        stateFlow.update { current ->
+            current.copy(
+                handoff = current.handoff.copy(
+                    scanOpen = false,
+                    pasteOpen = true,
+                    message = null,
+                    notice = null,
+                ),
+            )
+        }
+    }
+
+    fun noteHandoffCameraDenied() {
+        stateFlow.update { current ->
+            current.copy(handoff = current.handoff.copy(cameraDenied = true))
+        }
+    }
+
+    fun closeHandoffScan() {
+        stateFlow.update { current ->
+            current.copy(handoff = current.handoff.copy(scanOpen = false, pasteOpen = false))
+        }
+    }
+
+    fun dismissHandoffPreview() {
+        stateFlow.update { current ->
+            current.copy(handoff = current.handoff.copy(preview = null, stage = HandoffStage.IDLE))
+        }
+    }
+
+    fun dismissHandoffQr() {
+        stateFlow.update { current -> current.copy(handoff = current.handoff.copy(qr = null)) }
+    }
+
+    fun dismissHandoffPairing() {
+        stateFlow.update { current -> current.copy(handoff = current.handoff.copy(pairing = null)) }
+    }
+
+    fun refreshHandoffSenders() {
+        stateFlow.update { current ->
+            current.copy(handoff = current.handoff.copy(senders = pairingStore.senders()))
+        }
+    }
+
+    fun markHandoffReviewed() {
+        stateFlow.update { current ->
+            val preview = current.handoff.preview ?: return@update current
+            current.copy(handoff = current.handoff.copy(preview = preview.copy(reviewed = true)))
+        }
+    }
+
+    fun selectHandoffTarget(target: String) {
+        stateFlow.update { current ->
+            val preview = current.handoff.preview ?: return@update current
+            current.copy(
+                handoff = current.handoff.copy(preview = preview.copy(selectedTarget = target)),
+            )
+        }
+    }
+
+    fun selectHandoffAgent(agent: String) {
+        stateFlow.update { current ->
+            val preview = current.handoff.preview ?: return@update current
+            current.copy(handoff = current.handoff.copy(preview = preview.copy(agent = agent)))
+        }
+    }
+
+    fun forgetHandoffSender(kidHex: String) {
+        pairingStore.forget(kidHex)
+        refreshHandoffSenders()
+        publishFeedback(Feedback.HANDOFF_FORGOTTEN)
+    }
+
+    fun trustHandoffSender() {
+        val offer = stateFlow.value.handoff.pairing ?: return
+        runCatching { pairingStore.adopt(offer.label, offer.key) }.fold(
+            onSuccess = {
+                stateFlow.update { current ->
+                    current.copy(
+                        handoff = current.handoff.copy(
+                            pairing = null,
+                            senders = pairingStore.senders(),
+                        ),
+                    )
+                }
+                publishFeedback(Feedback.HANDOFF_PAIRED, offer.label)
+            },
+            onFailure = { error -> publishFeedback(Feedback.FAILED, error.message) },
+        )
+    }
+
+    fun importHandoffPayload(raw: String) {
+        val outcome = runCatching { HandoffReader.classify(raw, pairingStore.keys()) }
+        outcome.fold(
+            onSuccess = { scan ->
+                when (scan) {
+                    is HandoffScan.Pairing -> {
+                        val kidHex = HandoffCrypto.toHex(HandoffCrypto.deriveKid(scan.key))
+                        stateFlow.update { current ->
+                            current.copy(
+                                handoff = current.handoff.copy(
+                                    scanOpen = false,
+                                    pasteOpen = false,
+                                    message = null,
+                                    notice = null,
+                                    pairing = HandoffPairingOffer(
+                                        label = scan.label,
+                                        kidHex = kidHex,
+                                        key = scan.key,
+                                        replacedLabel = pairingStore.labelFor(kidHex),
+                                        conflictingKid = pairingStore
+                                            .kidForLabel(scan.label)
+                                            ?.takeIf { it != kidHex },
+                                    ),
+                                ),
+                            )
+                        }
+                    }
+
+                    is HandoffScan.Brief -> stateFlow.update { current ->
+                        current.copy(
+                            handoff = current.handoff.copy(
+                                scanOpen = false,
+                                pasteOpen = false,
+                                message = null,
+                                notice = null,
+                                preview = HandoffReader.briefPreview(
+                                    scan,
+                                    pairingStore.labelFor(scan.kidHex),
+                                    System.currentTimeMillis() / 1000L,
+                                ),
+                            ),
+                        )
+                    }
+
+                    is HandoffScan.Pointer -> stateFlow.update { current ->
+                        current.copy(
+                            handoff = current.handoff.copy(
+                                scanOpen = false,
+                                pasteOpen = false,
+                                message = null,
+                                notice = null,
+                                preview = HandoffReader.pointerPreview(
+                                    scan.pointer,
+                                    pairingStore.labelFor(scan.pointer.kidHex),
+                                ),
+                            ),
+                        )
+                    }
+                }
+            },
+            onFailure = { error ->
+                val unsupported = error is HandoffDirectionException
+                val keepPaste = stateFlow.value.handoff.pasteOpen && !unsupported
+                stateFlow.update { current ->
+                    current.copy(
+                        handoff = current.handoff.copy(
+                            scanOpen = false,
+                            pasteOpen = keepPaste,
+                            notice = if (unsupported) HandoffNotice.PUT_UNSUPPORTED else null,
+                            message = if (unsupported) {
+                                null
+                            } else {
+                                error.message ?: "the handoff payload was refused"
+                            },
+                        ),
+                    )
+                }
+                if (unsupported) {
+                    publishFeedback(Feedback.HANDOFF_PUT_UNSUPPORTED)
+                } else if (!keepPaste) {
+                    publishFeedback(Feedback.FAILED, error.message)
+                }
+            },
+        )
+    }
+
+    suspend fun fetchHandoffBundle(): Result<Unit> = handoffMutex.withLock {
+        val preview = stateFlow.value.handoff.preview
+            ?: return@withLock Result.failure(IllegalStateException("no handoff is pending"))
+        val pointer = preview.pointer
+            ?: return@withLock Result.failure(IllegalStateException("no handoff pointer is pending"))
+        if (pointer.expired(System.currentTimeMillis() / 1000L,
+                HandoffPointerCodec.CLOCK_SKEW_SECONDS)
+        ) {
+            return@withLock Result.failure(IllegalStateException("this handoff pointer expired"))
+        }
+        stateFlow.update { current ->
+            current.copy(handoff = current.handoff.copy(stage = HandoffStage.FETCHING))
+        }
+        val outcome = withContext(Dispatchers.IO) {
+            runCatching {
+                val blob = HandoffLanClient.fetch(pointer)
+                HandoffPointerCodec.openServedBundle(blob, pointer)
+            }
+        }
+        outcome.fold(
+            onSuccess = { tar ->
+                stateFlow.update { current ->
+                    current.copy(
+                        handoff = current.handoff.copy(
+                            stage = HandoffStage.IDLE,
+                            preview = HandoffReader.bundlePreview(
+                                pointer,
+                                tar,
+                                pairingStore.labelFor(pointer.kidHex),
+                            ),
+                        ),
+                    )
+                }
+                pendingBundle = tar
+                Result.success(Unit)
+            },
+            onFailure = { error ->
+                stateFlow.update { current ->
+                    current.copy(
+                        handoff = current.handoff.copy(
+                            stage = HandoffStage.IDLE,
+                            message = error.message,
+                        ),
+                    )
+                }
+                Result.failure(error)
+            },
+        )
+    }
+
+    suspend fun applyHandoff(): Result<String> = handoffMutex.withLock {
+        val preview = stateFlow.value.handoff.preview
+            ?: return@withLock Result.failure(IllegalStateException("no handoff is pending"))
+        if (!preview.reviewed) {
+            return@withLock Result.failure(IllegalStateException("review the handoff first"))
+        }
+        if (!stateFlow.value.status.isRunning) {
+            return@withLock Result.failure(IllegalStateException("container is not running"))
+        }
+        val identifier = HandoffLaunch.newId()
+        val body = runCatching {
+            when (preview.kind) {
+                HandoffKind.BRIEF ->
+                    HandoffReader.confirmedBriefJson(preview).toByteArray(Charsets.UTF_8)
+
+                HandoffKind.BUNDLE -> HandoffCodec.deflateRaw(
+                    pendingBundle ?: throw IllegalStateException("the bundle was not fetched"),
+                )
+            }
+        }.getOrElse { error -> return@withLock Result.failure(error) }
+        stateFlow.update { current ->
+            current.copy(handoff = current.handoff.copy(stage = HandoffStage.WRITING))
+        }
+        val written = withContext(Dispatchers.IO) {
+            client().handoffWrite(identifier, preview.kind, body)
+        }
+        if (written.isFailure) {
+            stateFlow.update { current ->
+                current.copy(
+                    handoff = current.handoff.copy(
+                        stage = HandoffStage.IDLE,
+                        message = written.exceptionOrNull()?.message,
+                    ),
+                )
+            }
+            return@withLock Result.failure(
+                written.exceptionOrNull() ?: IllegalStateException("the handoff write failed"),
+            )
+        }
+        stateFlow.update { current ->
+            current.copy(handoff = current.handoff.copy(stage = HandoffStage.LAUNCHING))
+        }
+        val session = runCatching {
+            HandoffLaunch.allocateTabName(stateFlow.value.tabs.toSet())
+        }.getOrElse { error ->
+            stateFlow.update { current ->
+                current.copy(handoff = current.handoff.copy(stage = HandoffStage.IDLE))
+            }
+            return@withLock Result.failure(error)
+        }
+        attachSession(session, controller.currentCols(), controller.currentRows())
+        controller.sendText(HandoffReader.launchCommand(preview, identifier))
+        pendingBundle = null
+        stateFlow.update { current ->
+            current.copy(
+                handoff = current.handoff.copy(
+                    stage = HandoffStage.IDLE,
+                    preview = null,
+                    message = null,
+                    notice = null,
+                ),
+            )
+        }
+        Result.success(session)
+    }
+
+    fun onShowQr(event: DaemonEvent.ShowQr) {
+        stateFlow.update { current ->
+            current.copy(
+                handoff = current.handoff.copy(
+                    qr = HandoffQrRequest(
+                        mode = event.mode,
+                        payload = event.payload,
+                        title = event.title,
+                        expiresSeconds = event.expiresSeconds,
+                        receivedAtSeconds = System.currentTimeMillis() / 1000L,
+                    ),
+                ),
+            )
         }
     }
 
@@ -802,6 +1550,9 @@ class LinuxRepository(context: Context) {
             }
         }
     }
+
+    private fun failureMessage(error: Throwable, fallback: String): String? =
+        if (error is UpdateCancelledException) null else error.message ?: fallback
 
     private suspend fun <T> guarded(block: suspend () -> Result<T>): Result<T> {
         if (busyCounter.incrementAndGet() == 1) {
@@ -824,6 +1575,11 @@ class LinuxRepository(context: Context) {
         const val KEY_SOFT_KEYS: String = "soft_keys"
         const val KEY_FULLSCREEN: String = "fullscreen"
         const val KEY_OSC52_CLIPBOARD: String = "osc52_clipboard"
+        const val KEY_KEEP_AWAKE_TIMEOUT_MIN: String = "keep_awake_timeout_min"
+        const val KEY_KEEP_AWAKE_FLOOR_PCT: String = "keep_awake_floor_pct"
+        const val KIT_DONE_DEBOUNCE_MS: Long = 30_000L
+        const val KEY_KEEP_AWAKE_ARMED_AT: String = "keep_awake_armed_at"
+        const val KEY_KEEP_AWAKE_ARMED_BOOT: String = "keep_awake_armed_boot"
         const val KEY_INCLUDE_PRERELEASES: String = "include_prereleases"
         const val KEY_INCLUDE_SYSTEM_CONTEXT: String = "include_system_context"
         const val KEY_USER_CONTEXT: String = "user_context"

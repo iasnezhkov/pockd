@@ -12,7 +12,7 @@ Thanks for taking the time to contribute to pockd.
    This runs:
    - C++20 daemon unit and live integration tests under ASan + UBSan
    - Android arm64 NDK cross-build + 16 KB `PT_LOAD` alignment check (when `POCKD_NDK_ROOT` / `ANDROID_NDK_HOME` is available)
-   - Python rootfs builder and bridge helper tests
+   - Python rootfs builder, bridge helper, and `tools/battery-bench.py` harness tests
    - Android Kotlin unit tests, lint, and debug APK assembly
    - Shell syntax checks (`bash -n`), `install.sh` pipe smoke test, and WebUSB installer Node tests
    - Repository hygiene and leak checks
@@ -22,7 +22,19 @@ Thanks for taking the time to contribute to pockd.
 - Keep code clean, self-explanatory, and covered by automated tests for every bug fix or protocol change.
 - Include SPDX headers (`SPDX-FileCopyrightText` and `SPDX-License-Identifier: Apache-2.0`) on new source files.
 - Keep `daemon/`, `app/`, `rootfs/`, `install.sh`, and `web-installer/` device-agnostic. Device-specific ROM integration notes belong under `rom-integration/` and `docs/ROM-INTEGRATION.md`.
-- Never commit signing keystores, pairing tokens, `local.properties`, rootfs images, or personal paths.
+- Never commit signing keystores, pairing tokens, `local.properties`, rootfs images, benchmark output under `bench-out/`, or personal paths.
+
+## Measuring Battery and Thermal Behaviour
+
+`tools/battery-bench.py` runs a repeatable 3-phase (`baseline`, `idle`, `active`) benchmark over `adb` against a rooted device. Measurement is read-only: the harness issues no activity, key, display, or configuration commands, asserts `mWakefulness` is `Asleep` or `Dozing` before every sample, and hard-aborts if a charger appears, the device reboots, or the battery level rises. Start with `tools/battery-bench.py --dry-run` to print the plan and every command it would run, then drop `--dry-run` for a real run; reports land in `bench-out/` as Markdown and JSON with a verbatim caveats block. Compare `idle` and `active` against `baseline`, never in isolation.
+
+## Branching and Release Flow
+
+- `main` always stays at the last verified stable release. Never push release-candidate commits directly to `main`.
+- Develop features and fixes on `feat/*`, `fix/*`, or a short-lived `release/X.Y.Z` branch.
+- Before pushing `release/X.Y.Z` or cutting a `vX.Y.Z-rcN` pre-release tag, squash intermediate WIP/review/polish commits into clean, self-contained commits (without internal task tracker IDs or review-churn messages).
+- Tag and verify `vX.Y.Z-rcN` pre-releases from `release/X.Y.Z`.
+- Once verified on hardware, open a pull request from `release/X.Y.Z` to `main` with green CI, squash-merge into `main`, cut the final `vX.Y.Z` tag on `main`, and delete the release branch.
 
 ## Reporting Security Issues
 

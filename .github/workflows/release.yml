@@ -46,9 +46,12 @@ jobs:
           set -euo pipefail
           python3 tools/hygiene-check.py
           python3 -m unittest discover -s rootfs/tests -v
-          python3 -m py_compile rootfs/build-rootfs.py rootfs/bin/pockd_bridge.py rootfs/bin/open-url rootfs/bin/notify-android rootfs/bin/ask-android rootfs/bin/keep-awake tools/hygiene-check.py tools/sign-daemon.py web-installer/serve.py
-          bash -n check.sh install.sh daemon/build-daemon.sh rootfs/bin/xdg-open
+          python3 -m unittest discover -s tools/tests -v
+          python3 -m py_compile rootfs/build-rootfs.py rootfs/bin/pockd-kit rootfs/bin/pockd_bridge.py rootfs/bin/pockd_handoff.py rootfs/bin/pockd_qr.py rootfs/bin/pockd_secrets.py rootfs/bin/pockd_aesgcm.py rootfs/bin/pockd-handoff rootfs/bin/open-url rootfs/bin/notify-android rootfs/bin/ask-android rootfs/bin/keep-awake tools/hygiene-check.py tools/sign-daemon.py tools/pockd-handoff.py tools/build-handoff-pyz.py tools/gen-handoff-vectors.py web-installer/serve.py
+          bash -n check.sh install.sh install-handoff.sh daemon/build-daemon.sh rootfs/bin/xdg-open
           cat install.sh | bash -s -- --help >/dev/null
+          cat install-handoff.sh | bash -s -- --help >/dev/null
+          bash install-handoff.sh --dry-run >/dev/null
           node --test web-installer/tests/*.test.mjs
 
   build-binaries:
@@ -115,6 +118,9 @@ jobs:
           mkdir -p dist-bin
           cp app/build/outputs/apk/release/app-release.apk "dist-bin/pockd-${TAG}.apk"
           cp daemon/build/pockd-arm64 dist-bin/pockd-arm64
+          python3 tools/build-handoff-pyz.py --output dist-bin/pockd-handoff.pyz
+          dist-bin/pockd-handoff.pyz --help >/dev/null
+          dist-bin/pockd-handoff.pyz install-skill --print | grep -q "name: pockd-handoff"
           python3 tools/sign-daemon.py sign \
             --key "$DAEMON_KEY_PATH" \
             --binary dist-bin/pockd-arm64 \
@@ -142,9 +148,9 @@ jobs:
       matrix:
         include:
           - distro: debian
-            size_mb: 3072
+            size_mb: 6144
           - distro: alpine
-            size_mb: 1024
+            size_mb: 2048
     steps:
       - uses: actions/checkout@v7
         with:
@@ -221,10 +227,11 @@ jobs:
           cp "release-staging/pockd-${TAG}.apk" release-out/
           cp release-staging/pockd-arm64 release-out/
           cp release-staging/pockd-arm64.sig release-out/
+          cp release-staging/pockd-handoff.pyz release-out/
           cp release-staging/rootfs-debian-arm64.img.zst release-out/
           cp release-staging/rootfs-alpine-arm64.img.zst release-out/
 
-          (cd release-out && sha256sum "pockd-${TAG}.apk" pockd-arm64 pockd-arm64.sig rootfs-debian-arm64.img.zst rootfs-alpine-arm64.img.zst > SHA256SUMS)
+          (cd release-out && sha256sum "pockd-${TAG}.apk" pockd-arm64 pockd-arm64.sig pockd-handoff.pyz rootfs-debian-arm64.img.zst rootfs-alpine-arm64.img.zst > SHA256SUMS)
 
           python3 - "$TAG" "$PRERELEASE" <<'PY'
           import datetime
@@ -338,6 +345,7 @@ jobs:
             "release-out/pockd-${TAG}.apk" \
             release-out/pockd-arm64 \
             release-out/pockd-arm64.sig \
+            release-out/pockd-handoff.pyz \
             release-out/rootfs-debian-arm64.img.zst \
             release-out/rootfs-alpine-arm64.img.zst \
             release-out/SHA256SUMS \
@@ -360,7 +368,7 @@ jobs:
             echo "ERROR: publish_r2=true requested, but R2 mirror secrets are missing" >&2
             exit 1
           fi
-          for f in "pockd-${TAG}.apk" pockd-arm64 pockd-arm64.sig rootfs-debian-arm64.img.zst rootfs-alpine-arm64.img.zst SHA256SUMS manifest.json; do
+          for f in "pockd-${TAG}.apk" pockd-arm64 pockd-arm64.sig pockd-handoff.pyz rootfs-debian-arm64.img.zst rootfs-alpine-arm64.img.zst SHA256SUMS manifest.json; do
             aws s3 cp "release-out/${f}" "s3://${R2_BUCKET}/pockd/${TAG}/${f}" \
               --endpoint-url "$R2_ENDPOINT" \
               --cache-control "public, max-age=31536000, immutable"

@@ -44,5 +44,5 @@ body:
     id: logs
     attributes:
       label: Relevant logs (redact tokens)
-      description: Output from `/data/local/tmp/pockd.log` or WebUSB diagnostic log (never paste bearer tokens).
+      description: Output from `/data/local/tmp/pockd.log` (Mode A) or `/data/misc/pockd/pockd.log` (Mode B ROM install), or the WebUSB diagnostic log (never paste bearer tokens).
       render: text

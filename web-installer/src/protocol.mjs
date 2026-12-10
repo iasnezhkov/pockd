@@ -27,6 +27,9 @@ export const PAIR_RECEIVER = 'dev.nonbiri.pockd/.service.PairTokenReceiver';
 export const PAIR_ACTION = 'dev.nonbiri.pockd.action.PAIR_TOKEN';
 export const PAIR_EXTRA = 'dev.nonbiri.pockd.extra.TOKEN';
 export const DEFAULT_PORT = 47351;
+export const DEFAULT_LOG_MAX_BYTES = 1048576;
+export const LOG_MIN_BYTES = 65536;
+export const LOG_MAX_BYTES = 16777216;
 export const DEFAULT_REPO = 'iasnezhkov/pockd';
 export const ALLOWED_DISTROS = Object.freeze(['debian', 'alpine']);
 export const ALLOWED_ROOT_MODES = Object.freeze(['adb-root', 'su-dash-c', 'su-zero']);
@@ -504,13 +507,37 @@ export function resolveRootfsLaunchArgs({ rootfsMode = 'keep', hasRootfsImage = 
   throw new ProtocolValidationError(`Unsupported rootfsMode "${String(rootfsMode)}"`, 'INVALID_ROOTFS_MODE');
 }
 
-export function buildDaemonStartCommand({ distro, port = DEFAULT_PORT, rootfsArgs, hasSetsid = true }) {
+export function assertLogMaxBytes(bytes) {
+  let num = bytes;
+  if (typeof bytes === 'string') {
+    if (!/^[0-9]{1,12}$/.test(bytes)) {
+      throw new ProtocolValidationError(`Invalid log size "${bytes}": must be an integer`, 'INVALID_LOG_MAX_BYTES');
+    }
+    num = Number.parseInt(bytes, 10);
+  }
+  if (!Number.isInteger(num) || num < LOG_MIN_BYTES || num > LOG_MAX_BYTES) {
+    throw new ProtocolValidationError(
+      `Invalid log size "${String(bytes)}": must be an integer ${LOG_MIN_BYTES}..${LOG_MAX_BYTES}`,
+      'INVALID_LOG_MAX_BYTES',
+    );
+  }
+  return num;
+}
+
+export function buildDaemonStartCommand({
+  distro,
+  port = DEFAULT_PORT,
+  rootfsArgs,
+  hasSetsid = true,
+  hasLogFile = false,
+  logMaxBytes = DEFAULT_LOG_MAX_BYTES,
+}) {
   const validDistro = assertDistro(distro);
   const validPort = assertPort(port);
   if (typeof rootfsArgs !== 'string' || !ALLOWED_ROOTFS_ARGS.has(rootfsArgs)) {
     throw new ProtocolValidationError(`Disallowed rootfs launch arguments: "${String(rootfsArgs)}"`, 'INVALID_ROOTFS_ARGS');
   }
-  const startCmd = [
+  const parts = [
     DEVICE_PATHS.DAEMON,
     `--tcp ${validPort}`,
     `--token-file ${DEVICE_PATHS.TOKEN}`,
@@ -519,13 +546,23 @@ export function buildDaemonStartCommand({ distro, port = DEFAULT_PORT, rootfsArg
     `--shared-guest ${DEVICE_PATHS.SHARED_GUEST}`,
     `--distro ${validDistro}`,
     rootfsArgs,
-  ].join(' ');
+  ];
+  const redirect = `>>${DEVICE_PATHS.LOG} 2>&1`;
+  if (hasLogFile) {
+    const validBytes = assertLogMaxBytes(logMaxBytes);
+    parts.push(`--log-file ${DEVICE_PATHS.LOG}`);
+    parts.push(`--log-max-bytes ${validBytes}`);
+  }
   const launcher = hasSetsid ? 'nohup setsid' : 'nohup';
-  return `${launcher} ${startCmd} >${DEVICE_PATHS.LOG} 2>&1 </dev/null &`;
+  return `${launcher} ${parts.join(' ')} ${redirect} </dev/null &`;
 }
 
 export function buildCheckSetsidCommand() {
   return 'command -v setsid >/dev/null 2>&1 && echo YES || echo NO';
+}
+
+export function buildCheckLogFileCommand() {
+  return `${DEVICE_PATHS.DAEMON} --help 2>&1 | grep -q -- --log-file && echo YES || echo NO`;
 }
 
 export function generateNonceHex(cryptoObj = globalThis.crypto) {

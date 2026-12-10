@@ -18,6 +18,7 @@ import dev.nonbiri.pockd.protocol.KeepAwakeAction
 import dev.nonbiri.pockd.protocol.ProtocolException
 import dev.nonbiri.pockd.protocol.ProtocolFrames
 import dev.nonbiri.pockd.protocol.TokenStore
+import dev.nonbiri.pockd.protocol.UsbInventory
 import dev.nonbiri.pockd.service.AgentContext
 
 class ProtocolFramesTest {
@@ -186,6 +187,39 @@ class ProtocolFramesTest {
         assertEquals(40, sessions[0].rows)
         assertEquals("logs", sessions[1].name)
         assertTrue(ProtocolFrames.parseSessions("OK {\"sessions\":[]}").isEmpty())
+    }
+
+    @Test
+    fun theSessionBoardCarriesAnOptionalActivityStamp() {
+        val reply = "OK {\"sessions\":[{\"name\":\"work\",\"clients\":1,\"cols\":80," +
+            "\"rows\":24,\"activity\":1796947217}," +
+            "{\"name\":\"legacy\",\"clients\":0,\"cols\":80,\"rows\":24}," +
+            "{\"name\":\"skewed\",\"clients\":0,\"cols\":80,\"rows\":24,\"activity\":-5}]}"
+        val sessions = ProtocolFrames.parseSessions(reply)
+        assertEquals(3, sessions.size)
+        assertEquals(1796947217L, sessions[0].activityEpochSeconds)
+        assertEquals(0L, sessions[1].activityEpochSeconds)
+        assertEquals(0L, sessions[2].activityEpochSeconds)
+    }
+
+    @Test
+    fun theAskEventCarriesTheCallingSessionWhenItIsValid() {
+        val targeted = ProtocolFrames.parseEvent(
+            "{\"event\":\"ask\",\"id\":\"a1\",\"title\":\"t\",\"session\":\"work\"}",
+        ) as DaemonEvent.Ask
+        assertEquals("work", targeted.session)
+
+        val untargeted = ProtocolFrames.parseEvent(
+            "{\"event\":\"ask\",\"id\":\"a2\",\"title\":\"t\"}",
+        ) as DaemonEvent.Ask
+        assertEquals("", untargeted.session)
+
+        for (bad in listOf("bad name", "-lead", ".dot", "s".repeat(33), "")) {
+            val event = ProtocolFrames.parseEvent(
+                "{\"event\":\"ask\",\"id\":\"a3\",\"title\":\"t\",\"session\":\"$bad\"}",
+            ) as DaemonEvent.Ask
+            assertEquals("", event.session)
+        }
     }
 
     @Test
@@ -483,5 +517,219 @@ class ProtocolFramesTest {
         assertNotNull(second)
         assertEquals(ProtocolFrames.TYPE_HEARTBEAT, second!!.type)
         assertEquals(0, decoder.buffered)
+    }
+
+    @Test
+    fun buildsUsbControlLinesByteForByte() {
+        assertEquals("USB_LIST\n", ProtocolFrames.usbListLine())
+        val fingerprint = "9f3a1c2d4e5f6a7b8c9d0e1f2a3b4c5d"
+        assertEquals(
+            "USB_GRANT {\"id\":\"1-1.2\",\"fingerprint\":\"$fingerprint\",\"kind\":\"tty\"," +
+                "\"node\":\"ttyUSB0\"}\n",
+            ProtocolFrames.usbGrantLine("1-1.2", fingerprint, ProtocolFrames.USB_KIND_TTY, "ttyUSB0"),
+        )
+        assertEquals(
+            "USB_GRANT {\"id\":\"1-3\",\"fingerprint\":\"$fingerprint\",\"kind\":\"usbfs\"}\n",
+            ProtocolFrames.usbGrantLine("1-3", fingerprint, ProtocolFrames.USB_KIND_USBFS, null),
+        )
+        assertEquals("USB_REVOKE {\"id\":\"1-1\"}\n", ProtocolFrames.usbRevokeLine("1-1"))
+        assertEquals("USB_REVOKE {\"all\":true}\n", ProtocolFrames.usbRevokeLine(null))
+        assertThrows(ProtocolException::class.java) {
+            ProtocolFrames.usbGrantLine("usb1", fingerprint, ProtocolFrames.USB_KIND_TTY, "ttyUSB0")
+        }
+        assertThrows(ProtocolException::class.java) {
+            ProtocolFrames.usbGrantLine("1-1", "short", ProtocolFrames.USB_KIND_TTY, "ttyUSB0")
+        }
+        assertThrows(ProtocolException::class.java) {
+            ProtocolFrames.usbGrantLine("1-1", fingerprint, "block", null)
+        }
+        assertThrows(ProtocolException::class.java) {
+            ProtocolFrames.usbGrantLine("1-1", fingerprint, ProtocolFrames.USB_KIND_TTY, null)
+        }
+        assertThrows(ProtocolException::class.java) {
+            ProtocolFrames.usbGrantLine("1-1", fingerprint, ProtocolFrames.USB_KIND_USBFS, "ttyUSB0")
+        }
+        assertThrows(ProtocolException::class.java) { ProtocolFrames.usbRevokeLine("1-1:1.0") }
+    }
+
+    @Test
+    fun validatesUsbIdentifiersAtTheSameBoundariesAsTheDaemon() {
+        assertTrue(ProtocolFrames.isValidUsbId("1-1"))
+        assertTrue(ProtocolFrames.isValidUsbId("1-1.2"))
+        assertTrue(ProtocolFrames.isValidUsbId("2-1.4.3.2"))
+        assertFalse(ProtocolFrames.isValidUsbId("usb1"))
+        assertFalse(ProtocolFrames.isValidUsbId("1-1:1.0"))
+        assertFalse(ProtocolFrames.isValidUsbId("../1-1"))
+        assertFalse(ProtocolFrames.isValidUsbId("1-1/x"))
+        assertFalse(ProtocolFrames.isValidUsbId(""))
+        assertFalse(ProtocolFrames.isValidUsbId("1".repeat(40)))
+        assertFalse(ProtocolFrames.isValidUsbId("1234-1"))
+        assertFalse(ProtocolFrames.isValidUsbId("1-1.2.3.4.5.6.7"))
+
+        assertTrue(ProtocolFrames.isValidUsbFingerprint("a".repeat(32)))
+        assertFalse(ProtocolFrames.isValidUsbFingerprint("a".repeat(31)))
+        assertFalse(ProtocolFrames.isValidUsbFingerprint("A".repeat(32)))
+
+        assertTrue(ProtocolFrames.isValidUsbNode("ttyUSB0"))
+        assertTrue(ProtocolFrames.isValidUsbNode("ttyACM11"))
+        assertFalse(ProtocolFrames.isValidUsbNode("ttyS0"))
+        assertFalse(ProtocolFrames.isValidUsbNode("tty"))
+        assertFalse(ProtocolFrames.isValidUsbNode("ttyUSB"))
+        assertFalse(ProtocolFrames.isValidUsbNode("ttyUSB9999"))
+        assertFalse(ProtocolFrames.isValidUsbNode("ttyUSB0/../x"))
+    }
+
+    @Test
+    fun parsesAFullUsbInventory() {
+        val reply = "OK {\"supported\":true,\"policy\":\"full\",\"revision\":7,\"hidden\":2," +
+            "\"devices\":[{\"id\":\"1-1.2\",\"vid\":\"1a86\",\"pid\":\"7523\"," +
+            "\"vendor\":\"QinHeng\",\"product\":\"USB Serial\",\"serial\":\"\"," +
+            "\"class\":\"ff\",\"bus\":1,\"dev\":9,\"speed\":\"12\",\"driver\":\"ch341\"," +
+            "\"kinds\":[\"usbfs\",\"tty\"],\"tty\":[{\"name\":\"ttyUSB0\",\"major\":188," +
+            "\"minor\":0,\"driver\":\"ch341\"}],\"fingerprint\":" +
+            "\"9f3a1c2d4e5f6a7b8c9d0e1f2a3b4c5d\",\"granted\":false}]," +
+            "\"grants\":[{\"id\":\"1-3\",\"kind\":\"usbfs\",\"node\":\"bus/usb/001/011\"," +
+            "\"vid\":\"0483\",\"pid\":\"374b\",\"since_sec\":212,\"label\":\"usb_device\"}]}"
+        val inventory = ProtocolFrames.parseUsbInventory(reply)
+        assertTrue(inventory.supported)
+        assertEquals(UsbInventory.POLICY_FULL, inventory.policy)
+        assertEquals(7L, inventory.revision)
+        assertEquals(2, inventory.hidden)
+        assertEquals(1, inventory.devices.size)
+        val device = inventory.devices.first()
+        assertEquals("1-1.2", device.id)
+        assertEquals("1a86", device.vendorId)
+        assertEquals("USB Serial", device.product)
+        assertEquals(listOf("usbfs", "tty"), device.kinds)
+        assertEquals(1, device.ttys.size)
+        assertEquals("ttyUSB0", device.ttys.first().name)
+        assertEquals(188, device.ttys.first().major)
+        assertTrue(device.supportsSerial)
+        assertTrue(device.supportsRaw)
+        assertEquals(1, inventory.grants.size)
+        assertEquals("bus/usb/001/011", inventory.grants.first().node)
+        assertEquals(212L, inventory.grants.first().sinceSeconds)
+    }
+
+    @Test
+    fun rejectsOrSanitizesHostileUsbInventories() {
+        assertThrows(ProtocolException::class.java) {
+            ProtocolFrames.parseUsbInventory("ERR usb passthrough is not supported on this kernel")
+        }
+        val message = runCatching {
+            ProtocolFrames.parseUsbInventory("ERR usb device changed since it was listed")
+        }.exceptionOrNull()?.message
+        assertEquals("usb device changed since it was listed", message)
+        assertThrows(ProtocolException::class.java) {
+            ProtocolFrames.parseUsbInventory("OK {not json")
+        }
+
+        val dropped = ProtocolFrames.parseUsbInventory(
+            "OK {\"supported\":true,\"devices\":[{\"id\":\"1-1\",\"vid\":\"1a86\"," +
+                "\"pid\":\"7523\"}]}",
+        )
+        assertTrue(dropped.devices.isEmpty())
+
+        val hostile = ProtocolFrames.parseUsbInventory(
+            "OK {\"supported\":true,\"policy\":\"serial\",\"devices\":[{\"id\":\"1-1\"," +
+                "\"vid\":\"1a86\",\"pid\":\"7523\",\"product\":\"ST\u202eknil\"," +
+                "\"kinds\":[\"usbfs\",\"block\"],\"tty\":[{\"name\":\"ttyS0\"}]," +
+                "\"fingerprint\":\"9f3a1c2d4e5f6a7b8c9d0e1f2a3b4c5d\"}]}",
+        )
+        assertEquals(1, hostile.devices.size)
+        val sanitized = hostile.devices.first()
+        assertEquals("ST knil", sanitized.product)
+        assertEquals(listOf("usbfs"), sanitized.kinds)
+        assertTrue(sanitized.ttys.isEmpty())
+        assertEquals(UsbInventory.POLICY_SERIAL, hostile.policy)
+
+        val unknownPolicy = ProtocolFrames.parseUsbInventory(
+            "OK {\"supported\":true,\"policy\":\"everything\"}",
+        )
+        assertEquals(UsbInventory.POLICY_OFF, unknownPolicy.policy)
+        assertEquals(64, ProtocolFrames.sanitizeUsbText("x".repeat(4096)).length)
+    }
+
+    @Test
+    fun parsesUsbGrantAndRevokeReplies() {
+        val granted = ProtocolFrames.parseUsbGrant(
+            "OK {\"revision\":8,\"granted\":{\"id\":\"1-1.2\",\"kind\":\"tty\"," +
+                "\"node\":\"ttyUSB0\",\"major\":188,\"minor\":0,\"path\":\"/dev/ttyUSB0\"," +
+                "\"uid\":6500,\"gid\":6500,\"mode\":\"0660\",\"label\":\"usb_device\"}}",
+        )
+        assertEquals(8L, granted.revision)
+        assertEquals("1-1.2", granted.id)
+        assertEquals("ttyUSB0", granted.node)
+        assertEquals("/dev/ttyUSB0", granted.path)
+        assertEquals("usb_device", granted.label)
+        assertThrows(ProtocolException::class.java) {
+            ProtocolFrames.parseUsbGrant("OK {\"revision\":8}")
+        }
+        assertThrows(ProtocolException::class.java) {
+            ProtocolFrames.parseUsbGrant("OK {\"revision\":8,\"granted\":{\"id\":\"usb1\"}}")
+        }
+        assertThrows(ProtocolException::class.java) {
+            ProtocolFrames.parseUsbGrant(
+                "OK {\"revision\":8,\"granted\":{\"id\":\"1-1\",\"kind\":\"block\"}}",
+            )
+        }
+
+        val revoked = ProtocolFrames.parseUsbRevoke(
+            "OK {\"revision\":9,\"revoked\":2,\"holders\":[1234,0,1235]}",
+        )
+        assertEquals(9L, revoked.revision)
+        assertEquals(2, revoked.revoked)
+        assertEquals(listOf(1234, 1235), revoked.holders)
+    }
+
+    @Test
+    fun parsesTheUsbStatusFieldsAndDefaultsThemForAnOlderDaemon() {
+        val modern = ProtocolFrames.parseStatus(
+            "OK {\"state\":\"running\",\"usb_supported\":true,\"usb_policy\":\"serial\"," +
+                "\"usb_grants\":2,\"usb_revision\":11}",
+        )
+        assertTrue(modern.usbSupported)
+        assertEquals(UsbInventory.POLICY_SERIAL, modern.usbPolicy)
+        assertEquals(2, modern.usbGrants)
+        assertEquals(11L, modern.usbRevision)
+
+        val legacy = ProtocolFrames.parseStatus("OK {\"state\":\"running\"}")
+        assertFalse(legacy.usbSupported)
+        assertEquals(UsbInventory.POLICY_OFF, legacy.usbPolicy)
+        assertEquals(0, legacy.usbGrants)
+        assertEquals(0L, legacy.usbRevision)
+
+        val clamped = ProtocolFrames.parseStatus(
+            "OK {\"state\":\"running\",\"usb_grants\":99,\"usb_revision\":-4}",
+        )
+        assertEquals(ProtocolFrames.MAX_USB_GRANTS, clamped.usbGrants)
+        assertEquals(0L, clamped.usbRevision)
+    }
+
+    @Test
+    fun parsesUsbEventsAndRefusesUnknownActions() {
+        val event = ProtocolFrames.parseEvent(
+            "{\"event\":\"usb\",\"action\":\"unplugged\",\"id\":\"1-1.2\"," +
+                "\"kind\":\"tty\",\"revision\":9,\"ts\":1796947290}",
+        )
+        assertTrue(event is DaemonEvent.Usb)
+        val usb = event as DaemonEvent.Usb
+        assertEquals("unplugged", usb.action)
+        assertEquals("1-1.2", usb.id)
+        assertEquals(ProtocolFrames.USB_KIND_TTY, usb.kind)
+        assertEquals(9L, usb.revision)
+        assertEquals(1796947290L, usb.timestamp)
+
+        val unsupported = ProtocolFrames.parseEvent(
+            "{\"event\":\"usb\",\"action\":\"melted\",\"id\":\"1-1\",\"ts\":1}",
+        )
+        assertTrue(unsupported is DaemonEvent.Unsupported)
+        assertEquals("usb:melted", (unsupported as DaemonEvent.Unsupported).name)
+
+        assertThrows(ProtocolException::class.java) {
+            ProtocolFrames.parseEvent(
+                "{\"event\":\"usb\",\"action\":\"granted\",\"id\":\"usb1\",\"ts\":1}",
+            )
+        }
     }
 }
