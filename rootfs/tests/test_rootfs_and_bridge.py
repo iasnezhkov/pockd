@@ -34,6 +34,7 @@ KEEP_AWAKE = os.path.join(BIN_DIR, "keep-awake")
 POCKD_KIT = os.path.join(BIN_DIR, "pockd-kit")
 EMBED_KIT_HELPER = os.path.join(DAEMON_DIR, "tools", "embed-kit-helper.py")
 EMBED_HANDOFF_HELPER = os.path.join(DAEMON_DIR, "tools", "embed-handoff-helper.py")
+EMBED_BRIDGE_HELPERS = os.path.join(DAEMON_DIR, "tools", "embed-bridge-helpers.py")
 BUILD_ROOTFS = os.path.join(ROOTFS_DIR, "build-rootfs.py")
 INSTALL_SCRIPT = os.path.join(CONTAINER_DIR, "install.sh")
 INSTALL_HANDOFF_SCRIPT = os.path.join(CONTAINER_DIR, "install-handoff.sh")
@@ -1714,6 +1715,30 @@ class KitCatalogTests(unittest.TestCase):
             timeout=30,
         )
         self.assertEqual(handoff_result.returncode, EXIT_OK, handoff_result.stderr)
+        bridge_result = subprocess.run(
+            [sys.executable, EMBED_BRIDGE_HELPERS, "--check"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        self.assertEqual(bridge_result.returncode, EXIT_OK, bridge_result.stderr)
+
+    def test_embedded_bridge_helper_modes_match_rootfs_build(self):
+        spec = importlib.util.spec_from_file_location(
+            "pockd_embed_bridge_helpers", EMBED_BRIDGE_HELPERS
+        )
+        embed_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(embed_mod)
+        rootfs_mod = build_rootfs_module()
+        installed = {
+            target: mode for _, target, mode in rootfs_mod.INSTALLED_FILES
+        }
+        self.assertEqual(len(embed_mod.BRIDGE_HELPERS), 6)
+        for name, mode in embed_mod.BRIDGE_HELPERS:
+            target = "/usr/local/bin/" + name
+            self.assertIn(target, installed)
+            self.assertEqual(installed[target], "0%o" % mode)
 
     def test_curl_argv_uses_stall_timeout_for_large_downloads_and_short_for_metadata(self):
         binary_cmd = self.kit.curl_argv("https://example.invalid/bin", "/tmp/bin")

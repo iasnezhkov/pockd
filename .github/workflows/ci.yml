@@ -45,7 +45,7 @@ jobs:
           set -euo pipefail
           python3 -m unittest discover -s rootfs/tests -v
           python3 -m unittest discover -s tools/tests -v
-          python3 -m py_compile rootfs/build-rootfs.py rootfs/bin/pockd-kit rootfs/bin/pockd_bridge.py rootfs/bin/pockd_handoff.py rootfs/bin/pockd_qr.py rootfs/bin/pockd_secrets.py rootfs/bin/pockd_aesgcm.py rootfs/bin/pockd-handoff rootfs/bin/open-url rootfs/bin/notify-android rootfs/bin/ask-android rootfs/bin/keep-awake tools/hygiene-check.py tools/sign-daemon.py tools/pockd-handoff.py tools/build-handoff-pyz.py tools/gen-handoff-vectors.py web-installer/serve.py
+          python3 -m py_compile rootfs/build-rootfs.py rootfs/bin/pockd-kit rootfs/bin/pockd_bridge.py rootfs/bin/pockd_handoff.py rootfs/bin/pockd_qr.py rootfs/bin/pockd_secrets.py rootfs/bin/pockd_aesgcm.py rootfs/bin/pockd-handoff rootfs/bin/open-url rootfs/bin/notify-android rootfs/bin/ask-android rootfs/bin/keep-awake daemon/tools/embed-kit-helper.py daemon/tools/embed-handoff-helper.py daemon/tools/embed-bridge-helpers.py tools/hygiene-check.py tools/sign-daemon.py tools/pockd-handoff.py tools/build-handoff-pyz.py tools/gen-handoff-vectors.py web-installer/serve.py
           python3 tools/build-handoff-pyz.py --output /tmp/pockd-handoff.pyz
           /tmp/pockd-handoff.pyz --help >/dev/null
           /tmp/pockd-handoff.pyz install-skill --print | grep -q "name: pockd-handoff"

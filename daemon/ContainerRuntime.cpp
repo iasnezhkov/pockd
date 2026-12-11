@@ -79,6 +79,10 @@ bool ContainerRuntime::start(std::string& error) {
   if (!installHandoffHelper(handoffError)) {
     std::fprintf(stderr, "pockd: handoff helper warning %s\n", handoffError.c_str());
   }
+  std::string bridgeError;
+  if (!installBridgeHelpers(bridgeError)) {
+    std::fprintf(stderr, "pockd: bridge helper warning %s\n", bridgeError.c_str());
+  }
   startedAt_ = std::time(nullptr);
   startedMonotonicMs_ = monotonicMillisecondsNow();
   return true;

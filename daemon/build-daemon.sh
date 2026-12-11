@@ -185,6 +185,9 @@ python3 "$SCRIPT_DIR/tools/embed-kit-helper.py" || fail "daemon/tools/embed-kit-
 log "regenerating HandoffHelperBundle.h from pockd-handoff sources"
 python3 "$SCRIPT_DIR/tools/embed-handoff-helper.py" || fail "daemon/tools/embed-handoff-helper.py"
 
+log "regenerating BridgeHelperBundle.h from rootfs/bin bridge helpers"
+python3 "$SCRIPT_DIR/tools/embed-bridge-helpers.py" || fail "daemon/tools/embed-bridge-helpers.py"
+
 if [ "$HOST_ONLY" -eq 0 ]; then
   log "compiling sanitized test binary"
   "$HOST_CXX" "${COMMON_FLAGS[@]}" "${SANITIZER_FLAGS[@]}" -DPOCKD_ALLOW_TEST_PUBKEY \
@@ -211,6 +214,7 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
     POCKD_TEST_UPDATE_BINARY="$CANDIDATE_BINARY" \
     POCKD_TEST_SIGN_TOOL="$SIGN_TOOL" \
     POCKD_TEST_KIT_HELPER="$(cd "$SCRIPT_DIR/.." && pwd)/rootfs/bin/pockd-kit" \
+    POCKD_TEST_ROOTFS_BIN="$(cd "$SCRIPT_DIR/.." && pwd)/rootfs/bin" \
     "$TEST_BINARY"
   log "tests passed"
 fi

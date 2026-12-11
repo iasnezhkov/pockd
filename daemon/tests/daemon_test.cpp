@@ -5489,6 +5489,210 @@ void testHandoffHelperInstall(const std::string& workDir) {
             __FILE__, __LINE__);
 }
 
+void testBridgeHelpersInstall(const std::string& workDir) {
+  gCurrentTest = "BridgeHelpersInstall";
+  using pockd::ContainerRuntime;
+
+  checkEqualInt(static_cast<long long>(pockd::kBridgeHelperCount), 6,
+                "six embedded bridge helpers", __FILE__, __LINE__);
+
+  const char* repoBinDir = std::getenv("POCKD_TEST_ROOTFS_BIN");
+  checkTrue(repoBinDir != nullptr && repoBinDir[0] != '\0',
+            "POCKD_TEST_ROOTFS_BIN points at rootfs/bin", __FILE__, __LINE__);
+
+  bool sawBridgePy = false;
+  bool sawOpenUrl = false;
+  bool sawNotify = false;
+  bool sawAsk = false;
+  bool sawKeepAwake = false;
+  bool sawXdgOpen = false;
+  for (std::size_t index = 0; index < pockd::kBridgeHelperCount; ++index) {
+    const pockd::BridgeHelperSpec& spec = pockd::kBridgeHelpers[index];
+    const std::string name(spec.fileName);
+    const std::string_view embedded(spec.data, spec.size);
+    checkTrue(spec.size > 0 && spec.size <= pockd::kBridgeHelperMaxBytes,
+              "embedded bridge helper size within max", __FILE__, __LINE__);
+    checkEqualInt(static_cast<long long>(std::strlen(spec.data)),
+                  static_cast<long long>(spec.size),
+                  "embedded bridge helper byte count matches string length", __FILE__, __LINE__);
+    checkEqualString(pockd::sha256Hex(embedded), spec.sha256,
+                     "embedded bridge helper sha256 matches bytes", __FILE__, __LINE__);
+    if (name == "pockd_bridge.py") {
+      sawBridgePy = true;
+      checkEqualInt(static_cast<long long>(spec.mode), 0644,
+                    "pockd_bridge.py mode is 0644", __FILE__, __LINE__);
+      checkContains(std::string(embedded), "/run/pockd/bridge.sock", __FILE__, __LINE__);
+      checkTrue(embedded.find("/run/mindone/bridge.sock") == std::string_view::npos,
+                "pockd_bridge.py does not reference pre-rename socket", __FILE__, __LINE__);
+    } else {
+      checkEqualInt(static_cast<long long>(spec.mode), 0755,
+                    "bridge helper executable mode is 0755", __FILE__, __LINE__);
+      if (name == "open-url") {
+        sawOpenUrl = true;
+      } else if (name == "notify-android") {
+        sawNotify = true;
+      } else if (name == "ask-android") {
+        sawAsk = true;
+      } else if (name == "keep-awake") {
+        sawKeepAwake = true;
+      } else if (name == "xdg-open") {
+        sawXdgOpen = true;
+      }
+    }
+    if (repoBinDir != nullptr && repoBinDir[0] != '\0') {
+      const std::string onDisk = readWholeFile(std::string(repoBinDir) + "/" + name);
+      checkEqualString(pockd::sha256Hex(onDisk), spec.sha256,
+                       "committed bridge header is not stale against rootfs/bin", __FILE__,
+                       __LINE__);
+    }
+  }
+  checkTrue(sawBridgePy && sawOpenUrl && sawNotify && sawAsk && sawKeepAwake && sawXdgOpen,
+            "all six bridge helper filenames are embedded", __FILE__, __LINE__);
+
+  pockd::RuntimeConfig config;
+  config.hostPtyMode = false;
+  config.mount.mountPoint = workDir + "/bridge-rootfs";
+  checkTrue(pockd::ensureDirectory(config.mount.mountPoint, 0755),
+            "create the bridge fixture rootfs", __FILE__, __LINE__);
+  ContainerRuntime runtime(config);
+  std::string error;
+
+  checkFalse(runtime.bridgeHelpersMatch(), "fresh rootfs lacks bridge helpers", __FILE__,
+             __LINE__);
+  checkTrue(runtime.installBridgeHelpers(error), "installBridgeHelpers writes all helpers",
+            __FILE__, __LINE__);
+  ino_t initialInodes[pockd::kBridgeHelperCount] = {};
+  for (std::size_t index = 0; index < pockd::kBridgeHelperCount; ++index) {
+    const pockd::BridgeHelperSpec& spec = pockd::kBridgeHelpers[index];
+    const std::string helperPath =
+        config.mount.mountPoint + "/usr/local/bin/" + std::string(spec.fileName);
+    struct stat info {};
+    checkTrue(::lstat(helperPath.c_str(), &info) == 0 && S_ISREG(info.st_mode),
+              "installed bridge helper is a regular file", __FILE__, __LINE__);
+    checkEqualInt(static_cast<long long>(info.st_mode & 0777), static_cast<long long>(spec.mode),
+                  "installed bridge helper mode matches spec", __FILE__, __LINE__);
+    initialInodes[index] = info.st_ino;
+  }
+  checkTrue(runtime.bridgeHelpersMatch(), "installed bridge helpers match sha256 and modes",
+            __FILE__, __LINE__);
+
+  checkTrue(runtime.installBridgeHelpers(error), "matching bridge helpers are left alone",
+            __FILE__, __LINE__);
+  for (std::size_t index = 0; index < pockd::kBridgeHelperCount; ++index) {
+    const pockd::BridgeHelperSpec& spec = pockd::kBridgeHelpers[index];
+    const std::string helperPath =
+        config.mount.mountPoint + "/usr/local/bin/" + std::string(spec.fileName);
+    struct stat info {};
+    checkEqualInt(::lstat(helperPath.c_str(), &info), 0, "matching helper remains readable",
+                  __FILE__, __LINE__);
+    checkEqualInt(static_cast<long long>(info.st_ino), static_cast<long long>(initialInodes[index]),
+                  "matching bridge helper inode is unchanged", __FILE__, __LINE__);
+  }
+
+  const std::string bridgeLibPath = config.mount.mountPoint + "/usr/local/bin/pockd_bridge.py";
+  const std::string openUrlPath = config.mount.mountPoint + "/usr/local/bin/open-url";
+  const std::string xdgOpenPath = config.mount.mountPoint + "/usr/local/bin/xdg-open";
+  struct stat xdgBefore {};
+  checkEqualInt(::lstat(xdgOpenPath.c_str(), &xdgBefore), 0, "stat xdg-open before upgrade",
+                __FILE__, __LINE__);
+  checkTrue(writeTextFile(bridgeLibPath, "DEFAULT_SOCKET = \"/run/mindone/bridge.sock\"\n", 0644),
+            "plant stale pre-rename pockd_bridge.py", __FILE__, __LINE__);
+  checkTrue(writeTextFile(openUrlPath,
+                          "#!/usr/bin/env python3\nDEFAULT_SOCKET = '/run/mindone/bridge.sock'\n",
+                          0755),
+            "plant stale pre-rename open-url", __FILE__, __LINE__);
+  checkFalse(runtime.bridgeHelpersMatch(), "stale pre-rename bridge helpers are detected",
+             __FILE__, __LINE__);
+  checkTrue(runtime.installBridgeHelpers(error), "stale pre-rename bridge helpers are upgraded",
+            __FILE__, __LINE__);
+  checkTrue(runtime.bridgeHelpersMatch(), "upgraded bridge helpers match sha256", __FILE__,
+            __LINE__);
+  const std::string upgradedBridgeLib = readWholeFile(bridgeLibPath);
+  checkContains(upgradedBridgeLib, "/run/pockd/bridge.sock", __FILE__, __LINE__);
+  checkTrue(upgradedBridgeLib.find("/run/mindone/bridge.sock") == std::string::npos,
+            "upgraded pockd_bridge.py no longer points to /run/mindone/bridge.sock", __FILE__,
+            __LINE__);
+  const std::string upgradedOpenUrl = readWholeFile(openUrlPath);
+  checkContains(upgradedOpenUrl, "pockd_bridge", __FILE__, __LINE__);
+  checkTrue(upgradedOpenUrl.find("/run/mindone/bridge.sock") == std::string::npos,
+            "upgraded open-url no longer points to /run/mindone/bridge.sock", __FILE__, __LINE__);
+  struct stat xdgAfter {};
+  checkEqualInt(::lstat(xdgOpenPath.c_str(), &xdgAfter), 0, "stat xdg-open after upgrade",
+                __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(xdgAfter.st_ino), static_cast<long long>(xdgBefore.st_ino),
+                "already-matching sibling xdg-open is untouched during partial upgrade", __FILE__,
+                __LINE__);
+
+  checkEqualInt(::chmod(openUrlPath.c_str(), 0644), 0, "strip execute bit from open-url", __FILE__,
+                __LINE__);
+  checkFalse(runtime.bridgeHelpersMatch(), "mode drift on bridge helper is detected", __FILE__,
+             __LINE__);
+  checkTrue(runtime.installBridgeHelpers(error), "mode drift on bridge helper is repaired",
+            __FILE__, __LINE__);
+  struct stat repairedInfo {};
+  checkEqualInt(::lstat(openUrlPath.c_str(), &repairedInfo), 0, "stat repaired open-url", __FILE__,
+                __LINE__);
+  checkEqualInt(static_cast<long long>(repairedInfo.st_mode & 0777), 0755,
+                "repaired open-url mode is 0755", __FILE__, __LINE__);
+  checkTrue(runtime.bridgeHelpersMatch(), "repaired bridge helpers match", __FILE__, __LINE__);
+
+  for (std::size_t index = 0; index < pockd::kBridgeHelperCount; ++index) {
+    const pockd::BridgeHelperSpec& spec = pockd::kBridgeHelpers[index];
+    pockd::RuntimeConfig symlinkConfig;
+    symlinkConfig.hostPtyMode = false;
+    symlinkConfig.mount.mountPoint = workDir + "/bridge-symlink-rootfs-" + std::to_string(index);
+    const std::string binDir = symlinkConfig.mount.mountPoint + "/usr/local/bin";
+    checkTrue(pockd::ensureDirectory(binDir, 0755), "create bridge symlink fixture tree", __FILE__,
+              __LINE__);
+    const std::string victim = workDir + "/bridge-victim-" + std::to_string(index) + ".txt";
+    checkTrue(writeTextFile(victim, "untouched\n", 0600), "write bridge symlink victim file",
+              __FILE__, __LINE__);
+    checkEqualInt(::symlink(victim.c_str(), (binDir + "/" + std::string(spec.fileName)).c_str()),
+                  0, "plant symlink at bridge helper path", __FILE__, __LINE__);
+    ContainerRuntime symlinkRuntime(symlinkConfig);
+    checkFalse(symlinkRuntime.bridgeHelpersMatch(), "planted bridge symlink does not match",
+               __FILE__, __LINE__);
+    checkFalse(symlinkRuntime.installBridgeHelpers(error), "planted bridge symlink is refused",
+               __FILE__, __LINE__);
+    checkEqualString(readWholeFile(victim), "untouched\n", "bridge symlink victim is untouched",
+                     __FILE__, __LINE__);
+    const std::size_t siblingIndex = (index + 1) % pockd::kBridgeHelperCount;
+    const std::string siblingPath =
+        binDir + "/" + std::string(pockd::kBridgeHelpers[siblingIndex].fileName);
+    checkTrue(::access(siblingPath.c_str(), F_OK) != 0,
+              "no sibling bridge helper is written after symlink refusal", __FILE__, __LINE__);
+  }
+
+  pockd::RuntimeConfig dirSymlinkConfig;
+  dirSymlinkConfig.hostPtyMode = false;
+  dirSymlinkConfig.mount.mountPoint = workDir + "/bridge-dir-symlink-rootfs";
+  const std::string outsideBin = workDir + "/bridge-outside-bin";
+  checkTrue(pockd::ensureDirectory(dirSymlinkConfig.mount.mountPoint + "/usr/local", 0755),
+            "create dir-symlink fixture parent", __FILE__, __LINE__);
+  checkTrue(pockd::ensureDirectory(outsideBin, 0755), "create outside bin dir", __FILE__,
+            __LINE__);
+  checkEqualInt(::symlink(outsideBin.c_str(),
+                          (dirSymlinkConfig.mount.mountPoint + "/usr/local/bin").c_str()),
+                0, "plant symlink at usr/local/bin", __FILE__, __LINE__);
+  ContainerRuntime dirSymlinkRuntime(dirSymlinkConfig);
+  checkFalse(dirSymlinkRuntime.installBridgeHelpers(error),
+             "symlinked usr/local/bin directory is refused", __FILE__, __LINE__);
+  checkTrue(::access((outsideBin + "/pockd_bridge.py").c_str(), F_OK) != 0,
+            "outside bin directory stays untouched", __FILE__, __LINE__);
+
+  pockd::RuntimeConfig hostConfig;
+  hostConfig.hostPtyMode = true;
+  hostConfig.mount.mountPoint = workDir + "/bridge-host-pty";
+  checkTrue(pockd::ensureDirectory(hostConfig.mount.mountPoint, 0755),
+            "create host-pty mount point fixture", __FILE__, __LINE__);
+  ContainerRuntime hostRuntime(hostConfig);
+  checkTrue(hostRuntime.installBridgeHelpers(error), "host-pty mode skips bridge helpers",
+            __FILE__, __LINE__);
+  checkTrue(::access((hostConfig.mount.mountPoint + "/usr/local/bin/pockd_bridge.py").c_str(),
+                     F_OK) != 0,
+            "host-pty mode creates no bridge helper files", __FILE__, __LINE__);
+}
+
 void testEventBusBackpressure() {
   gCurrentTest = "EventBus";
   pockd::EventBus bus;
@@ -6693,6 +6897,7 @@ int main() {
   testKitHelperEmbedded();
   testKitHelperInstall(unitWorkDir);
   testHandoffHelperInstall(unitWorkDir);
+  testBridgeHelpersInstall(unitWorkDir);
   testEventBusBackpressure();
   testUpdateManifest();
   testContainerInitStdioFailsClosed(unitWorkDir);

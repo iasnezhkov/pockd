@@ -6,6 +6,34 @@
 
 namespace pockd {
 
+namespace {
+
+bool bridgeHelperMatchesInDir(int dirFd, const BridgeHelperSpec& spec) {
+  struct stat info {};
+  if (::fstatat(dirFd, spec.fileName, &info, AT_SYMLINK_NOFOLLOW) != 0 ||
+      !S_ISREG(info.st_mode)) {
+    return false;
+  }
+  if (static_cast<mode_t>(info.st_mode & 0777) != spec.mode || info.st_size < 0 ||
+      static_cast<std::uint64_t>(info.st_size) != spec.size) {
+    return false;
+  }
+  std::string current;
+  std::string ignored;
+  if (!ContainerRuntime::readBoundedFileAt(
+          dirFd, spec.fileName,
+          MountPlan::joinPath(ContainerRuntime::kBridgeHelperDirectory, spec.fileName),
+          spec.size + 1, current, ignored)) {
+    return false;
+  }
+  if (current.size() != spec.size) {
+    return false;
+  }
+  return sha256Hex(current) == spec.sha256;
+}
+
+}
+
 std::vector<std::string> ContainerRuntime::dnsCandidates() const {
   if (!config_.dnsOverride.empty()) {
     return config_.dnsOverride;
@@ -365,6 +393,101 @@ bool ContainerRuntime::installHandoffHelper(std::string& error) {
                            false, error, false);
 }
 
+bool ContainerRuntime::bridgeHelpersMatch() {
+  static_assert(kBridgeHelperMaxBytes <= kMaxExistingContextBytes);
+  int mountFd = -1;
+  dev_t rootfsDevice = 0;
+  std::string ignored;
+  if (!openRootfsRoot(mountFd, rootfsDevice, ignored)) {
+    return false;
+  }
+  int parentFd = -1;
+  bool missingDir = false;
+  const bool traversed = openSubtreeNoFollow(mountFd, kBridgeHelperDirectory, false, false, 0, 0,
+                                             parentFd, missingDir, true, rootfsDevice);
+  bool allMatch = traversed && !missingDir && parentFd >= 0;
+  if (allMatch) {
+    for (std::size_t index = 0; index < kBridgeHelperCount; ++index) {
+      if (!bridgeHelperMatchesInDir(parentFd, kBridgeHelpers[index])) {
+        allMatch = false;
+        break;
+      }
+    }
+  }
+  if (parentFd >= 0 && parentFd != mountFd) {
+    ::close(parentFd);
+  }
+  ::close(mountFd);
+  return allMatch;
+}
+
+bool ContainerRuntime::installBridgeHelpers(std::string& error) {
+  static_assert(kBridgeHelperMaxBytes <= kMaxExistingContextBytes);
+  if (config_.hostPtyMode || config_.mount.mountPoint.empty()) {
+    return true;
+  }
+  int mountFd = -1;
+  dev_t rootfsDevice = 0;
+  if (!openRootfsRoot(mountFd, rootfsDevice, error)) {
+    return false;
+  }
+  int parentFd = -1;
+  bool missingDir = false;
+  if (!openSubtreeNoFollow(mountFd, kBridgeHelperDirectory, true, false, 0, 0, parentFd,
+                           missingDir, true, rootfsDevice) ||
+      parentFd < 0) {
+    ::close(mountFd);
+    error = "refusing to traverse " + std::string(kBridgeHelperDirectory) + " inside the rootfs";
+    return false;
+  }
+
+  bool needsWrite[kBridgeHelperCount] = {};
+  bool ok = true;
+  for (std::size_t index = 0; index < kBridgeHelperCount; ++index) {
+    const BridgeHelperSpec& spec = kBridgeHelpers[index];
+    struct stat info {};
+    if (::fstatat(parentFd, spec.fileName, &info, AT_SYMLINK_NOFOLLOW) == 0) {
+      if (!S_ISREG(info.st_mode)) {
+        error = "refusing to overwrite non-regular bridge helper " +
+                MountPlan::joinPath(kBridgeHelperDirectory, spec.fileName);
+        ok = false;
+        break;
+      }
+      needsWrite[index] = !bridgeHelperMatchesInDir(parentFd, spec);
+    } else if (errno == ENOENT) {
+      needsWrite[index] = true;
+    } else {
+      error = "cannot inspect " + MountPlan::joinPath(kBridgeHelperDirectory, spec.fileName) +
+              " inside the rootfs: " + std::strerror(errno);
+      ok = false;
+      break;
+    }
+  }
+
+  if (ok) {
+    for (std::size_t index = 0; index < kBridgeHelperCount; ++index) {
+      if (!needsWrite[index]) {
+        continue;
+      }
+      const BridgeHelperSpec& spec = kBridgeHelpers[index];
+      const std::string_view payload(spec.data, spec.size);
+      if (!writeFileAtomicInDir(parentFd, spec.fileName, payload, spec.mode, false, 0, 0, false)) {
+        const int savedErrno = errno;
+        error = "cannot write " + MountPlan::joinPath(kBridgeHelperDirectory, spec.fileName) +
+                " inside the rootfs: " + std::strerror(savedErrno);
+        ok = false;
+        break;
+      }
+    }
+  }
+
+  if (parentFd != mountFd) {
+    ::close(parentFd);
+  }
+  ::close(mountFd);
+  return ok;
+}
+
 bool ContainerRuntime::runKitProbe(bool deep, std::string& output, std::string& error) {
   output.clear();
   if (config_.hostPtyMode) {
@@ -382,6 +505,10 @@ bool ContainerRuntime::runKitProbe(bool deep, std::string& output, std::string& 
   syncError.clear();
   if (!installHandoffHelper(syncError)) {
     std::fprintf(stderr, "pockd: handoff helper sync warning %s\n", syncError.c_str());
+  }
+  syncError.clear();
+  if (!installBridgeHelpers(syncError)) {
+    std::fprintf(stderr, "pockd: bridge helper sync warning %s\n", syncError.c_str());
   }
   if (installedKitHelperVersion() < 0) {
     error = "kit helper is missing, update the daemon";
@@ -437,6 +564,10 @@ bool ContainerRuntime::writeHandoffFile(const std::string& fileName, std::string
     std::string handoffSyncError;
     if (!installHandoffHelper(handoffSyncError)) {
       std::fprintf(stderr, "pockd: handoff helper sync warning %s\n", handoffSyncError.c_str());
+    }
+    std::string bridgeSyncError;
+    if (!installBridgeHelpers(bridgeSyncError)) {
+      std::fprintf(stderr, "pockd: bridge helper sync warning %s\n", bridgeSyncError.c_str());
     }
     if (!openRootfsRoot(mountFd, rootfsDevice, error)) {
       return false;
@@ -515,6 +646,10 @@ bool ContainerRuntime::syncContext(const std::string& content, std::string& erro
     std::string handoffSyncError;
     if (!installHandoffHelper(handoffSyncError)) {
       std::fprintf(stderr, "pockd: handoff helper sync warning %s\n", handoffSyncError.c_str());
+    }
+    std::string bridgeSyncError;
+    if (!installBridgeHelpers(bridgeSyncError)) {
+      std::fprintf(stderr, "pockd: bridge helper sync warning %s\n", bridgeSyncError.c_str());
     }
     if (!openRootfsRoot(mountFd, rootfsDevice, error)) {
       return false;
