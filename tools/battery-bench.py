@@ -16,7 +16,7 @@ import threading
 import time
 from hashlib import sha256
 
-HARNESS_VERSION = "0.3.0"
+HARNESS_VERSION = "0.4.0"
 SCHEMA = "pockd-battery-bench/1"
 
 EXIT_OK = 0

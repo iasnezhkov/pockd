@@ -78,7 +78,12 @@ class PtySessionController(
 
     fun <T> withBuffer(block: (TerminalBuffer) -> T): T = synchronized(lock) { block(buffer) }
 
-    fun attach(session: String, cols: Int = currentCols(), rows: Int = currentRows()) {
+    fun attach(
+        session: String,
+        cols: Int = currentCols(),
+        rows: Int = currentRows(),
+        initialPreviewBytes: ByteArray? = null,
+    ) {
         if (!ProtocolFrames.isValidSessionName(session)) {
             stateFlow.value = PtyState.Failed("invalid session name")
             return
@@ -105,6 +110,15 @@ class PtySessionController(
                 buffer.resize(safeCols, safeRows)
                 buffer.reset()
                 parser.reset()
+                if (initialPreviewBytes != null && initialPreviewBytes.isNotEmpty()) {
+                    parser.beginFrame()
+                    var previewOffset = 0
+                    while (previewOffset < initialPreviewBytes.size) {
+                        val slice = minOf(FEED_CHUNK_BYTES, initialPreviewBytes.size - previewOffset)
+                        parser.feedSlice(initialPreviewBytes, previewOffset, slice)
+                        previewOffset += slice
+                    }
+                }
                 resetRevision = buffer.revision
             }
             revisionFlow.value = resetRevision
@@ -146,7 +160,7 @@ class PtySessionController(
                 writerJob = activeWriter
                 stateFlow.value = PtyState.Attached(session)
                 flushPendingGeometry(safeCols, safeRows)
-                var lastHeartbeatSent = System.nanoTime() / 1_000_000L
+                var lastHeartbeatSent = MonotonicClock.nowMs()
                 var lastReceived = lastHeartbeatSent
                 var lastActivityReported = 0L
                 while (isActive && attachEpoch.get() == myEpoch && attachment === active) {
@@ -154,7 +168,7 @@ class PtySessionController(
                     if (attachEpoch.get() != myEpoch || attachment !== active) {
                         break
                     }
-                    val now = System.nanoTime() / 1_000_000L
+                    val now = MonotonicClock.nowMs()
                     if (frame == null) {
                         if (now - lastReceived >= IDLE_TIMEOUT_MS) {
                             throw java.io.IOException("pty stream timed out")

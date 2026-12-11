@@ -74,7 +74,7 @@ data class KitProbe(
 }
 
 object KitCatalog {
-    const val CATALOG_VERSION: Int = 3
+    const val CATALOG_VERSION: Int = 4
     const val PROBE_SCHEMA: Int = 1
     const val SESSION_PREFIX: String = "kit-"
     const val DONE_TAG_PREFIX: String = "pockd-kit:done:"
@@ -128,6 +128,20 @@ object KitCatalog {
             minNodeMajor = 0,
             caveatRes = R.string.kit_caveat_auth,
             enabled = true,
+        ),
+        Kit(
+            id = "opencode",
+            titleRes = R.string.kit_opencode,
+            subtitleRes = R.string.kit_opencode_sub,
+            sourceRes = R.string.kit_source_opencode,
+            method = KitMethod.VENDOR_RELEASE,
+            pinnedVersion = "",
+            distros = setOf("debian", "alpine"),
+            requiresSudo = false,
+            minFreeBytes = 700L * MB,
+            minFreeInodes = 5_000L,
+            minNodeMajor = 0,
+            caveatRes = R.string.kit_caveat_opencode,
         ),
         Kit(
             id = "zai-glm",

@@ -19,7 +19,10 @@ SEMVER_RE = re.compile(
 HEX64_RE = re.compile(r"[0-9a-f]{64}")
 HEX128_RE = re.compile(r"[0-9a-f]{128}")
 VALID_ARCHES = ("arm64", "host")
-HEADER_PUBKEY_RE = re.compile(r'kReleaseUpdatePubKeyHex\s*=\s*"([0-9a-f]{64})"')
+HEADER_PUBKEY_RE = re.compile(
+    r'(?:kReleaseUpdatePubKeyHex|DEFAULT_RELEASE_UPDATE_PUBKEY_HEX|RELEASE_UPDATE_PUBKEY_HEX)'
+    r'(?:\s*:\s*&str)?\s*=\s*"([0-9a-f]{64})"'
+)
 
 
 def sha256_and_size(path: str) -> tuple[str, int]:
@@ -59,7 +62,7 @@ def pubkey_hex_from_header(header_path: str) -> str:
         content = fh.read()
     match = HEADER_PUBKEY_RE.search(content)
     if not match:
-        raise ValueError(f"kReleaseUpdatePubKeyHex not found in {header_path}")
+        raise ValueError(f"pinned release update public key not found in {header_path}")
     return match.group(1)
 
 
@@ -247,7 +250,10 @@ def main() -> int:
     p_verify.add_argument("--sig", required=True, help="Path to .sig manifest.")
     key_group = p_verify.add_mutually_exclusive_group(required=True)
     key_group.add_argument("--pubkey-hex", help="Expected 64-hex raw Ed25519 public key.")
-    key_group.add_argument("--header", help="Path to daemon/SelfUpdate.h to read pinned key from.")
+    key_group.add_argument(
+        "--header",
+        help="Path to daemon/crates/pockd-crypto/src/self_update.rs to read pinned key from.",
+    )
     key_group.add_argument("--key", help="Path to Ed25519 private key PEM to derive public key.")
     p_verify.add_argument("--expected-version", help="Expected version string.")
     p_verify.add_argument("--expected-arch", choices=VALID_ARCHES, help="Expected arch string.")

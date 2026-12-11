@@ -1,6 +1,6 @@
 # pockd Wire Protocol Specification
 
-Normative specification for the `pockd` control protocol, event stream, container bridge, interactive PTY framing, and daemon CLI options. Every reply shape and validation rule below is asserted by `daemon/tests/daemon_test.cpp`, `rootfs/tests/test_rootfs_and_bridge.py`, `app/src/test/`, and `web-installer/tests/protocol.test.mjs`.
+Normative specification for the `pockd` control protocol, event stream, container bridge, interactive PTY framing, and daemon CLI options. Every reply shape and validation rule below is asserted by `daemon/crates/*/tests/`, `rootfs/tests/test_rootfs_and_bridge.py`, `app/src/test/`, and `web-installer/tests/protocol.test.mjs`.
 
 ## 1. Participants
 
@@ -74,7 +74,7 @@ S: OK
 - The daemon compares `clientProof` in constant time and replies `OK`. The Android app uses this form exclusively, so the plaintext token never traverses the loopback socket.
 - Each handshake draws a fresh server nonce, so a proof captured from an earlier handshake is rejected.
 - `AUTH_PROOF` must arrive within the same `5`-second auth timeout (`--auth-timeout` is not configurable; `kAuthTimeoutMilliseconds` is `5000`). Anything other than `AUTH_PROOF` as the second line, including a valid `AUTH <token>` line, yields `ERR unauthorized`.
-- SHA-256 and HMAC-SHA256 are implemented in `daemon/TokenAuth.h` with no external dependency and are covered by the RFC 6234 and RFC 4231 test vectors.
+- SHA-256 and HMAC-SHA256 are implemented in `daemon/crates/pockd-crypto/src/token_auth.rs` using `sha2`, `hmac`, `subtle`, and `getrandom`, and are covered by the RFC 6234 and RFC 4231 test vectors.
 
 #### Common rules
 
@@ -108,6 +108,10 @@ After `OK`, the connection accepts any number of commands.
 | `USB_GRANT <json>` | `OK <grant-json>` | `ERR <message>` |
 | `USB_REVOKE <json>` | `OK {"revision":<n>,"revoked":<count>,"holders":[...]}` | `ERR <message>` |
 | `HANDOFF_WRITE <id> <brief\|bundle> <bytes>` | `OK {"path":"<path>","bytes":<n>}` | `ERR <message>`, connection closed |
+| `WORKSPACE_SNAPSHOT [get\|save [json]\|clear]` | `OK <snapshot-json>` / `OK {"cleared":true}` | `ERR <message>` |
+| `WORKSPACE_RESTORE [json]` | `OK {"active_tab":"<name>","restored":[...]}` | `ERR <message>` |
+| `CONTAINER_STATS` | `OK {"process_count":...,"cpu_tenths":...,"total_rss_bytes":...,"top":[...]}` | `ERR <message>` |
+| `LIST_PORTS` | `OK {"ports":[{"port":...,"proto":...,"bind":...,"loopback":...,"pid":...,"comm":...}]}` | `ERR <message>` |
 | `SELF_UPDATE <binary_size> <sig_size>` | `OK {"version":"<ver>","restarting":true}` | `ERR <message>`, connection closed |
 | `SUBSCRIBE` | `OK`, then an event stream | n/a |
 | `BRIDGE_EMIT <json>` | `OK` | `ERR <message>` |
@@ -121,13 +125,13 @@ After `OK`, the connection accepts any number of commands.
 
 ```text
 C: STATUS
-S: OK {"state":"running","version":"0.1.0","distro":"debian","rootfs":"/data/misc/pockd/rootfs.img","keep_awake":false,"allow_sudo":true,"active_allow_sudo":true,"pivot_root":true,"pid_ns":true,"ipc_ns":true,"uts_ns":true,"hidepid":true,"direct_io":true,"fsck_status":"clean","fsck_message":"","rootfs_total_bytes":8589934592,"rootfs_used_bytes":3221225472,"rootfs_free_bytes":4931086336,"rootfs_image_bytes":8589934592,"data_free_bytes":41943040000,"self_update_supported":true,"usb_supported":true,"usb_policy":"full","usb_grants":1,"usb_revision":7,"usb_uevents":true,"uid":6500,"sessions":["work"],"pid":9183,"uptime_sec":412}
+S: OK {"state":"running","version":"0.4.0","distro":"debian","rootfs":"/data/misc/pockd/rootfs.img","keep_awake":false,"allow_sudo":true,"active_allow_sudo":true,"pivot_root":true,"pid_ns":true,"ipc_ns":true,"uts_ns":true,"hidepid":true,"direct_io":true,"fsck_status":"clean","fsck_message":"","rootfs_total_bytes":8589934592,"rootfs_used_bytes":3221225472,"rootfs_free_bytes":4931086336,"rootfs_image_bytes":8589934592,"data_free_bytes":41943040000,"self_update_supported":true,"usb_supported":true,"usb_policy":"full","usb_grants":1,"usb_revision":7,"usb_uevents":true,"workspace_tabs":2,"uid":6500,"sessions":["work"],"pid":9183,"uptime_sec":412}
 ```
 
 | Field | Type | Meaning |
 |---|---|---|
 | `state` | string | `stopped`, `starting`, `running`, `stopping`, or `host-pty` |
-| `version` | string | Daemon semantic version (`kDaemonVersion`, e.g. `"0.1.0"`) |
+| `version` | string | Daemon semantic version (`DAEMON_VERSION`, e.g. `"0.4.0"`) |
 | `distro` | string | `--distro`, reported verbatim |
 | `rootfs` | string | `--rootfs-image` or `--rootfs-dir` |
 | `keep_awake` | bool | Current wake-lock request |
@@ -152,6 +156,7 @@ S: OK {"state":"running","version":"0.1.0","distro":"debian","rootfs":"/data/mis
 | `usb_grants` | number | Active per-device USB grants, always `0` while the container is stopped |
 | `usb_revision` | number | Lets the app skip `USB_LIST` while nothing changed |
 | `usb_uevents` | bool | `true` when the `NETLINK_KOBJECT_UEVENT` reader is live. When `false` the only unplug detector is the sweep, which then runs every 500 ms instead of every 2 s, and the app says so |
+| `workspace_tabs` | number | Count of tabs saved in `<state-dir>/session-snapshot.json` (`0` when no snapshot exists) |
 | `uid` | number | Container user UID (default `6500`) |
 | `sessions` | array of string | Known live tmux sessions (attached and detached) |
 | `pid` | number | Host pid of container init, `0` when stopped |
@@ -169,7 +174,7 @@ If the container supervisor dies unexpectedly, the next `STATUS` or `LIST_SESSIO
 
 `START` is idempotent and serialised by a mutex. It performs, in order:
 
-1. Validate the mount plan (`daemon/MountPlan.h`), rejecting any relative path, `..`, control character, or `/` as the mount point.
+1. Validate the mount plan (`daemon/crates/pockd-protocol/src/mount_plan.rs`), rejecting any relative path, `..`, control character, or `/` as the mount point.
 2. Rootfs image preflight (`--rootfs-image` only), every step fail-closed:
    - **Free space.** `statvfs` on the image's parent directory warns on stderr below `256 MiB` and refuses to start below `32 MiB`.
    - **Exclusive image lock.** `flock(LOCK_EX | LOCK_NB)` on `rootfs.img`, held for the entire mounted lifetime and released only after `unmountHostScope()` confirms a clean unmount and loop detach. A second daemon pointed at the same image is refused instead of double-mounting it.
@@ -276,7 +281,7 @@ The configured policy survives a `SELF_UPDATE` restart: the daemon reconciles `-
 
 ```text
 C: PROBE_KITS
-S: OK {"schema":1,"helper_version":4,"catalog_version":3,"distro":"debian","libc":"glibc","node_major":22,"npm_prefix":"/home/pockd/.local","free_bytes":4123456789,"free_inodes":120344,"sudo_usable":true,"kits":[{"id":"agy","installed":false},{"id":"claude-code","installed":true,"version":"2.1.341","method":"vendor-release","path":"/home/pockd/.local/bin/claude","source":"symlink"},{"id":"codex","installed":true,"version":"0.175.0","method":"vendor-release","path":"/home/pockd/.local/bin/codex","source":"receipt"},{"id":"core-dev-stack","installed":true,"version":"1","method":"distro-packages","path":"/usr/bin/cc","source":"receipt"},{"id":"zai-glm","installed":false}]}
+S: OK {"schema":1,"helper_version":8,"catalog_version":4,"distro":"debian","libc":"glibc","node_major":22,"npm_prefix":"/home/pockd/.local","free_bytes":4123456789,"free_inodes":120344,"sudo_usable":true,"kits":[{"id":"agy","installed":false},{"id":"claude-code","installed":true,"version":"2.1.341","method":"vendor-release","path":"/home/pockd/.local/bin/claude","source":"symlink"},{"id":"codex","installed":true,"version":"0.175.0","method":"vendor-release","path":"/home/pockd/.local/bin/codex","source":"receipt"},{"id":"core-dev-stack","installed":true,"version":"1","method":"distro-packages","path":"/usr/bin/cc","source":"receipt"},{"id":"opencode","installed":false},{"id":"zai-glm","installed":false}]}
 ```
 
 `PROBE_KITS` takes **no argument**; anything after the verb is `ERR PROBE_KITS takes no argument`. It is the only read path for kit status, and it never installs anything: installs run as a typed command in a visible PTY session named `kit-<id>`, so the terminal is the progress and audit surface.
@@ -290,13 +295,13 @@ The daemon runs `/usr/local/bin/pockd-kit probe --json` by absolute path inside 
 | helper absent from the rootfs | `ERR kit helper is missing, update the daemon` |
 | helper exited non-zero, timed out, or was killed | `ERR kit probe did not complete` |
 
-The captured output is validated before it is forwarded: it is trimmed, refused above 16384 bytes, refused if it contains any byte below `0x20` or `0x7F` (so a helper cannot smuggle a second `OK ...` line into the control stream), parsed with the daemon's own JSON parser, required to be an object, and required to carry a numeric `schema`. Only then is the exact trimmed line passed through after `OK `. Successful replies are cached for 3000 ms, so the Android app can open its Tools & kits screen without adding per-poll cost.
+The captured output is validated before it is forwarded: it is trimmed, refused above 16384 bytes, refused if it contains any byte below `0x20` or `0x7F` (so a helper cannot smuggle a second `OK ...` line into the control stream), parsed with the daemon's own JSON parser, required to be an object, and required to carry a numeric `schema`. Only then is the exact trimmed line passed through after `OK `. Successful replies are cached for 1500 ms, so the Android app can open its Tools & kits screen without adding per-poll cost.
 
 The probe itself performs **no network I/O and spawns no child processes**: binaries are resolved by `access(X_OK)` over a fixed candidate list (`~/.local/bin`, `~/.npm-global/bin`, `/usr/local/bin`) rather than `PATH`, npm versions are read from `<prefix>/lib/node_modules/<pkg>/package.json`, native versions from the install receipt `~/.local/share/pockd-kit/<id>.json`, free space and inodes from one `statvfs("/")`, the distro and libc from `/etc/pockd-rootfs.json`, and `sudo` usability from `/proc/self/mountinfo` plus the setuid bit of `sudo`.
 
-`rootfs/bin/pockd-kit` is the single source of truth for install recipes, pinned versions, and pinned `sha256` digests. Because `install.sh` preserves an existing `/data/misc/pockd/rootfs.img`, the helper is also **embedded in the daemon** (`daemon/KitHelperScript.h`, generated by `daemon/tools/embed-kit-helper.py` and regenerated on every `build-daemon.sh` run) and materialised into `usr/local/bin/pockd-kit` at mode `0755` on every container start when the on-disk `HELPER_VERSION` is older than the embedded one. Any directory the daemon has to create on that path stays `0:0`: directory ownership, not file ownership, governs `unlinkat`/`renameat`, so a container-owned `/usr/local/bin` would let the container replace the root-owned helper that sits ahead of `/usr/bin` on both `PATH` and sudo's `secure_path`. The `fchownat` that does apply to container-owned trees now runs only when the `mkdirat` actually created the directory, never on an `EEXIST`. A non-regular file at that path is refused without touching it, and a failure there degrades only the kits feature — container start never fails because of it.
+`rootfs/bin/pockd-kit` is the single source of truth for install recipes, pinned versions, and pinned `sha256` digests. Because `install.sh` preserves an existing `/data/misc/pockd/rootfs.img`, the helper is also **embedded in the daemon** at compile time by `daemon/crates/pockd-runtime/build.rs` and materialised into `usr/local/bin/pockd-kit` at mode `0755` on every container start when the on-disk `HELPER_VERSION` is older than the embedded one. Any directory the daemon has to create on that path stays `0:0`: directory ownership, not file ownership, governs `unlinkat`/`renameat`, so a container-owned `/usr/local/bin` would let the container replace the root-owned helper that sits ahead of `/usr/bin` on both `PATH` and sudo's `secure_path`. The `fchownat` that does apply to container-owned trees now runs only when the `mkdirat` actually created the directory, never on an `EEXIST`. A non-regular file at that path is refused without touching it, and a failure there degrades only the kits feature — container start never fails because of it.
 
-Official vendor-release kits (`claude-code`, `codex`, `agy`) fetch and validate the upstream vendor manifest (`downloads.claude.ai`, `api.github.com/repos/openai/codex`, and Google's Antigravity CLI manifest), verify SHA-256 or SHA-512 fail-closed before staging, and preserve native CLI self-updates. Pinned npm kits (`zai-glm` / `@z_ai/coding-helper`) are verified before tagging a release.
+Official vendor-release kits (`claude-code`, `codex`, `agy`, `opencode`) fetch and validate the upstream vendor manifest (`downloads.claude.ai`, `api.github.com/repos/openai/codex`, Google's Antigravity CLI manifest, and `api.github.com/repos/anomalyco/opencode`), verify SHA-256 or SHA-512 fail-closed before staging, and preserve native CLI self-updates. Pinned npm kits (`zai-glm` / `@z_ai/coding-helper`) are verified before tagging a release.
 
 ### 2.10 `LIST_SESSIONS`
 
@@ -362,8 +367,8 @@ Replaces the running `pockd` binary with a newer, Ed25519-signed build and resta
   sig=<128 lower-case hex>
   ```
 
-  The signed payload is the first five lines including the trailing newline. `sig` is a raw 64-byte Ed25519 signature over that payload, verified against the public key pinned at compile time in `daemon/SelfUpdate.h` (`kReleaseUpdatePubKeyHex`, overridable at build time with `POCKD_UPDATE_PUBKEY_HEX`).
-- **Checks, in order, before anything is written:** `arch` matches the running build, `size` matches `<binary_size>`, `version` is strictly newer than `kDaemonVersion` by semantic version comparison (`ERR the update version <v> is not newer than <current>`, which blocks downgrades and replays of the same version), and the manifest signature verifies (`ERR the update manifest signature does not match the pinned release key`). Pre-release identifiers follow semver precedence, so `0.2.0-rc.1` is older than `0.2.0`.
+  The signed payload is the first five lines including the trailing newline. `sig` is a raw 64-byte Ed25519 signature over that payload, verified against the public key pinned at compile time in `daemon/crates/pockd-crypto/src/self_update.rs` (`DEFAULT_RELEASE_UPDATE_PUBKEY_HEX`, overridable at build time with `POCKD_UPDATE_PUBKEY_HEX`).
+- **Checks, in order, before anything is written:** `arch` matches the running build, `size` matches `<binary_size>`, `version` is strictly newer than `DAEMON_VERSION` by semantic version comparison (`ERR the update version <v> is not newer than <current>`, which blocks downgrades and replays of the same version), and the manifest signature verifies (`ERR the update manifest signature does not match the pinned release key`). Pre-release identifiers follow semver precedence, so `0.2.0-rc.1` is older than `0.2.0`.
 - **Staging.** The binary is streamed into `<state-dir>/pockd.update.<random hex>.tmp`, created `O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW` with mode `0600`, and hashed with SHA-256 while it is written. The staged file is deliberately **not** executable yet, so an attacker who can only win a race on the state directory never finds an executable file there mid-transfer. After the last byte the daemon checks the digest against the manifest (`ERR the update binary does not match the sha256 in the manifest`) and the first 64 bytes against the expected native format: ELF64 little-endian `ET_EXEC`/`ET_DYN` with `e_machine = 183` on `arm64`, ELF64 on a Linux host, Mach-O or ELF64 on a macOS host test build. Only once both pass does `fchmod(fd, 0700)` make it executable, followed by `fsync`.
 - **Stale stage files.** `pockd` deletes every regular `<state-dir>/pockd.update.*.tmp` at startup, right after it takes the singleton lock, so a transfer killed mid-flight cannot accumulate partial images in the state directory. Directories and anything without both the prefix and the suffix are left alone.
 - **Live smoke probe.** The staged file is executed as `<staged> --version` with a minimal environment, a pipe on stdout, and a 3-second deadline (`SIGKILL` on timeout). It must exit `0` and print exactly `pockd <manifest version>`, in at most 256 bytes; a binary that floods stdout is rejected rather than matched against a truncated prefix. Any failure unlinks the staged file and leaves the running binary and the container untouched.
@@ -420,7 +425,7 @@ S: OK {"revision":8,"granted":{"id":"1-1.2","kind":"tty","node":"ttyUSB0","major
        "path":"/dev/ttyUSB0","uid":6500,"gid":6500,"mode":"0660","label":"usb_device"}}
 ```
 
-`USB_GRANT` is parsed by the strict JSON parser from `daemon/BridgeValidator.h` (duplicate keys, trailing data, raw control characters, more than 64 members and depth above 32 are all refused) with an explicit allow-list of field names:
+`USB_GRANT` is parsed by the strict JSON parser from `daemon/crates/pockd-protocol/src/json.rs` (duplicate keys, trailing data, raw control characters, more than 64 members and depth above 32 are all refused) with an explicit allow-list of field names:
 
 | Field | Rule |
 |---|---|
@@ -507,6 +512,63 @@ handoff writes need a running container or --context-home
 refusing to traverse .cache/pockd/handoff inside the home
 cannot read the handoff body from the client
 ```
+
+### 2.16 `WORKSPACE_SNAPSHOT` and `WORKSPACE_RESTORE`
+
+Persists and restores open `tmux` tabs, their working directories, dimmed sanitized scrollback history, and detected AI agent session handles across container `STOP`, `SELF_UPDATE`, and device reboots.
+
+```text
+C: WORKSPACE_SNAPSHOT save {"active_tab":"work","tab_order":["main","work"]}
+S: OK {"schema":1,"saved_at":1796950000,"active_tab":"work","tabs":[{"session":"main","cwd":"/home/pockd","agent":"","agent_session_id":"","scrollback":["$ ls"]},{"session":"work","cwd":"/home/pockd/work/pockd","agent":"claude","agent_session_id":"550e8400-e29b-41d4-a716-446655440000","scrollback":["ready"]}]}
+```
+
+```text
+C: WORKSPACE_RESTORE {"scrollback":true}
+S: OK {"active_tab":"work","restored":[{"session":"main","cwd":"/home/pockd","agent":"","agent_session_id":"","scrollback":["$ ls"]},{"session":"work","cwd":"/home/pockd/work/pockd","agent":"claude","agent_session_id":"550e8400-e29b-41d4-a716-446655440000","scrollback":["ready"]}]}
+```
+
+- **Authentication.** Both `WORKSPACE_SNAPSHOT` and `WORKSPACE_RESTORE` require an `AUTH_CHALLENGE` / `AUTH_PROOF` mutually authenticated session; legacy `AUTH <token>` sessions are refused with `ERR mutual authentication required ...`.
+- **Storage.** Saved atomically (`O_CREAT | O_EXCL | O_NOFOLLOW`, mode `0600`) to `<state-dir>/session-snapshot.json` outside the container. Loaded automatically at daemon startup so `STATUS.workspace_tabs` is populated immediately after a reboot or `SELF_UPDATE`.
+- **Automatic capture.** While the container is running, the daemon schedules a non-blocking single-flight capture every 45 seconds (skipping the disk write when tabs, directories, agents, and scrollback are unchanged) and guarantees a synchronous capture before `STOP`, `SELF_UPDATE`, and daemon shutdown.
+- **Actions.** `WORKSPACE_SNAPSHOT` / `WORKSPACE_SNAPSHOT get` returns the saved snapshot (or an empty schema-1 snapshot when none exists). `WORKSPACE_SNAPSHOT save [json]` captures live panes immediately with optional `{"active_tab":"...","tab_order":["..."],"tab_colors":{"<session>":"blue|emerald|amber|rose|violet|cyan"}}`. `WORKSPACE_SNAPSHOT clear` unlinks `session-snapshot.json` and replies `OK {"cleared":true}`.
+- **Safe restore.** `WORKSPACE_RESTORE` (with optional `{"scrollback":true|false}`, defaulting to `true`) takes the daemon mutation lock and recreates detached `tmux` sessions (`tmux -u -f /etc/tmux.conf new-session -d -s <session> -e POCKD_SESSION=<session> -c <cwd>`) in saved order, falling back to `container_home` if a saved `cwd` no longer exists. When `scrollback` is `true` and a tab has saved output, the daemon writes the sanitized dimmed preview atomically (`0600`, `O_NOFOLLOW`) under `<container-home>/.cache/pockd/restore/<session>.txt` so the restored pane prints dimmed context above a fresh login shell and immediately removes the temporary preview file.
+- **Allow-listed agent metadata only.** The snapshot schema cannot represent arbitrary commands: `agent` is restricted to `""`, `"claude"`, `"codex"`, `"agy"`, `"gemini"`, or `"opencode"`, `agent_session_id` must be a valid UUID for `claude` or `[A-Za-z0-9][A-Za-z0-9._-]{0,127}` for other agents, `color` (omitted when default) is restricted to `"blue"`, `"emerald"`, `"amber"`, `"rose"`, `"violet"`, or `"cyan"`, `cwd` must be an absolute path without `..` or control/BiDi characters, and every scrollback line strips `ESC`/`CSI`/`OSC`/C0/C1/BiDi under a 36 KiB total scrollback budget so replies always fit inside one 64 KiB control line.
+
+### 2.17 `CONTAINER_STATS`
+
+Returns live CPU, memory, and top-3 process telemetry for processes running inside the container's mount namespace. Requires `AUTH_CHALLENGE` / `AUTH_PROOF` mutual authentication and takes no argument.
+
+```text
+C: CONTAINER_STATS
+S: OK {"process_count":6,"cpu_cores":8,"cpu_tenths":185,"total_rss_bytes":251658240,"total_pss_bytes":199229440,"mem_total_bytes":8589934592,"mem_available_bytes":3221225472,"top":[{"pid":101,"comm":"claude","rss_bytes":150000000,"cpu_tenths":120}]}
+```
+
+- **Zero shell-outs.** Reads `/proc/<pid>/stat`, `/proc/<pid>/statm`, best-effort `/proc/<pid>/smaps_rollup` (`Pss:`, `-1` when unavailable or above 64 processes), and `/proc/meminfo` directly in Rust across the container's mount-namespace PID set (capped at 512 processes).
+- **Caching and CPU delta.** `cpu_tenths` reports tenths of a percent (`185` = `18.5%`) derived from `utime + stime` deltas between samples (capped at `cpu_cores * 1000`). Replies are cached for 1000 ms and invalidated on `START`/`STOP`. Process names are reduced to printable ASCII (`<= 32` bytes).
+
+### 2.18 `LIST_PORTS`
+
+Returns listening TCP (`tcp` / `tcp6`) sockets owned by processes inside the container's mount namespace. Requires `AUTH_CHALLENGE` / `AUTH_PROOF` mutual authentication and takes no argument.
+
+```text
+C: LIST_PORTS
+S: OK {"ports":[{"port":5173,"proto":"tcp","bind":"127.0.0.1","loopback":true,"pid":412,"comm":"node"}]}
+```
+
+- **Zero shell-outs.** Parses `/proc/<container_pid>/net/tcp` and `/proc/<container_pid>/net/tcp6` (`st == 0A`) and matches socket inodes found in `/proc/<pid>/fd` across container processes (excluding the daemon's own TCP port, capped at 32 entries, sorted by port).
+- **Safe preview.** The Android app builds strictly validated `http://127.0.0.1:<port>` preview URLs opened via `BrowserLauncher` and highlights non-loopback bindings (`0.0.0.0` / `::`) with a `LAN` indicator.
+
+### 2.19 `RENAME_SESSION`
+
+Renames a live `tmux` session inside the container and updates the in-memory workspace snapshot and tab color map. Requires `AUTH_CHALLENGE` / `AUTH_PROOF` mutual authentication.
+
+```text
+C: RENAME_SESSION work api
+S: OK {"old":"work","name":"api"}
+```
+
+- Both names must pass the PTY session name validator (`1..32` chars from `A-Za-z0-9._-`, never starting with `-` or `.`) and must differ.
+- Refuses with `ERR session already exists` when the target session already exists in `tmux`.
 
 ## 3. Event stream
 
@@ -714,8 +776,8 @@ On detach, the daemon sends `SIGHUP` to the attach process, waits up to 1 second
 | `--host-pty` | off | Serve a host PTY without container mounts or namespaces |
 | `--host-shell <path>` | `/bin/sh` | Shell used with `--host-pty` |
 | `--allow-loose-token-mode` | off | Warn instead of failing when token file is not mode `0600` |
-| `--update-pubkey-file <path>` | unset | Replace the pinned `SELF_UPDATE` key with 64 hex characters read from this file. Compiled only into `pockd-host` and `daemon_test` (`-DPOCKD_ALLOW_TEST_PUBKEY`); the release `arm64` binary rejects the option as unknown, which `daemon/build-daemon.sh` verifies |
-| `--usb-sysfs-root <path>` | `/sys` | Enumerate USB devices under a fake `sysfs` root and skip the `f_type` magic check. Compiled only into `pockd-host` and `daemon_test` (`-DPOCKD_ALLOW_TEST_USB_ROOT`); `daemon/build-daemon.sh` verifies the string is absent from the release `arm64` binary |
+| `--update-pubkey-file <path>` | unset | Replace the pinned `SELF_UPDATE` key with 64 hex characters read from this file. Compiled only into `pockd-host` and workspace tests (`--features test-hooks`); the release `arm64` binary rejects the option as unknown, which `daemon/build-daemon.sh` verifies |
+| `--usb-sysfs-root <path>` | `/sys` | Enumerate USB devices under a fake `sysfs` root and skip the `f_type` magic check. Compiled only into `pockd-host` and workspace tests (`--features test-hooks`); `daemon/build-daemon.sh` verifies the string is absent from the release `arm64` binary |
 | `--usb-dev-root <path>` | `/dev` | Resolve USB device nodes under a fake `/dev` root, same build guard and the same release assertion |
 | `-V`, `--version` | n/a | Print `pockd <version>` and exit |
 | `-h`, `--help` | n/a | Print usage summary and exit |
@@ -728,7 +790,7 @@ On detach, the daemon sends `SIGHUP` to the attach process, waits up to 1 second
 | Container supervisor | `pockd-sup` | inherited |
 | Container init | `pockd-init` | `0` |
 | PTY session | `pockd-pty` | `300` |
-| `tmux` helper | `pockd-tmux` | `300` |
+| container program helper (`tmux`/`pockd-kit`) | `pockd-run` | `300` |
 | `e2fsck` helper | `pockd-fsck` | inherited |
 | USB node helper | `pockd-usb` | inherited |
 
@@ -738,21 +800,32 @@ Distinct process names mean `pkill -x pockd` can never hit container init, the s
 
 ## 8. Implementation reference
 
-- `daemon/TokenAuth.h`: SHA-256 and HMAC-SHA256, the `AUTH_CHALLENGE` proof construction, 64-hex validation, constant-time compare, `0600` / uid-0 token file reader
-- `daemon/Ed25519.h`: SHA-512 and strict RFC 8032 Ed25519 verification in pure C++20 with no external library, 5x51-bit field arithmetic mod `2^255 - 19`, canonical point decoding, small-order rejection, `S < L` scalar checks
-- `daemon/SelfUpdate.h`: pinned release key, canonical six-line manifest parser, semantic version comparison, `/proc/self/exe` resolution, staging, `--version` smoke probe, atomic install and rollback
-- `daemon/BridgeValidator.h`: strict JSON parser/serialiser and bridge field validation, including `show_qr`
-- `daemon/HandoffValidator.h`: pure, syscall-free `HANDOFF_WRITE` argument parsing, handoff id and kind validation, and the `show_qr` payload charset rules
-- `daemon/Protocol.h`: binary PTY frame codec, control command parser, bounded line reader
-- `daemon/DnsSync.h`: `resolv.conf` formatting, IPv4/IPv6 validation, fallbacks
-- `daemon/MountPlan.h`: mount and unmount specification for host and container scopes
-- `daemon/UsbPolicy.h`: pure, syscall-free USB policy engine — sysfs name, tty name, fingerprint and node validation, the device-class deny-list and allow-list, Lockdown rules, descriptor sanitising, `uevent` parsing, and the `USB_LIST` / `USB_GRANT` / `USB_REVOKE` wire serialisers
-- `daemon/UsbPassthrough.h`: `sysfs` enumeration without shell-outs or `libudev`, host node `fstatat` identity checks, the in-memory grant table, and the `NETLINK_KOBJECT_UEVENT` monitor with its periodic sweep
-- `daemon/ContainerRuntime.h` + `daemon/ContainerRuntime.cpp`: lifecycle, mounts, namespaces, `pivot_root`, capability allow-list, PTY sessions
-- `daemon/ContainerRuntimeFs.cpp`: rootfs image, loop device, `e2fsck`/`resize2fs`, atomic context sync, `O_NOFOLLOW` handoff writes, kit helper install
-- `daemon/ContainerRuntimeUsb.cpp`: USB device node `mknod`/`unlink`, TTY hangup, node holders
-- `daemon/Server.h` + `daemon/Server.cpp`: `poll()` + `std::thread` server, auth, event bus, session manager, self update
-- `daemon/ServerBridge.cpp`: bridge commands, prompt correlation, `ask`/`notify`/`open_url`/`show_qr`
-- `daemon/ServerUsb.cpp`: USB commands, grants, sweep, uevent monitor
-- `daemon/UniqueFd.h`: move-only RAII descriptor wrapper
-- `daemon/pockd.cpp`: CLI options, signals, `main`
+The daemon is a Rust Cargo workspace under `daemon/` split into four crates:
+
+- `daemon/crates/pockd-protocol`:
+  - `src/protocol.rs`: binary PTY frame codec, control command parser, bounded line reader
+  - `src/json.rs`: strict RFC 8259 JSON parser (max depth 32, max 64 members, duplicate key rejection) and string escaper
+  - `src/bridge.rs`: bridge request validation and serialisation (`open_url`, `notify`, `ask`, `keep_awake`, `show_qr`)
+  - `src/handoff.rs`: `HANDOFF_WRITE` argument parsing, handoff id/kind checks, and `show_qr` payload charset rules
+  - `src/mount_plan.rs`: mount and unmount plan for host and container scopes
+  - `src/dns.rs`: `resolv.conf` formatting, IPv4/IPv6 validation, fallbacks
+  - `src/log_sink.rs`: bounded rotating `--log-file` sink with `O_NOFOLLOW` regular-file checks
+  - `src/usb_policy.rs`: pure USB policy engine, sysfs/tty validation, deny-list/allow-list, Lockdown rules, descriptor sanitising, uevent parsing, and `USB_LIST`/`USB_GRANT`/`USB_REVOKE` serialisers
+  - `src/workspace.rs`: workspace snapshot schema v1, agent allow-list and session-ID validation, `cwd` safety checks, scrollback sanitization and 36 KiB wire budget, `WORKSPACE_SNAPSHOT`/`WORKSPACE_RESTORE` parsers
+- `daemon/crates/pockd-crypto`:
+  - `src/token_auth.rs`: SHA-256 and HMAC-SHA256 (`sha2`, `hmac`, `subtle`, `getrandom`), `AUTH_CHALLENGE` proof construction, 64-hex validation, constant-time compare, `0600` / uid-0 token file reader
+  - `src/ed25519.rs`: strict RFC 8032 Ed25519 verification via `ed25519-dalek` (`verify_strict`, canonical point decoding, small-order rejection, `S < L` scalar check)
+  - `src/self_update.rs`: pinned release key, canonical six-line manifest parser, semantic version comparison, `/proc/self/exe` resolution, staging, `--version` smoke probe, atomic install and rollback
+- `daemon/crates/pockd-runtime`:
+  - `build.rs` + `src/helpers.rs`: compile-time embedding of `pockd-kit`, `pockd-handoff.pyz`, and the 6 container bridge helpers with SHA-256 digests and exact file modes
+  - `src/fs_ops.rs`: `O_NOFOLLOW` rootfs walks, `st_dev` checks, atomic writes, `flock`, `fsync`
+  - `src/usb.rs`: `sysfs` enumeration without shell-outs or `libudev`, host node `fstatat` identity checks, in-memory grant table, and `NETLINK_KOBJECT_UEVENT` monitor (`SCM_CREDENTIALS` verified)
+  - `src/workspace_ops.rs`: `0600` atomic `session-snapshot.json` persistence, `tmux list-panes` parsing, Linux `/proc` container pane agent detection, and `O_NOFOLLOW` Claude Code `.jsonl` session discovery
+  - `src/linux_ns.rs`: Linux loop device (`LOOP_CONFIGURE` / fallback), `e2fsck`, namespaces, `pivot_root`, private `/dev`, `/proc` masking, capability teardown, `setns` PTY + `SCM_RIGHTS`, USB node `mknodat`/`unlink`/`TIOCVHANGUP`/holders
+  - `src/runtime.rs`: `ContainerRuntime` lifecycle, `--host-pty` mode, helper sync, 6-target `SYNC_CONTEXT`, `HANDOFF_WRITE`, `RESIZE_ROOTFS`, `PROBE_KITS`
+- `daemon/crates/pockd-daemon`:
+  - `src/cli.rs` + `src/main.rs`: CLI options (test hooks gated behind `#[cfg(feature = "test-hooks")]`), signals, entry point
+  - `src/event_bus.rs` + `src/io_util.rs`: bounded subscriber queues, `poll()` helpers, descriptor cleanup
+  - `src/server.rs`: TCP/Unix server, mutual HMAC auth, `ATTACH` PTY multiplexer with 2 MiB backpressure, `SELF_UPDATE` in-place restart
+  - `src/bridge.rs`: container Unix bridge socket, rate-limit token buckets, `ask` correlation, `am start` focus throttling
+  - `src/usb_server.rs`: `USB_LIST`/`USB_GRANT`/`USB_REVOKE` handlers, uevent reader, periodic sweep

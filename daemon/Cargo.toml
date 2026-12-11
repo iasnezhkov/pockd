@@ -1,0 +1,39 @@
+# SPDX-FileCopyrightText: 2026 pockd Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/pockd-protocol",
+    "crates/pockd-crypto",
+    "crates/pockd-runtime",
+    "crates/pockd-daemon",
+]
+
+[workspace.package]
+version = "0.4.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+ed25519-dalek = { version = "2", default-features = false }
+getrandom = "0.2"
+hmac = "0.12"
+libc = "0.2"
+sha2 = "0.10"
+subtle = "2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev-fast]
+inherits = "dev"
+opt-level = 1
+debug = false
+lto = false
+codegen-units = 16
+incremental = true

@@ -56,28 +56,9 @@ object TerminalPalette {
     const val DEFAULT_BACKGROUND: Int = 0xFF000000.toInt()
     const val CURSOR: Int = 0xFF7FD6C8.toInt()
 
-    private val BASE = intArrayOf(
-        0xFF1A1A1A.toInt(),
-        0xFFE05561.toInt(),
-        0xFF00C200.toInt(),
-        0xFFD6A35C.toInt(),
-        0xFF61AFEF.toInt(),
-        0xFFC678DD.toInt(),
-        0xFF56B6C2.toInt(),
-        0xFFABB2BF.toInt(),
-        0xFF3A3F4B.toInt(),
-        0xFFFF6E6E.toInt(),
-        0xFF58E790.toInt(),
-        0xFFF5C06F.toInt(),
-        0xFF7FBBFF.toInt(),
-        0xFFDE8BF0.toInt(),
-        0xFF60FDFF.toInt(),
-        0xFFFFFFFF.toInt(),
-    )
-
     private val CUBE = intArrayOf(0, 95, 135, 175, 215, 255)
 
-    fun resolve(value: Int, fallback: Int): Int {
+    fun resolve(value: Int, fallback: Int, theme: TerminalTheme = TerminalTheme.OLED): Int {
         if (TerminalColor.isDefault(value)) {
             return fallback
         }
@@ -86,7 +67,7 @@ object TerminalPalette {
         }
         val index = value and 0xFF
         if (index < 16) {
-            return BASE[index]
+            return theme.ansiColor(index)
         }
         if (index < 232) {
             val offset = index - 16
@@ -136,11 +117,13 @@ fun rowsFor(heightPx: Int, context: TerminalRenderContext): Int =
 fun TerminalCanvas(
     revisionFlow: StateFlow<Long>,
     fontSizeSp: Int,
+    terminalFont: TerminalFont = TerminalFont.NERD,
     appCursorKeys: () -> Boolean,
     accessibilityLabel: String,
     modifier: Modifier = Modifier,
     stickyCtrl: Boolean = false,
     stickyAlt: Boolean = false,
+    interactive: Boolean = true,
     focusTicket: Int = 0,
     onGeometry: (Int, Int) -> Unit,
     onKeyPayload: (ByteArray) -> Unit,
@@ -149,6 +132,7 @@ fun TerminalCanvas(
     onPaste: () -> Unit,
     onLongPress: (Float, Float, Int, Int) -> Unit,
     onSingleTap: (Int, Int, Int) -> Boolean = { _, _, _ -> false },
+    onTabShortcut: (TabShortcut) -> Unit = {},
     draw: (android.graphics.Canvas, TerminalRenderContext, Int, Boolean) -> Unit,
 ) {
     val density = LocalDensity.current
@@ -157,7 +141,7 @@ fun TerminalCanvas(
     val fontSizePx = with(density) { fontSizeSp.sp.toPx() }
 
     LaunchedEffect(focusTicket) {
-        surfaceRef?.let { view -> view.post { view.requestFocus() } }
+        surfaceRef?.let { view -> view.post { view.requestTerminalFocus() } }
     }
 
     LaunchedEffect(surfaceRef, revisionFlow) {
@@ -190,8 +174,10 @@ fun TerminalCanvas(
         update = { view ->
             view.updateState(
                 fontSizePx = fontSizePx,
+                terminalFont = terminalFont,
                 stickyCtrl = stickyCtrl,
                 stickyAlt = stickyAlt,
+                interactive = interactive,
                 appCursorKeys = appCursorKeys,
                 accessibilityLabel = accessibilityLabel,
                 onGeometry = onGeometry,
@@ -201,6 +187,7 @@ fun TerminalCanvas(
                 onPaste = onPaste,
                 onLongPress = onLongPress,
                 onSingleTap = onSingleTap,
+                onTabShortcut = onTabShortcut,
                 drawCallback = draw,
             )
         },
@@ -372,9 +359,11 @@ fun renderTerminal(
     context: TerminalRenderContext,
     rows: Int,
     cursorOn: Boolean,
+    theme: TerminalTheme = TerminalTheme.OLED,
+    cursorStyle: TerminalCursorStyle = TerminalCursorStyle.BLOCK,
 ) {
     val bgPaint = context.bgPaint
-    bgPaint.color = TerminalPalette.DEFAULT_BACKGROUND
+    bgPaint.color = theme.background
     bgPaint.alpha = 255
     val bounds = canvas.clipBounds
     canvas.drawRect(
@@ -389,18 +378,71 @@ fun renderTerminal(
     for (row in 0 until visibleRows) {
         val line = buffer.lineAt(startRow + row)
         val top = row * context.cellHeight
-        drawBackgrounds(canvas, line, context, top)
-        drawForegrounds(canvas, line, context, top)
+        drawBackgrounds(canvas, line, context, top, theme)
+        drawForegrounds(canvas, line, context, top, theme)
     }
     if (buffer.cursorVisible && buffer.viewOffset == 0 && cursorOn &&
         buffer.cursorRow in startRow until (startRow + visibleRows)
     ) {
-        bgPaint.color = TerminalPalette.CURSOR
-        bgPaint.alpha = CURSOR_ALPHA
-        val left = buffer.cursorCol * context.cellWidth
-        val top = (buffer.cursorRow - startRow) * context.cellHeight
-        canvas.drawRect(left, top, left + context.cellWidth, top + context.cellHeight, bgPaint)
+        val cursorLine = buffer.lineAt(buffer.cursorRow)
+        val cursorCol = buffer.cursorCol
+        val cellBg = if (cursorCol in 0 until cursorLine.cols) {
+            cellBackground(cursorLine, cursorCol, theme)
+        } else {
+            theme.background
+        }
+        val cursorColor = when {
+            cellBg == theme.cursor -> theme.foreground
+            cursorStyle != TerminalCursorStyle.BLOCK && cellBg == theme.foreground -> theme.background
+            else -> theme.cursor
+        }
+        bgPaint.color = cursorColor
         bgPaint.alpha = 255
+        val left = cursorCol * context.cellWidth
+        val top = (buffer.cursorRow - startRow) * context.cellHeight
+        when (cursorStyle) {
+            TerminalCursorStyle.BLOCK -> {
+                canvas.drawRect(left, top, left + context.cellWidth, top + context.cellHeight, bgPaint)
+                if (cursorCol in 0 until cursorLine.cols) {
+                    val attrs = cursorLine.attributes[cursorCol]
+                    val raw = cursorLine.codes[cursorCol]
+                    if (attrs and CellAttr.HIDDEN == 0 && raw > 0 && raw != TerminalLine.BLANK) {
+                        val outLen = Character.toChars(raw, context.charBuf, 0)
+                        val paint = context.paint
+                        paint.color = theme.background
+                        paint.alpha = 255
+                        paint.isFakeBoldText = attrs and CellAttr.BOLD != 0
+                        paint.textSkewX = if (attrs and CellAttr.ITALIC != 0) ITALIC_SKEW else 0f
+                        paint.isUnderlineText = attrs and CellAttr.UNDERLINE != 0
+                        paint.isStrikeThruText = attrs and CellAttr.STRIKE != 0
+                        canvas.drawText(
+                            context.charBuf,
+                            0,
+                            outLen,
+                            left,
+                            top + context.baseline,
+                            paint,
+                        )
+                    }
+                }
+            }
+
+            TerminalCursorStyle.BAR -> {
+                val barWidth = max(2f, context.cellWidth * CURSOR_BAR_FRACTION)
+                canvas.drawRect(left, top, left + barWidth, top + context.cellHeight, bgPaint)
+            }
+
+            TerminalCursorStyle.UNDERLINE -> {
+                val lineHeight = max(2f, context.cellHeight * CURSOR_UNDERLINE_FRACTION)
+                canvas.drawRect(
+                    left,
+                    top + context.cellHeight - lineHeight,
+                    left + context.cellWidth,
+                    top + context.cellHeight,
+                    bgPaint,
+                )
+            }
+        }
     }
 }
 
@@ -409,16 +451,17 @@ private fun drawBackgrounds(
     line: TerminalLine,
     context: TerminalRenderContext,
     top: Float,
+    theme: TerminalTheme,
 ) {
     val paint = context.bgPaint
     var column = 0
     while (column < line.cols) {
-        val color = cellBackground(line, column)
+        val color = cellBackground(line, column, theme)
         var span = 1
-        while (column + span < line.cols && cellBackground(line, column + span) == color) {
+        while (column + span < line.cols && cellBackground(line, column + span, theme) == color) {
             span += 1
         }
-        if (color != TerminalPalette.DEFAULT_BACKGROUND) {
+        if (color != theme.background) {
             paint.color = color
             canvas.drawRect(
                 column * context.cellWidth,
@@ -437,16 +480,17 @@ private fun drawForegrounds(
     line: TerminalLine,
     context: TerminalRenderContext,
     top: Float,
+    theme: TerminalTheme,
 ) {
     val paint = context.paint
     var column = 0
     while (column < line.cols) {
         val attrs = line.attributes[column]
-        val color = cellForeground(line, column)
+        val color = cellForeground(line, column, theme)
         var span = 1
         while (column + span < line.cols &&
             line.attributes[column + span] == attrs &&
-            cellForeground(line, column + span) == color
+            cellForeground(line, column + span, theme) == color
         ) {
             span += 1
         }
@@ -488,28 +532,29 @@ private fun drawForegrounds(
     }
 }
 
-private fun cellForeground(line: TerminalLine, column: Int): Int {
+private fun cellForeground(line: TerminalLine, column: Int, theme: TerminalTheme): Int {
     val inverse = line.attributes[column] and CellAttr.INVERSE != 0
     return if (inverse) {
-        TerminalPalette.resolve(line.background[column], TerminalPalette.DEFAULT_BACKGROUND)
+        TerminalPalette.resolve(line.background[column], theme.background, theme)
     } else {
-        TerminalPalette.resolve(line.foreground[column], TerminalPalette.DEFAULT_FOREGROUND)
+        TerminalPalette.resolve(line.foreground[column], theme.foreground, theme)
     }
 }
 
-private fun cellBackground(line: TerminalLine, column: Int): Int {
+private fun cellBackground(line: TerminalLine, column: Int, theme: TerminalTheme): Int {
     val inverse = line.attributes[column] and CellAttr.INVERSE != 0
     return if (inverse) {
-        TerminalPalette.resolve(line.foreground[column], TerminalPalette.DEFAULT_FOREGROUND)
+        TerminalPalette.resolve(line.foreground[column], theme.foreground, theme)
     } else {
-        TerminalPalette.resolve(line.background[column], TerminalPalette.DEFAULT_BACKGROUND)
+        TerminalPalette.resolve(line.background[column], theme.background, theme)
     }
 }
 
 fun csi(final: Char): ByteArray = byteArrayOf(0x1B, 0x5B, final.code.toByte())
 
 private const val CURSOR_BLINK_MS = 520L
-private const val CURSOR_ALPHA = 190
+private const val CURSOR_BAR_FRACTION = 0.16f
+private const val CURSOR_UNDERLINE_FRACTION = 0.14f
 private const val DIM_ALPHA = 165
 private const val ITALIC_SKEW = -0.22f
 private const val KEY_REPEAT_DELAY_MS = 350L

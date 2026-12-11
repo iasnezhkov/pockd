@@ -50,7 +50,7 @@ def list_files(root):
     except (subprocess.CalledProcessError, FileNotFoundError):
         found = []
         for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [d for d in dirnames if d not in {".git", ".gradle", "build", "__pycache__"}]
+            dirnames[:] = [d for d in dirnames if d not in {".git", ".gradle", "build", "target", "__pycache__"}]
             for name in filenames:
                 found.append(os.path.relpath(os.path.join(dirpath, name), root))
         return found

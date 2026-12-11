@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: 2026 pockd Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "pockd-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+test-hooks = []
+
+[dependencies]
+libc.workspace = true
+pockd-crypto = { path = "../pockd-crypto" }
+pockd-protocol = { path = "../pockd-protocol" }
+sha2.workspace = true
+
+[build-dependencies]
+sha2.workspace = true

@@ -17,16 +17,22 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import dev.nonbiri.pockd.BuildConfig
 import dev.nonbiri.pockd.R
+import dev.nonbiri.pockd.protocol.ContainerStats
 import dev.nonbiri.pockd.protocol.DaemonClient
 import dev.nonbiri.pockd.protocol.DaemonEndpoint
 import dev.nonbiri.pockd.protocol.DaemonEvent
@@ -41,6 +47,7 @@ import dev.nonbiri.pockd.protocol.HandoffLaunch
 import dev.nonbiri.pockd.protocol.HandoffPairingStore
 import dev.nonbiri.pockd.protocol.HandoffPointerCodec
 import dev.nonbiri.pockd.protocol.KeepAwakeAction
+import dev.nonbiri.pockd.protocol.ListeningPort
 import dev.nonbiri.pockd.protocol.ProtocolFrames
 import dev.nonbiri.pockd.protocol.ResizeResult
 import dev.nonbiri.pockd.protocol.SessionInfo
@@ -49,6 +56,11 @@ import dev.nonbiri.pockd.protocol.UsbDeviceSummary
 import dev.nonbiri.pockd.protocol.UsbGrantResult
 import dev.nonbiri.pockd.protocol.UsbInventory
 import dev.nonbiri.pockd.protocol.UsbRevokeResult
+import dev.nonbiri.pockd.protocol.WorkspaceRestoreResult
+import dev.nonbiri.pockd.protocol.WorkspaceTab
+import dev.nonbiri.pockd.terminal.TerminalCursorStyle
+import dev.nonbiri.pockd.terminal.TerminalFont
+import dev.nonbiri.pockd.terminal.TerminalTheme
 import dev.nonbiri.pockd.ui.formatBytes
 
 enum class DaemonMode {
@@ -62,6 +74,7 @@ enum class Feedback {
     TOKEN_CLEARED,
     CONTAINER_STARTED,
     CONTAINER_STOPPED,
+    CONTAINER_RESTARTED,
     DNS_SYNCED,
     CONTEXT_SYNCED,
     CONTEXT_SAVED,
@@ -93,8 +106,17 @@ enum class Feedback {
     KEEP_AWAKE_OFF,
     KEEP_AWAKE_CPU,
     KEEP_AWAKE_SCREEN,
+    WORKSPACE_RESTORED,
+    WORKSPACE_CLEARED,
+    AGENT_RESUMED,
+    TAB_RENAMED,
     FAILED,
 }
+
+data class StartContainerOutcome(
+    val status: DaemonStatus,
+    val restoredTabs: Int,
+)
 
 data class LinuxState(
     val paired: Boolean = false,
@@ -115,10 +137,20 @@ data class LinuxState(
     val allowSudo: Boolean = true,
     val sudoRestartRequired: Boolean = false,
     val osc52Clipboard: Boolean = false,
+    val restoreWorkspace: Boolean = true,
+    val restoreScrollback: Boolean = true,
+    val autoResumeAgents: Boolean = false,
+    val restoreOnBoot: Boolean = false,
+    val restoringWorkspace: Boolean = false,
+    val restoredActiveTab: String? = null,
+    val restoredBanners: Map<String, RestoredTabBanner> = emptyMap(),
     val busy: Boolean = false,
     val feedback: Feedback? = null,
     val feedbackDetail: String? = null,
     val fontSizeSp: Int = DEFAULT_FONT_SP,
+    val terminalTheme: TerminalTheme = TerminalTheme.OLED,
+    val terminalCursorStyle: TerminalCursorStyle = TerminalCursorStyle.BLOCK,
+    val terminalFont: TerminalFont = TerminalFont.NERD,
     val softKeys: Boolean = true,
     val fullscreen: Boolean = true,
     val includeSystemContext: Boolean = true,
@@ -130,6 +162,12 @@ data class LinuxState(
     val kitInstall: KitInstallState? = null,
     val usb: UsbState = UsbState(),
     val handoff: HandoffState = HandoffState(),
+    val containerStats: ContainerStats? = null,
+    val listeningPorts: List<ListeningPort> = emptyList(),
+    val batteryPower: BatteryPowerSummary? = null,
+    val tabColors: Map<String, TabColor> = emptyMap(),
+    val notifyTabDone: Boolean = true,
+    val pendingOpenSession: String? = null,
 ) {
     companion object {
         const val DEFAULT_FONT_SP: Int = 13
@@ -157,9 +195,18 @@ class LinuxRepository(context: Context) {
     private val stateFlow = MutableStateFlow(
         LinuxState(
             fontSizeSp = preferences.getInt(KEY_FONT_SP, LinuxState.DEFAULT_FONT_SP),
+            terminalTheme = TerminalTheme.fromWire(preferences.getString(KEY_TERMINAL_THEME, null)),
+            terminalCursorStyle = TerminalCursorStyle.fromWire(preferences.getString(KEY_TERMINAL_CURSOR, null)),
+            terminalFont = TerminalFont.fromWire(preferences.getString(KEY_TERMINAL_FONT, null)),
             softKeys = preferences.getBoolean(KEY_SOFT_KEYS, true),
             fullscreen = preferences.getBoolean(KEY_FULLSCREEN, true),
             osc52Clipboard = preferences.getBoolean(KEY_OSC52_CLIPBOARD, false),
+            restoreWorkspace = preferences.getBoolean(KEY_RESTORE_WORKSPACE, true),
+            restoreScrollback = preferences.getBoolean(KEY_RESTORE_SCROLLBACK, true),
+            autoResumeAgents = preferences.getBoolean(KEY_AUTO_RESUME_AGENTS, false),
+            restoreOnBoot = preferences.getBoolean(KEY_RESTORE_ON_BOOT, false),
+            tabColors = TabColorStore.decode(preferences.getString(KEY_TAB_COLORS, null)),
+            notifyTabDone = preferences.getBoolean(KEY_NOTIFY_TAB_DONE, true),
             keepAwakeTimeout = WakeLockPolicy.timeoutFromMinutes(
                 preferences.getInt(KEY_KEEP_AWAKE_TIMEOUT_MIN, KeepAwakeTimeout.OFF.minutes),
             ),
@@ -184,6 +231,9 @@ class LinuxRepository(context: Context) {
     private val tabActivityFlow = MutableStateFlow<Map<String, TabActivitySignals>>(emptyMap())
     val tabActivity: StateFlow<Map<String, TabActivitySignals>> = tabActivityFlow.asStateFlow()
 
+    private val tabRenamesFlow = MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 16)
+    val tabRenames: SharedFlow<Pair<String, String>> = tabRenamesFlow.asSharedFlow()
+
     @Volatile
     private var pendingBundle: ByteArray? = null
 
@@ -198,12 +248,39 @@ class LinuxRepository(context: Context) {
     private val kitMutex = Mutex()
     private val usbMutex = Mutex()
     private val handoffMutex = Mutex()
+    private val workspaceMutex = Mutex()
+    private val statsMutex = Mutex()
+    private val batteryTracker = BatteryTelemetryTracker()
+    private val pendingScrollbackTabs = ConcurrentHashMap<String, WorkspaceTab>()
+    private val autoResumedTabs: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val restoredContainerPid = AtomicLong(-1L)
+    private val restoredWithoutPid = AtomicBoolean(false)
+    private val hostPtyExplicitStop = AtomicBoolean(false)
+    private val tabMutationGeneration = AtomicLong(0L)
+    private val lifecycleTransitionInFlight = AtomicBoolean(false)
+
+    @Volatile
+    private var autoResumeArmedForBatch: Boolean = false
 
     val pairingStore: HandoffPairingStore =
         HandoffPairingStore(File(appContext.filesDir, HandoffPairingStore.FILE_NAME))
 
     fun client(): DaemonClient =
         if (File(DaemonEndpoint.DEFAULT_UNIX_PATH).exists()) unixClient else loopbackClient
+
+    fun shortBudgetClient(connectTimeoutMs: Int, readTimeoutMs: Int): DaemonClient {
+        val endpoint = if (File(DaemonEndpoint.DEFAULT_UNIX_PATH).exists()) {
+            DaemonEndpoint.UnixSocket()
+        } else {
+            DaemonEndpoint.Tcp()
+        }
+        return DaemonClient(
+            endpoint = endpoint,
+            tokenProvider = tokenStore::read,
+            connectTimeoutMs = connectTimeoutMs,
+            readTimeoutMs = readTimeoutMs,
+        )
+    }
 
     fun mode(): DaemonMode =
         if (File(DaemonEndpoint.DEFAULT_UNIX_PATH).exists()) DaemonMode.UNIX else DaemonMode.LOOPBACK
@@ -222,6 +299,21 @@ class LinuxRepository(context: Context) {
         stateFlow.update { current -> current.copy(fontSizeSp = clamped) }
     }
 
+    fun setTerminalTheme(theme: TerminalTheme) {
+        preferences.edit { putString(KEY_TERMINAL_THEME, theme.wire) }
+        stateFlow.update { current -> current.copy(terminalTheme = theme) }
+    }
+
+    fun setTerminalCursorStyle(style: TerminalCursorStyle) {
+        preferences.edit { putString(KEY_TERMINAL_CURSOR, style.wire) }
+        stateFlow.update { current -> current.copy(terminalCursorStyle = style) }
+    }
+
+    fun setTerminalFont(font: TerminalFont) {
+        preferences.edit { putString(KEY_TERMINAL_FONT, font.wire) }
+        stateFlow.update { current -> current.copy(terminalFont = font) }
+    }
+
     fun setSoftKeys(enabled: Boolean) {
         preferences.edit { putBoolean(KEY_SOFT_KEYS, enabled) }
         stateFlow.update { current -> current.copy(softKeys = enabled) }
@@ -235,6 +327,70 @@ class LinuxRepository(context: Context) {
     fun setOsc52Clipboard(enabled: Boolean) {
         preferences.edit { putBoolean(KEY_OSC52_CLIPBOARD, enabled) }
         stateFlow.update { current -> current.copy(osc52Clipboard = enabled) }
+    }
+
+    fun setRestoreWorkspace(enabled: Boolean) {
+        preferences.edit { putBoolean(KEY_RESTORE_WORKSPACE, enabled) }
+        stateFlow.update { current -> current.copy(restoreWorkspace = enabled) }
+    }
+
+    fun setRestoreScrollback(enabled: Boolean) {
+        preferences.edit { putBoolean(KEY_RESTORE_SCROLLBACK, enabled) }
+        stateFlow.update { current -> current.copy(restoreScrollback = enabled) }
+    }
+
+    fun setNotifyTabDone(enabled: Boolean) {
+        preferences.edit { putBoolean(KEY_NOTIFY_TAB_DONE, enabled) }
+        stateFlow.update { current -> current.copy(notifyTabDone = enabled) }
+    }
+
+    fun setTabColor(session: String, color: TabColor) {
+        if (!ProtocolFrames.isValidSessionName(session)) {
+            return
+        }
+        var updated: Map<String, TabColor> = emptyMap()
+        stateFlow.update { current ->
+            val next = if (color == TabColor.DEFAULT) {
+                current.tabColors - session
+            } else {
+                current.tabColors + (session to color)
+            }
+            updated = next
+            current.copy(tabColors = next)
+        }
+        preferences.edit { putString(KEY_TAB_COLORS, TabColorStore.encode(updated)) }
+    }
+
+    fun requestOpenSession(session: String) {
+        if (!ProtocolFrames.isValidSessionName(session)) {
+            return
+        }
+        stateFlow.update { current -> current.copy(pendingOpenSession = session) }
+    }
+
+    fun consumePendingOpenSession() {
+        stateFlow.update { current ->
+            if (current.pendingOpenSession == null) current else current.copy(pendingOpenSession = null)
+        }
+    }
+
+    suspend fun refreshSessionActivity() {
+        val current = stateFlow.value
+        if (!current.paired || !current.reachable || !current.status.isRunning) {
+            return
+        }
+        val sessions = withContext(Dispatchers.IO) { client().listSessions() }.getOrNull() ?: return
+        applySessionActivity(sessions)
+    }
+
+    fun setAutoResumeAgents(enabled: Boolean) {
+        preferences.edit { putBoolean(KEY_AUTO_RESUME_AGENTS, enabled) }
+        stateFlow.update { current -> current.copy(autoResumeAgents = enabled) }
+    }
+
+    fun setRestoreOnBoot(enabled: Boolean) {
+        preferences.edit { putBoolean(KEY_RESTORE_ON_BOOT, enabled) }
+        stateFlow.update { current -> current.copy(restoreOnBoot = enabled) }
     }
 
     fun setKeepAwakeTimeout(timeout: KeepAwakeTimeout) {
@@ -342,7 +498,7 @@ class LinuxRepository(context: Context) {
         stateFlow.update { current -> current.copy(feedback = kind, feedbackDetail = detail) }
     }
 
-    private fun nowMs(): Long = System.nanoTime() / 1_000_000L
+    private fun nowMs(): Long = MonotonicClock.nowMs()
 
     private fun onSessionOutput(session: String, atMs: Long) {
         tabActivityFlow.update { current ->
@@ -368,7 +524,18 @@ class LinuxRepository(context: Context) {
     }
 
     fun noteTabInput() {
-        noteTabFocus(controller.session.value)
+        val activeSession = controller.session.value
+        noteTabFocus(activeSession)
+        if (activeSession.isEmpty()) {
+            return
+        }
+        autoResumedTabs.add(activeSession)
+        if (stateFlow.value.restoredBanners.containsKey(activeSession)) {
+            stateFlow.update { current ->
+                current.copy(restoredBanners = current.restoredBanners - activeSession)
+            }
+            updatePersistedBannerState()
+        }
     }
 
     private fun applySessionActivity(sessions: List<SessionInfo>) {
@@ -631,6 +798,7 @@ class LinuxRepository(context: Context) {
             }
             return
         }
+        val startTabGen = tabMutationGeneration.get()
         val status = withContext(Dispatchers.IO) { active.status() }
         val sessions = if (status.isSuccess) {
             withContext(Dispatchers.IO) { active.listSessions() }.getOrDefault(emptyList())
@@ -639,9 +807,30 @@ class LinuxRepository(context: Context) {
         }
         val parsed = status.getOrDefault(DaemonStatus.UNKNOWN)
         val upgradeRequired = status.exceptionOrNull() is DaemonUpgradeRequiredException
+        val rehydrated = if (status.isSuccess && parsed.isRunning) {
+            tryRehydrateRestoredCache(parsed, sessions)
+        } else {
+            null
+        }
+        val needsAutoRestore = status.isSuccess && parsed.isRunning && rehydrated == null &&
+            !hostPtyExplicitStop.get() &&
+            (parsed.pid > 0L || !restoredWithoutPid.get()) &&
+            WorkspaceRestoreRules.shouldAutoRestoreOnConnect(
+                restoreEnabled = stateFlow.value.restoreWorkspace,
+                status = parsed,
+                liveSessions = sessions,
+                alreadyRestoredPid = restoredContainerPid.get(),
+            )
         stateFlow.update { current ->
+            val activeControllerSession = controller.session.value.takeIf {
+                controller.state.value !is PtyState.Detached
+            }
             val mergedTabs = if (status.isSuccess && parsed.isRunning) {
-                mergeTabs(current.tabs, sessions.map { it.name }, controller.session.value)
+                if (tabMutationGeneration.get() != startTabGen) {
+                    current.tabs
+                } else {
+                    mergeTabs(rehydrated?.tabs ?: current.tabs, sessions.map { it.name }, activeControllerSession)
+                }
             } else {
                 listOf(PtySessionController.DEFAULT_SESSION)
             }
@@ -654,6 +843,9 @@ class LinuxRepository(context: Context) {
                 status = parsed,
                 sessions = sessions,
                 tabs = mergedTabs,
+                restoringWorkspace = needsAutoRestore || current.restoringWorkspace,
+                restoredActiveTab = if (rehydrated != null) rehydrated.activeTab else current.restoredActiveTab,
+                restoredBanners = if (rehydrated != null) rehydrated.banners else current.restoredBanners,
                 keepAwake = status.getOrNull()?.keepAwake ?: current.keepAwake,
                 keepScreenOn = if (status.isSuccess && parsed.isRunning &&
                     (status.getOrNull()?.keepAwake ?: current.keepAwake)
@@ -674,9 +866,26 @@ class LinuxRepository(context: Context) {
         tabActivityFlow.update { current -> TabActivityState.retain(current, liveTabs) }
         if (!status.isSuccess || !parsed.isRunning) {
             kitsAutoProbed.set(false)
+            clearWorkspaceRestoreState(clearCache = status.isSuccess)
+            stateFlow.update { current ->
+                if (current.containerStats == null && current.listeningPorts.isEmpty()) {
+                    current
+                } else {
+                    current.copy(containerStats = null, listeningPorts = emptyList())
+                }
+            }
             return
         }
         applySessionActivity(sessions)
+        if (needsAutoRestore) {
+            try {
+                restoreSavedWorkspace(parsed.pid, attachActive = foregroundFlow.value)
+            } finally {
+                stateFlow.update { current ->
+                    if (current.restoringWorkspace) current.copy(restoringWorkspace = false) else current
+                }
+            }
+        }
         if (syncService) {
             ensureServiceRunning()
         }
@@ -733,6 +942,7 @@ class LinuxRepository(context: Context) {
         preferences.edit { remove(KEY_SYNCED_CONTEXT_HASH) }
         controller.detach()
         LinuxContainerService.stopService(appContext)
+        clearWorkspaceRestoreState(clearCache = true)
         stateFlow.update { current ->
             current.copy(
                 paired = false,
@@ -742,27 +952,363 @@ class LinuxRepository(context: Context) {
                 keepAwake = false,
                 keepScreenOn = false,
                 sessions = emptyList(),
+                tabs = listOf(PtySessionController.DEFAULT_SESSION),
                 kitInstall = null,
             )
         }
     }
 
-    suspend fun startContainer(): Result<DaemonStatus> = guarded {
-        val outcome = withContext(Dispatchers.IO) { client().start() }
-        outcome.onSuccess {
-            ensureServiceRunning()
-            syncContext(force = true)
+    private fun clearWorkspaceRestoreState(clearCache: Boolean = true) {
+        pendingScrollbackTabs.clear()
+        autoResumedTabs.clear()
+        autoResumeArmedForBatch = false
+        restoredContainerPid.set(-1L)
+        restoredWithoutPid.set(false)
+        if (clearCache) {
+            preferences.edit { remove(KEY_RESTORED_WORKSPACE_CACHE) }
+        }
+        val keepRestoringFlag = lifecycleTransitionInFlight.get()
+        stateFlow.update { current ->
+            val nextRestoring = if (keepRestoringFlag) current.restoringWorkspace else false
+            if (current.restoredBanners.isEmpty() &&
+                current.restoredActiveTab == null &&
+                current.restoringWorkspace == nextRestoring
+            ) {
+                current
+            } else {
+                current.copy(
+                    restoringWorkspace = nextRestoring,
+                    restoredActiveTab = null,
+                    restoredBanners = emptyMap(),
+                )
+            }
         }
     }
 
-    suspend fun stopContainer(): Result<Unit> = guarded {
-        controller.detach()
-        val outcome = withContext(Dispatchers.IO) { client().stop() }
+    private fun persistRestoredCache(
+        pid: Long,
+        activeTab: String?,
+        tabs: List<String>,
+        banners: Map<String, RestoredTabBanner>,
+        autoResumeArmed: Boolean,
+    ) {
+        if (pid <= 0L || tabs.isEmpty()) {
+            return
+        }
+        val encoded = WorkspaceRestoreRules.encodeRestoredCache(
+            RestoredWorkspaceCache(
+                pid = pid,
+                activeTab = activeTab,
+                tabs = tabs,
+                banners = banners,
+                autoResumeArmed = autoResumeArmed,
+            ),
+        )
+        preferences.edit { putString(KEY_RESTORED_WORKSPACE_CACHE, encoded) }
+    }
+
+    private fun updatePersistedBannerState() {
+        val pid = restoredContainerPid.get()
+        if (pid <= 0L) {
+            return
+        }
+        val current = stateFlow.value
+        persistRestoredCache(
+            pid = pid,
+            activeTab = current.restoredActiveTab,
+            tabs = current.tabs,
+            banners = current.restoredBanners,
+            autoResumeArmed = autoResumeArmedForBatch,
+        )
+    }
+
+    private fun tryRehydrateRestoredCache(
+        parsed: DaemonStatus,
+        liveSessions: List<SessionInfo>,
+    ): RestoredWorkspaceCache? {
+        if (parsed.pid <= 0L || restoredContainerPid.get() == parsed.pid) {
+            return null
+        }
+        val cached = WorkspaceRestoreRules.decodeRestoredCache(
+            preferences.getString(KEY_RESTORED_WORKSPACE_CACHE, null),
+        ) ?: return null
+        if (cached.pid != parsed.pid) {
+            preferences.edit { remove(KEY_RESTORED_WORKSPACE_CACHE) }
+            return null
+        }
+        val liveNames = liveSessions.map { it.name }.toSet()
+        val effectiveTabs = if (liveNames.isNotEmpty()) {
+            val ordered = cached.tabs.filter { liveNames.contains(it) } +
+                liveSessions.map { it.name }.filterNot { cached.tabs.contains(it) }
+            ordered.ifEmpty { cached.tabs }
+        } else {
+            cached.tabs
+        }
+        val effectiveBanners = cached.banners.filterKeys { effectiveTabs.contains(it) }
+        val effectiveActive = cached.activeTab?.takeIf { effectiveTabs.contains(it) }
+        restoredContainerPid.set(parsed.pid)
+        autoResumeArmedForBatch = cached.autoResumeArmed
+        return RestoredWorkspaceCache(
+            pid = cached.pid,
+            activeTab = effectiveActive,
+            tabs = effectiveTabs,
+            banners = effectiveBanners,
+            autoResumeArmed = cached.autoResumeArmed,
+        )
+    }
+
+    suspend fun refreshContainerStats() = statsMutex.withLock {
+        val sample = BatteryTelemetryCalculator.readSample(appContext)
+        val batterySummary = sample?.let { batteryTracker.record(it) }
+        val current = stateFlow.value
+        val stats = if (current.paired && current.reachable && current.status.isRunning) {
+            withContext(Dispatchers.IO) { client().containerStats() }.getOrNull()
+        } else {
+            null
+        }
+        val ports = if (current.paired && current.reachable && current.status.isRunning) {
+            withContext(Dispatchers.IO) { client().listPorts() }.getOrNull()
+        } else {
+            emptyList()
+        }
+        stateFlow.update { st ->
+            st.copy(
+                containerStats = if (st.status.isRunning) stats ?: st.containerStats else null,
+                listeningPorts = if (st.status.isRunning) ports ?: st.listeningPorts else emptyList(),
+                batteryPower = batterySummary ?: st.batteryPower,
+            )
+        }
+    }
+
+    suspend fun clearWorkspaceSnapshot(): Result<Unit> = guarded {
+        val outcome = withContext(Dispatchers.IO) { client().workspaceSnapshotClear() }
         outcome.onSuccess {
+            clearWorkspaceRestoreState(clearCache = true)
+        }
+        outcome
+    }
+
+    suspend fun restartContainer(): Result<StartContainerOutcome> = guarded {
+        lifecycleTransitionInFlight.set(true)
+        try {
+            val preState = stateFlow.value
+            if (preState.status.isRunning) {
+                val boundedTabs = WorkspaceRestoreRules.boundTabOrder(
+                    preState.tabs,
+                    controller.session.value,
+                )
+                val wireColors = TabColorStore.toWireMap(preState.tabColors, boundedTabs)
+                withContext(Dispatchers.IO) {
+                    client().workspaceSnapshotSave(controller.session.value, boundedTabs, wireColors)
+                }
+            }
+            controller.detach()
+            val stopped = withContext(Dispatchers.IO) { client().stop() }
+            if (stopped.isFailure) {
+                return@guarded Result.failure(
+                    stopped.exceptionOrNull() ?: IllegalStateException("container did not stop"),
+                )
+            }
             preferences.edit { remove(KEY_SYNCED_CONTEXT_HASH) }
             launchedKits.clear()
             pendingAskIds.clear()
             pendingAskSessions.clear()
+            clearWorkspaceRestoreState(clearCache = true)
+            tabActivityFlow.value = emptyMap()
+            hostPtyExplicitStop.set(false)
+            tabMutationGeneration.incrementAndGet()
+            stateFlow.update { current ->
+                val stoppedMessage = runCatching {
+                    appContext.getString(R.string.body_kit_install_container_stopped)
+                }.getOrDefault("Linux container stopped")
+                val nextInstall = current.kitInstall?.let { active ->
+                    if (active.active) {
+                        KitInstallReducer.applyFailed(active, stoppedMessage)
+                    } else {
+                        active
+                    }
+                }
+                current.copy(
+                    tabs = listOf(PtySessionController.DEFAULT_SESSION),
+                    restoringWorkspace = true,
+                    containerStats = null,
+                    listeningPorts = emptyList(),
+                    kits = null,
+                    kitsRefreshing = false,
+                    kitsMessage = null,
+                    kitInstall = nextInstall,
+                    usb = current.usb.copy(grants = emptyList(), listed = false),
+                )
+            }
+            val started = withContext(Dispatchers.IO) { client().start() }
+            started.map { st ->
+                syncContext(force = true)
+                var restoredTabs = 0
+                if (stateFlow.value.restoreWorkspace && st.workspaceTabs > 0) {
+                    val restored = restoreSavedWorkspace(st.pid, attachActive = true).getOrNull()
+                    restoredTabs = restored?.restored?.size ?: 0
+                }
+                ensureServiceRunning()
+                StartContainerOutcome(status = st, restoredTabs = restoredTabs)
+            }
+        } finally {
+            lifecycleTransitionInFlight.set(false)
+            stateFlow.update { current ->
+                if (current.restoringWorkspace) current.copy(restoringWorkspace = false) else current
+            }
+        }
+    }
+
+    suspend fun startContainer(): Result<StartContainerOutcome> = guarded {
+        hostPtyExplicitStop.set(false)
+        lifecycleTransitionInFlight.set(true)
+        stateFlow.update { current -> current.copy(restoringWorkspace = true) }
+        try {
+            val outcome = withContext(Dispatchers.IO) { client().start() }
+            outcome.map { started ->
+                syncContext(force = true)
+                var restoredTabs = 0
+                if (stateFlow.value.restoreWorkspace && started.workspaceTabs > 0) {
+                    val restored = restoreSavedWorkspace(started.pid, attachActive = true).getOrNull()
+                    restoredTabs = restored?.restored?.size ?: 0
+                }
+                ensureServiceRunning()
+                StartContainerOutcome(status = started, restoredTabs = restoredTabs)
+            }
+        } finally {
+            lifecycleTransitionInFlight.set(false)
+            stateFlow.update { current ->
+                if (current.restoringWorkspace) current.copy(restoringWorkspace = false) else current
+            }
+        }
+    }
+
+    suspend fun restoreSavedWorkspace(
+        containerPid: Long = stateFlow.value.status.pid,
+        attachActive: Boolean = true,
+        clientOverride: DaemonClient? = null,
+        timeoutMs: Int = DaemonClient.WORKSPACE_TIMEOUT_MS,
+    ): Result<WorkspaceRestoreResult> = workspaceMutex.withLock {
+        if ((containerPid > 0L && restoredContainerPid.get() == containerPid) ||
+            (containerPid <= 0L && restoredWithoutPid.get())
+        ) {
+            return@withLock Result.success(WorkspaceRestoreResult())
+        }
+        val current = stateFlow.value
+        val activeClient = clientOverride ?: client()
+        val outcome = withContext(Dispatchers.IO) {
+            activeClient.workspaceRestore(scrollback = current.restoreScrollback, timeoutMs = timeoutMs)
+        }
+        outcome.onSuccess { restored ->
+            if (containerPid > 0L) {
+                restoredContainerPid.set(containerPid)
+            } else {
+                restoredWithoutPid.set(true)
+            }
+            if (restored.restored.isEmpty()) {
+                return@onSuccess
+            }
+            pendingScrollbackTabs.clear()
+            autoResumedTabs.clear()
+            autoResumeArmedForBatch = current.autoResumeAgents
+            if (current.restoreScrollback) {
+                for (tab in restored.restored) {
+                    if (tab.scrollback.isNotEmpty()) {
+                        pendingScrollbackTabs[tab.session] = tab
+                    }
+                }
+            }
+            val banners = WorkspaceRestoreRules.bannersFromRestored(restored.restored)
+            val orderedNames = restored.restored.map { it.session }
+            val target = restored.activeTab.takeIf { it.isNotEmpty() && orderedNames.contains(it) }
+                ?: orderedNames.first()
+            val pendingActive = if (attachActive) null else target
+            persistRestoredCache(
+                pid = containerPid,
+                activeTab = pendingActive,
+                tabs = orderedNames,
+                banners = banners,
+                autoResumeArmed = autoResumeArmedForBatch,
+            )
+            val restoredColors = LinkedHashMap(stateFlow.value.tabColors)
+            for (tab in restored.restored) {
+                val parsedColor = TabColor.fromWire(tab.color)
+                if (parsedColor != TabColor.DEFAULT) {
+                    restoredColors[tab.session] = parsedColor
+                }
+            }
+            preferences.edit { putString(KEY_TAB_COLORS, TabColorStore.encode(restoredColors)) }
+            stateFlow.update { st ->
+                st.copy(
+                    tabs = orderedNames,
+                    tabColors = restoredColors,
+                    restoredActiveTab = pendingActive,
+                    restoredBanners = banners,
+                )
+            }
+            if (attachActive) {
+                attachSession(target, controller.currentCols(), controller.currentRows())
+                publishFeedback(Feedback.WORKSPACE_RESTORED, restored.restored.size.toString())
+            }
+        }
+        outcome
+    }
+
+    fun resumeRestoredAgent(session: String): Boolean {
+        val banner = stateFlow.value.restoredBanners[session] ?: return false
+        val command = WorkspaceRestoreRules.buildResumeCommand(banner.agent, banner.agentSessionId)
+            ?: return false
+        autoResumedTabs.add(session)
+        stateFlow.update { current ->
+            current.copy(restoredBanners = current.restoredBanners - session)
+        }
+        updatePersistedBannerState()
+        val alreadyTargeting = controller.session.value == session &&
+            (controller.state.value is PtyState.Attaching || controller.isAttached)
+        if (!alreadyTargeting) {
+            attachSession(session, controller.currentCols(), controller.currentRows())
+        }
+        controller.sendText("$command\n")
+        publishFeedback(Feedback.AGENT_RESUMED, WorkspaceRestoreRules.agentLabel(banner.agent))
+        return true
+    }
+
+    fun dismissRestoredBanner(session: String) {
+        autoResumedTabs.add(session)
+        stateFlow.update { current ->
+            if (!current.restoredBanners.containsKey(session)) {
+                current
+            } else {
+                current.copy(restoredBanners = current.restoredBanners - session)
+            }
+        }
+        updatePersistedBannerState()
+    }
+
+    suspend fun stopContainer(): Result<Unit> = guarded {
+        val snapshotState = stateFlow.value
+        if (snapshotState.status.isRunning) {
+            val boundedTabs = WorkspaceRestoreRules.boundTabOrder(
+                snapshotState.tabs,
+                controller.session.value,
+            )
+            val wireColors = TabColorStore.toWireMap(snapshotState.tabColors, boundedTabs)
+            withContext(Dispatchers.IO) {
+                client().workspaceSnapshotSave(controller.session.value, boundedTabs, wireColors)
+            }
+        }
+        val wasHostPty = snapshotState.status.state == DaemonStatus.STATE_HOST_PTY
+        controller.detach()
+        val outcome = withContext(Dispatchers.IO) { client().stop() }
+        outcome.onSuccess {
+            if (wasHostPty) {
+                hostPtyExplicitStop.set(true)
+            }
+            preferences.edit { remove(KEY_SYNCED_CONTEXT_HASH) }
+            launchedKits.clear()
+            pendingAskIds.clear()
+            pendingAskSessions.clear()
+            clearWorkspaceRestoreState(clearCache = true)
             tabActivityFlow.value = emptyMap()
             stateFlow.update { current ->
                 val stoppedMessage = runCatching {
@@ -1235,6 +1781,17 @@ class LinuxRepository(context: Context) {
                 }
                 return false
             }
+            val preUpdateState = stateFlow.value
+            if (preUpdateState.status.isRunning) {
+                val boundedTabs = WorkspaceRestoreRules.boundTabOrder(
+                    preUpdateState.tabs,
+                    controller.session.value,
+                )
+                val wireColors = TabColorStore.toWireMap(preUpdateState.tabColors, boundedTabs)
+                withContext(Dispatchers.IO) {
+                    client().workspaceSnapshotSave(controller.session.value, boundedTabs, wireColors)
+                }
+            }
             val result = withContext(Dispatchers.IO) { client().selfUpdate(bundle.binaryFile, bundle.sigBytes) }
             runCatching { bundle.binaryFile.delete() }
             result.fold(
@@ -1243,6 +1800,7 @@ class LinuxRepository(context: Context) {
                     launchedKits.clear()
                     pendingAskIds.clear()
                     pendingAskSessions.clear()
+                    clearWorkspaceRestoreState(clearCache = true)
                     tabActivityFlow.value = emptyMap()
                     kitsAutoProbed.set(false)
                     preferences.edit { remove(KEY_SYNCED_CONTEXT_HASH) }
@@ -1258,6 +1816,7 @@ class LinuxRepository(context: Context) {
                     }
                     stateFlow.update { st ->
                         st.copy(
+                            tabs = listOf(PtySessionController.DEFAULT_SESSION),
                             kits = null,
                             kitsRefreshing = false,
                             kitsMessage = null,
@@ -1274,7 +1833,6 @@ class LinuxRepository(context: Context) {
                         AppUpdater.compareVersions(latestVer, nowDaemonVer) > 0
                     stateFlow.update { st ->
                         st.copy(
-                            tabs = listOf(PtySessionController.DEFAULT_SESSION),
                             update = st.update.copy(
                                 updatingDaemon = false,
                                 activeReleaseTag = null,
@@ -1408,10 +1966,67 @@ class LinuxRepository(context: Context) {
             } else {
                 current.tabs + session
             }
-            current.copy(tabs = updated)
+            current.copy(tabs = updated, restoredActiveTab = null)
         }
         noteTabFocus(session)
-        controller.attach(session, cols, rows)
+        val pendingTab = pendingScrollbackTabs.remove(session)
+        val snapshotState = stateFlow.value
+        val previewBytes = if (pendingTab != null &&
+            snapshotState.restoreScrollback &&
+            snapshotState.status.state == DaemonStatus.STATE_HOST_PTY
+        ) {
+            val divider = runCatching {
+                appContext.getString(R.string.label_previous_session_divider)
+            }.getOrDefault("previous session")
+            WorkspaceRestoreRules.formatDimmedScrollbackBytes(pendingTab.scrollback, divider)
+        } else {
+            null
+        }
+        controller.attach(session, cols, rows, previewBytes)
+        if (autoResumeArmedForBatch && snapshotState.autoResumeAgents) {
+            val banner = snapshotState.restoredBanners[session]
+            if (banner != null && !autoResumedTabs.contains(session)) {
+                val cmd = WorkspaceRestoreRules.buildResumeCommand(banner.agent, banner.agentSessionId)
+                if (cmd != null) {
+                    scheduleAutoResume(session, banner, cmd)
+                }
+            }
+        }
+    }
+
+    private fun scheduleAutoResume(session: String, banner: RestoredTabBanner, command: String) {
+        val initialRevision = controller.revision.value
+        scope.launch {
+            val attached = withTimeoutOrNull(AUTO_RESUME_ATTACH_TIMEOUT_MS) {
+                controller.state.first { st ->
+                    (st is PtyState.Attached && st.session == session) ||
+                        st is PtyState.Failed ||
+                        st is PtyState.Exited ||
+                        st is PtyState.Detached
+                }
+            }
+            if (attached !is PtyState.Attached || attached.session != session) {
+                return@launch
+            }
+            withTimeoutOrNull(AUTO_RESUME_SETTLE_MS) {
+                controller.revision.first { rev -> rev != initialRevision }
+            }
+            delay(AUTO_RESUME_POST_OUTPUT_DELAY_MS)
+            val current = stateFlow.value
+            if (!autoResumeArmedForBatch ||
+                !current.autoResumeAgents ||
+                controller.session.value != session ||
+                controller.state.value !is PtyState.Attached ||
+                current.restoredBanners[session] != banner ||
+                !autoResumedTabs.add(session)
+            ) {
+                return@launch
+            }
+            stateFlow.update { st -> st.copy(restoredBanners = st.restoredBanners - session) }
+            updatePersistedBannerState()
+            controller.sendText("$command\n")
+            publishFeedback(Feedback.AGENT_RESUMED, WorkspaceRestoreRules.agentLabel(banner.agent))
+        }
     }
 
     fun createQuickTab(): String {
@@ -1429,6 +2044,85 @@ class LinuxRepository(context: Context) {
         return candidate
     }
 
+    suspend fun renameTab(oldName: String, newName: String): Result<String> {
+        if (!ProtocolFrames.isValidSessionName(oldName) || !ProtocolFrames.isValidSessionName(newName)) {
+            return Result.failure(IllegalArgumentException("invalid session name"))
+        }
+        if (oldName == newName) {
+            return Result.success(newName)
+        }
+        if (stateFlow.value.tabs.contains(newName)) {
+            return Result.failure(IllegalStateException("session already exists"))
+        }
+        val wasActive = controller.session.value == oldName
+        val wasAttached = controller.state.value !is PtyState.Detached
+        if (wasActive && wasAttached) {
+            controller.detach()
+        }
+        val outcome = withContext(Dispatchers.IO) { client().renameSession(oldName, newName) }
+        if (outcome.isFailure) {
+            if (wasActive && wasAttached && stateFlow.value.status.isRunning) {
+                controller.attach(oldName, controller.currentCols(), controller.currentRows(), null)
+            }
+            return Result.failure(outcome.exceptionOrNull() ?: IllegalStateException("rename failed"))
+        }
+        tabMutationGeneration.incrementAndGet()
+        pendingScrollbackTabs.remove(oldName)?.let { tab ->
+            pendingScrollbackTabs[newName] = tab.copy(session = newName)
+        }
+        if (autoResumedTabs.remove(oldName)) {
+            autoResumedTabs.add(newName)
+        }
+        if (launchedKits.remove(oldName)) {
+            launchedKits.add(newName)
+        }
+        for ((askId, sess) in pendingAskSessions.entries) {
+            if (sess == oldName) {
+                pendingAskSessions[askId] = newName
+            }
+        }
+        tabActivityFlow.update { current ->
+            val existing = current[oldName] ?: return@update current
+            (current - oldName) + (newName to existing)
+        }
+        var updatedColors: Map<String, TabColor> = emptyMap()
+        stateFlow.update { current ->
+            val renamedTabs = LinkedHashSet<String>()
+            for (tab in current.tabs) {
+                renamedTabs.add(if (tab == oldName) newName else tab)
+            }
+            val nextColors = if (current.tabColors.containsKey(oldName)) {
+                (current.tabColors - oldName) + (newName to current.tabColors.getValue(oldName))
+            } else {
+                current.tabColors
+            }
+            updatedColors = nextColors
+            val nextBanners = if (current.restoredBanners.containsKey(oldName)) {
+                val moved = current.restoredBanners.getValue(oldName).copy(session = newName)
+                (current.restoredBanners - oldName) + (newName to moved)
+            } else {
+                current.restoredBanners
+            }
+            current.copy(
+                tabs = renamedTabs.toList(),
+                sessions = current.sessions.map { sess ->
+                    if (sess.name == oldName) sess.copy(name = newName) else sess
+                },
+                tabColors = nextColors,
+                restoredBanners = nextBanners,
+                restoredActiveTab = if (current.restoredActiveTab == oldName) newName else current.restoredActiveTab,
+                pendingOpenSession = if (current.pendingOpenSession == oldName) newName else current.pendingOpenSession,
+            )
+        }
+        preferences.edit { putString(KEY_TAB_COLORS, TabColorStore.encode(updatedColors)) }
+        updatePersistedBannerState()
+        tabRenamesFlow.tryEmit(oldName to newName)
+        if (wasActive && wasAttached && stateFlow.value.status.isRunning) {
+            controller.attach(newName, controller.currentCols(), controller.currentRows(), null)
+        }
+        return Result.success(newName)
+    }
+
     suspend fun closeTab(name: String): Result<Unit> {
         val currentTabs = stateFlow.value.tabs
         val index = currentTabs.indexOf(name)
@@ -1441,7 +2135,7 @@ class LinuxRepository(context: Context) {
         }
         if (wasActive) {
             if (remaining.isNotEmpty()) {
-                controller.attach(nextSession, controller.currentCols(), controller.currentRows())
+                attachSession(nextSession, controller.currentCols(), controller.currentRows())
             } else {
                 controller.detach()
             }
@@ -1449,19 +2143,30 @@ class LinuxRepository(context: Context) {
         val outcome = withContext(Dispatchers.IO) { client().killSession(name) }
         if (outcome.isFailure) {
             if (wasActive && stateFlow.value.status.isRunning) {
-                controller.attach(name, controller.currentCols(), controller.currentRows())
+                attachSession(name, controller.currentCols(), controller.currentRows())
             }
             return outcome
         }
+        tabMutationGeneration.incrementAndGet()
+        pendingScrollbackTabs.remove(name)
+        autoResumedTabs.remove(name)
         val updatedTabs = if (remaining.isEmpty()) listOf(nextSession) else remaining
+        var updatedColors: Map<String, TabColor> = emptyMap()
         stateFlow.update { current ->
+            val nextColors = current.tabColors - name
+            updatedColors = nextColors
             current.copy(
                 tabs = updatedTabs,
                 sessions = current.sessions.filterNot { it.name == name },
+                tabColors = nextColors,
+                restoredBanners = current.restoredBanners - name,
+                pendingOpenSession = if (current.pendingOpenSession == name) null else current.pendingOpenSession,
             )
         }
+        preferences.edit { putString(KEY_TAB_COLORS, TabColorStore.encode(updatedColors)) }
+        updatePersistedBannerState()
         if (wasActive && remaining.isEmpty() && stateFlow.value.status.isRunning) {
-            controller.attach(nextSession, controller.currentCols(), controller.currentRows())
+            attachSession(nextSession, controller.currentCols(), controller.currentRows())
         }
         return outcome
     }
@@ -1474,13 +2179,24 @@ class LinuxRepository(context: Context) {
         val index = currentTabs.indexOf(name)
         val remaining = currentTabs.filterNot { it == name }
         val nextSession = remaining[(index - 1).coerceAtLeast(0).coerceAtMost(remaining.lastIndex)]
+        tabMutationGeneration.incrementAndGet()
+        pendingScrollbackTabs.remove(name)
+        autoResumedTabs.remove(name)
+        var updatedColors: Map<String, TabColor> = emptyMap()
         stateFlow.update { current ->
+            val nextColors = current.tabColors - name
+            updatedColors = nextColors
             current.copy(
                 tabs = remaining,
                 sessions = current.sessions.filterNot { it.name == name },
+                tabColors = nextColors,
+                restoredBanners = current.restoredBanners - name,
+                pendingOpenSession = if (current.pendingOpenSession == name) null else current.pendingOpenSession,
             )
         }
-        controller.attach(nextSession, controller.currentCols(), controller.currentRows())
+        preferences.edit { putString(KEY_TAB_COLORS, TabColorStore.encode(updatedColors)) }
+        updatePersistedBannerState()
+        attachSession(nextSession, controller.currentCols(), controller.currentRows())
     }
 
     private fun mergeTabs(existing: List<String>, reported: List<String>, active: String?): List<String> {
@@ -1506,9 +2222,11 @@ class LinuxRepository(context: Context) {
                     )
                 }
 
-            is DaemonEvent.State ->
+            is DaemonEvent.State -> {
+                var stoppedNow = false
                 stateFlow.update { current ->
                     val nextStatus = current.status.copy(state = event.state)
+                    stoppedNow = !nextStatus.isRunning
                     val nextInstall = if (!nextStatus.isRunning && current.kitInstall?.active == true) {
                         val stoppedMessage = runCatching {
                             appContext.getString(R.string.body_kit_install_container_stopped)
@@ -1524,6 +2242,10 @@ class LinuxRepository(context: Context) {
                         kitInstall = nextInstall,
                     )
                 }
+                if (stoppedNow) {
+                    clearWorkspaceRestoreState(clearCache = true)
+                }
+            }
 
             is DaemonEvent.Ask -> {
                 pendingAskIds.add(event.id)
@@ -2103,14 +2825,40 @@ class LinuxRepository(context: Context) {
                 written.exceptionOrNull() ?: IllegalStateException("the handoff write failed"),
             )
         }
+        val launchCommand = runCatching {
+            HandoffReader.launchCommand(preview, identifier)
+        }.getOrElse { error ->
+            stateFlow.update { current ->
+                current.copy(
+                    handoff = current.handoff.copy(
+                        stage = HandoffStage.IDLE,
+                        message = error.message,
+                    ),
+                )
+            }
+            return@withLock Result.failure(error)
+        }
+        val shellFallbackCommand = runCatching {
+            HandoffReader.shellFallbackCommand(preview, identifier)
+        }.getOrElse { error ->
+            stateFlow.update { current ->
+                current.copy(
+                    handoff = current.handoff.copy(
+                        stage = HandoffStage.IDLE,
+                        message = error.message,
+                    ),
+                )
+            }
+            return@withLock Result.failure(error)
+        }
         if (envStatus is HandoffEnvStatus.MissingAgentKit) {
             val continuation = PendingHandoffContinuation(
                 id = identifier,
                 kind = preview.kind,
                 target = preview.selectedTarget,
                 agent = preview.agent,
-                launchCommand = HandoffReader.launchCommand(preview, identifier),
-                shellFallbackCommand = HandoffReader.shellFallbackCommand(preview, identifier),
+                launchCommand = launchCommand,
+                shellFallbackCommand = shellFallbackCommand,
                 title = preview.brief?.title?.takeIf { it.isNotEmpty() }
                     ?: preview.bundle?.manifestRepo?.takeIf { it.isNotEmpty() }
                     ?: preview.brief?.repo?.takeIf { it.isNotEmpty() }
@@ -2142,7 +2890,7 @@ class LinuxRepository(context: Context) {
             return@withLock Result.failure(error)
         }
         attachSession(session, controller.currentCols(), controller.currentRows())
-        controller.sendText(HandoffReader.launchCommand(preview, identifier))
+        controller.sendText(launchCommand)
         pendingBundle = null
         stateFlow.update { current ->
             current.copy(
@@ -2233,9 +2981,19 @@ class LinuxRepository(context: Context) {
     companion object {
         const val PREFERENCES: String = "pockd"
         const val KEY_FONT_SP: String = "font_sp"
+        const val KEY_TERMINAL_THEME: String = "terminal_theme"
+        const val KEY_TERMINAL_CURSOR: String = "terminal_cursor"
+        const val KEY_TERMINAL_FONT: String = "terminal_font"
         const val KEY_SOFT_KEYS: String = "soft_keys"
         const val KEY_FULLSCREEN: String = "fullscreen"
         const val KEY_OSC52_CLIPBOARD: String = "osc52_clipboard"
+        const val KEY_RESTORE_WORKSPACE: String = "restore_workspace"
+        const val KEY_RESTORE_SCROLLBACK: String = "restore_scrollback"
+        const val KEY_AUTO_RESUME_AGENTS: String = "auto_resume_agents"
+        const val KEY_RESTORE_ON_BOOT: String = "restore_on_boot"
+        const val KEY_RESTORED_WORKSPACE_CACHE: String = "restored_workspace_cache"
+        const val KEY_TAB_COLORS: String = "tab_colors"
+        const val KEY_NOTIFY_TAB_DONE: String = "notify_tab_done"
         const val KEY_KEEP_AWAKE_TIMEOUT_MIN: String = "keep_awake_timeout_min"
         const val KEY_KEEP_AWAKE_FLOOR_PCT: String = "keep_awake_floor_pct"
         const val KIT_DONE_DEBOUNCE_MS: Long = 30_000L
@@ -2248,5 +3006,8 @@ class LinuxRepository(context: Context) {
         private const val CLIP_LABEL: String = "terminal"
         private const val DAEMON_RESTART_POLL_ATTEMPTS: Int = 24
         private const val DAEMON_RESTART_POLL_DELAY_MS: Long = 250L
+        private const val AUTO_RESUME_ATTACH_TIMEOUT_MS: Long = 5000L
+        private const val AUTO_RESUME_SETTLE_MS: Long = 350L
+        private const val AUTO_RESUME_POST_OUTPUT_DELAY_MS: Long = 150L
     }
 }

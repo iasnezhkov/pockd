@@ -1,4 +1,5 @@
 /daemon/build/
+/daemon/target/
 /rootfs/build/
 /app/build/
 /build/

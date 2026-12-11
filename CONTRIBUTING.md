@@ -5,14 +5,18 @@ Thanks for taking the time to contribute to pockd.
 ## Before You Start
 
 1. Read [SECURITY.md](SECURITY.md) and [docs/PROTOCOL.md](docs/PROTOCOL.md) so changes preserve the wire protocol, namespace isolation guarantees, and fail-closed verification rules.
-2. Run the full device-free verification suite locally before opening a pull request:
+2. During iterative work, run the fast diff-aware check:
+   ```bash
+   bash check.sh --changed
+   ```
+   Before opening a pull request, run the full 5-stage device-free verification suite:
    ```bash
    bash check.sh
    ```
    This runs:
-   - C++20 daemon unit and live integration tests under ASan + UBSan
-   - Android arm64 NDK cross-build + 16 KB `PT_LOAD` alignment check (when `POCKD_NDK_ROOT` / `ANDROID_NDK_HOME` is available)
-   - Python rootfs builder, bridge helper, and `tools/battery-bench.py` harness tests
+   - Rust daemon `rustfmt`, `clippy`, unit tests, and live integration tests (via `cargo nextest` when installed)
+   - Android arm64 NDK cross-build + 16 KB `PT_LOAD` alignment check (required in full mode unless `--skip-ndk` or `--fast` is passed; reads `POCKD_NDK_ROOT`, `ANDROID_NDK_LATEST_HOME`, `ANDROID_NDK_HOME`, or `ANDROID_HOME/ndk`)
+   - Parallel Python rootfs builder, bridge helper, handoff, and `tools/` tests
    - Android Kotlin unit tests, lint, and debug APK assembly
    - Shell syntax checks (`bash -n`), `install.sh` pipe smoke test, and WebUSB installer Node tests
    - Repository hygiene and leak checks

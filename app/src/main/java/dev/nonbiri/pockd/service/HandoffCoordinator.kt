@@ -218,7 +218,8 @@ object HandoffReader {
             kidHex = pointer.kidHex,
             targets = targets,
             selectedTarget = targets.first(),
-            agent = preview.manifestAgent.ifEmpty { HandoffSchema.AGENTS.first() },
+            agent = preview.manifestAgent.takeIf { it in HandoffSchema.AGENTS }
+                ?: HandoffSchema.AGENTS.first(),
             reviewed = isVerified && preview.redactions.isEmpty(),
             fetched = true,
             expiresAtSeconds = pointer.expiresAt,

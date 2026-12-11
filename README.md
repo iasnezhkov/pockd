@@ -48,7 +48,7 @@ underneath for maps, camera, banking apps, browser OAuth, and notifications, whi
 shell, `tmux`, `git`, `gh`, Node, Python, and local MCP tools live on the phone itself.
 
 > [!NOTE]
-> The Android app never requests root. Only the standalone C++20 `pockd` daemon runs as root (via
+> The Android app never requests root. Only the standalone Rust `pockd` daemon runs as root (via
 > Magisk, KernelSU, APatch, or `adb root` on userdebug ROMs) and communicates over a mutually
 > authenticated loopback socket (`127.0.0.1:47351`).
 
@@ -90,7 +90,7 @@ bash install.sh --apk app/build/outputs/apk/debug/app-debug.apk \
   --rootfs-img rootfs/build/rootfs.img
 ```
 
-`check.sh` runs all 5 verification stages locally: C++20 ASan/UBSan tests + NDK `arm64` build
+`check.sh` runs all 5 verification stages locally: Rust clippy and unit/integration tests + NDK `arm64` build
 (16 KB ELF alignment), Python rootfs &amp; bridge tests, Android Gradle unit tests + lint + live E2E
 daemon test, shell/pipe/Node WebUSB tests, and repository hygiene checks.
 
@@ -146,7 +146,7 @@ Once installed, just ask your laptop agent *"Hand off this session to my phone"*
 | Free `/data` space | Uncompressed rootfs image size + 512 MiB safety margin (plus existing image size when replacing) |
 | WebUSB host | Desktop Chrome, Edge, or Brave over HTTPS or `localhost` |
 | CLI installer host | `adb`, `python3`, `curl`, and `zstd` / `gzip` / `xz` matching the chosen image archive |
-| Building from source | Android NDK r28+, JDK 17+, Python 3.10+, Node 20+, and Docker (`linux/arm64`) for rootfs images |
+| Building from source | Rust (stable + `aarch64-linux-android` target), Android NDK r28+, JDK 17+, Python 3.10+, Node 20+, and Docker (`linux/arm64`) for rootfs images |
 
 ## Security summary
 
@@ -183,7 +183,7 @@ Full threat model and vulnerability reporting live in [SECURITY.md](SECURITY.md)
 
 | Path | Description |
 |---|---|
-| `daemon/` | C++20 root supervisor daemon (`pockd`), Ed25519 self-updater, container runtime, ASan/UBSan test suite, NDK build script |
+| `daemon/` | Rust root supervisor daemon (`pockd`), Ed25519 self-updater, container runtime, Cargo workspace test suite, NDK build script |
 | `app/` | Android Jetpack Compose terminal app (`dev.nonbiri.pockd`), `xterm-256color` emulator, foreground service, GitHub Releases updater |
 | `rootfs/` | Reproducible Debian 13 (with pinned Node 22 LTS) &amp; Alpine 3.22 arm64 ext4 rootfs builder (`build-rootfs.py`), `pockd-kit`, and container bridge CLIs |
 | `skills/` | Desktop agent skill (`skills/pockd-handoff/SKILL.md`), embedded into `pockd-handoff.pyz` for Claude Code, Antigravity, Codex, and Gemini CLI |

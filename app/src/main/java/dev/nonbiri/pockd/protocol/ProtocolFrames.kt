@@ -61,6 +61,7 @@ data class DaemonStatus(
     val usbGrants: Int = 0,
     val usbRevision: Long = 0L,
     val usbUevents: Boolean = false,
+    val workspaceTabs: Int = 0,
 ) {
     val isRunning: Boolean get() = state == STATE_RUNNING || state == STATE_HOST_PTY
 
@@ -182,6 +183,59 @@ data class UsbRevokeResult(
 
 data class HandoffWriteResult(val path: String, val bytes: Long)
 
+data class WorkspaceTab(
+    val session: String,
+    val cwd: String,
+    val agent: String = "",
+    val agentSessionId: String = "",
+    val scrollback: List<String> = emptyList(),
+    val color: String = "",
+)
+
+data class RenameSessionResult(
+    val oldName: String,
+    val newName: String,
+)
+
+data class WorkspaceSnapshot(
+    val schema: Int = ProtocolFrames.WORKSPACE_SNAPSHOT_SCHEMA,
+    val savedAtEpochSeconds: Long = 0L,
+    val activeTab: String = "",
+    val tabs: List<WorkspaceTab> = emptyList(),
+)
+
+data class WorkspaceRestoreResult(
+    val activeTab: String = "",
+    val restored: List<WorkspaceTab> = emptyList(),
+)
+
+data class ContainerProcessStat(
+    val pid: Int,
+    val comm: String,
+    val rssBytes: Long,
+    val cpuTenths: Int,
+)
+
+data class ContainerStats(
+    val processCount: Int,
+    val cpuCores: Int,
+    val cpuTenths: Int,
+    val totalRssBytes: Long,
+    val totalPssBytes: Long,
+    val memTotalBytes: Long,
+    val memAvailableBytes: Long,
+    val top: List<ContainerProcessStat>,
+)
+
+data class ListeningPort(
+    val port: Int,
+    val proto: String,
+    val bind: String,
+    val loopback: Boolean,
+    val pid: Int,
+    val comm: String,
+)
+
 sealed class DaemonEvent {
     abstract val timestamp: Long
 
@@ -302,6 +356,14 @@ object ProtocolFrames {
     const val MAX_SHOW_QR_EXPIRES: Int = 300
     const val MAX_SHOW_QR_EXPIRES_DEFAULT: Int = 60
 
+    const val WORKSPACE_SNAPSHOT_SCHEMA: Int = 1
+    const val MAX_WORKSPACE_TABS: Int = 16
+    const val MAX_WORKSPACE_CWD_BYTES: Int = 512
+    const val MAX_WORKSPACE_SCROLLBACK_LINES: Int = 200
+    const val MAX_WORKSPACE_SCROLLBACK_LINE_BYTES: Int = 256
+    val ALLOWED_WORKSPACE_AGENTS: Set<String> = setOf("claude", "codex", "agy", "gemini", "opencode")
+    val ALLOWED_TAB_COLORS: Set<String> = setOf("blue", "emerald", "amber", "rose", "violet", "cyan")
+
     private const val CONTEXT_MARKER_BEGIN = "<!-- pockd-context:start -->"
     private const val CONTEXT_MARKER_END = "<!-- pockd-context:end -->"
     private const val CONTEXT_MARKER_OPT_OUT = "<!-- pockd-context:off -->"
@@ -310,6 +372,25 @@ object ProtocolFrames {
     private val NONCE_RANDOM = SecureRandom()
     private val SESSION_EXTRA = charArrayOf('.', '_', '-')
     private val TAG_EXTRA = charArrayOf('.', '_', '-', ':')
+    private val WORKSPACE_TAB_KEYS = setOf("session", "cwd", "agent", "agent_session_id", "color", "scrollback")
+    private val WORKSPACE_SNAPSHOT_KEYS = setOf("schema", "saved_at", "active_tab", "tabs")
+    private val WORKSPACE_RESTORE_KEYS = setOf("active_tab", "restored")
+    private val RENAME_SESSION_KEYS = setOf("old", "name")
+    private val CONTAINER_STATS_KEYS = setOf(
+        "process_count",
+        "cpu_cores",
+        "cpu_tenths",
+        "total_rss_bytes",
+        "total_pss_bytes",
+        "mem_total_bytes",
+        "mem_available_bytes",
+        "top",
+    )
+    private val CONTAINER_PROC_STAT_KEYS = setOf("pid", "comm", "rss_bytes", "cpu_tenths")
+    private val LISTENING_PORTS_KEYS = setOf("ports")
+    private val LISTENING_PORT_ENTRY_KEYS = setOf("port", "proto", "bind", "loopback", "pid", "comm")
+    const val MAX_TOP_PROCESSES: Int = 3
+    const val MAX_LISTENING_PORTS: Int = 32
 
     private fun isForbiddenControlOrBidi(ch: Char, allowNewline: Boolean, allowTabCr: Boolean = false): Boolean {
         val code = ch.code
@@ -322,7 +403,11 @@ object ProtocolFrames {
         if (code < 0x20 || code == 0x7F || code in 0x80..0x9F) {
             return true
         }
-        return code in 0x202A..0x202E || code in 0x2066..0x2069
+        return code == 0x061C ||
+            code in 0x200B..0x200F ||
+            code in 0x2028..0x202E ||
+            code in 0x2066..0x2069 ||
+            code == 0xFEFF
     }
 
     fun encode(type: Int, payload: ByteArray): ByteArray {
@@ -509,6 +594,29 @@ object ProtocolFrames {
         return "KILL_SESSION $session\n"
     }
 
+    fun renameSessionLine(oldName: String, newName: String): String {
+        if (!isValidSessionName(oldName) || !isValidSessionName(newName)) {
+            throw ProtocolException("invalid session name")
+        }
+        if (oldName == newName) {
+            throw ProtocolException("session names are identical")
+        }
+        return "RENAME_SESSION $oldName $newName\n"
+    }
+
+    fun parseRenameSession(reply: String): RenameSessionResult {
+        val json = jsonFromOkReply(reply)
+        requireAllowedKeys(json, RENAME_SESSION_KEYS, "rename session")
+        val oldName = requireStringField(json, "old", "rename session")
+        val newName = requireStringField(json, "name", "rename session")
+        if (!isValidSessionName(oldName) || !isValidSessionName(newName)) {
+            throw ProtocolException("rename session carries an invalid session name")
+        }
+        return RenameSessionResult(oldName = oldName, newName = newName)
+    }
+
+    fun isValidTabColor(color: String): Boolean = ALLOWED_TAB_COLORS.contains(color)
+
     fun keepAwakeLine(action: KeepAwakeAction): String = "KEEP_AWAKE ${action.wire}\n"
 
     fun bridgeEmitLine(request: String): String {
@@ -569,6 +677,508 @@ object ProtocolFrames {
             throw ProtocolException("the daemon reported no handoff path")
         }
         return HandoffWriteResult(path = path, bytes = json.optLong("bytes", 0L))
+    }
+
+    fun isAllowedWorkspaceAgent(agent: String): Boolean = ALLOWED_WORKSPACE_AGENTS.contains(agent)
+
+    fun isValidClaudeUuid(raw: String): Boolean {
+        if (raw.length != 36) {
+            return false
+        }
+        for (index in raw.indices) {
+            val ch = raw[index]
+            if (index == 8 || index == 13 || index == 18 || index == 23) {
+                if (ch != '-') {
+                    return false
+                }
+            } else if (!(ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F')) {
+                return false
+            }
+        }
+        return true
+    }
+
+    fun isValidAgentSessionId(agent: String, id: String): Boolean {
+        if (id.isEmpty()) {
+            return true
+        }
+        if (agent == "claude") {
+            return isValidClaudeUuid(id)
+        }
+        if (!isAllowedWorkspaceAgent(agent)) {
+            return false
+        }
+        if (id.length > 128) {
+            return false
+        }
+        val first = id[0]
+        if (!(first in 'A'..'Z' || first in 'a'..'z' || first in '0'..'9')) {
+            return false
+        }
+        return id.all { ch ->
+            ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9' || ch == '.' || ch == '_' || ch == '-'
+        }
+    }
+
+    fun isSafeWorkspaceCwd(cwd: String): Boolean {
+        if (cwd.isEmpty() || !cwd.startsWith("/") || cwd.toByteArray(Charsets.UTF_8).size > MAX_WORKSPACE_CWD_BYTES) {
+            return false
+        }
+        if (cwd.any { isForbiddenControlOrBidi(it, allowNewline = false) }) {
+            return false
+        }
+        return cwd.split('/').none { it == ".." }
+    }
+
+    fun sanitizeWorkspaceLine(raw: String): String {
+        val stripped = StringBuilder(raw.length.coerceAtMost(MAX_WORKSPACE_SCROLLBACK_LINE_BYTES))
+        var index = 0
+        while (index < raw.length) {
+            val ch = raw[index]
+            if (ch.code == 0x1B) {
+                index += 1
+                if (index >= raw.length) {
+                    break
+                }
+                when (raw[index]) {
+                    '[' -> {
+                        index += 1
+                        while (index < raw.length && raw[index].code !in 0x40..0x7E) {
+                            index += 1
+                        }
+                        if (index < raw.length) {
+                            index += 1
+                        }
+                    }
+
+                    ']' -> {
+                        index += 1
+                        while (index < raw.length) {
+                            if (raw[index].code == 0x07) {
+                                index += 1
+                                break
+                            }
+                            if (raw[index].code == 0x1B && index + 1 < raw.length && raw[index + 1] == '\\') {
+                                index += 2
+                                break
+                            }
+                            index += 1
+                        }
+                    }
+
+                    else -> index += 1
+                }
+                continue
+            }
+            stripped.append(ch)
+            index += 1
+        }
+        val out = StringBuilder(stripped.length.coerceAtMost(MAX_WORKSPACE_SCROLLBACK_LINE_BYTES))
+        var utf8Bytes = 0
+        var offset = 0
+        while (offset < stripped.length) {
+            val cp = stripped.codePointAt(offset)
+            val step = Character.charCount(cp)
+            offset += step
+            val cleanCp = if (cp == '\t'.code) {
+                ' '.code
+            } else if (cp <= 0xFFFF && isForbiddenControlOrBidi(cp.toChar(), allowNewline = false)) {
+                continue
+            } else {
+                cp
+            }
+            val width = when {
+                cleanCp <= 0x7F -> 1
+                cleanCp <= 0x7FF -> 2
+                cleanCp <= 0xFFFF -> 3
+                else -> 4
+            }
+            if (utf8Bytes + width > MAX_WORKSPACE_SCROLLBACK_LINE_BYTES) {
+                break
+            }
+            out.appendCodePoint(cleanCp)
+            utf8Bytes += width
+        }
+        return out.toString().trimEnd(' ')
+    }
+
+    fun workspaceSnapshotGetLine(): String = "WORKSPACE_SNAPSHOT\n"
+
+    fun workspaceSnapshotSaveLine(
+        activeTab: String = "",
+        tabOrder: List<String> = emptyList(),
+        tabColors: Map<String, String>? = null,
+    ): String {
+        if (activeTab.isNotEmpty() && !isValidSessionName(activeTab)) {
+            throw ProtocolException("invalid active tab name")
+        }
+        if (tabOrder.size > MAX_WORKSPACE_TABS) {
+            throw ProtocolException("tab order exceeds $MAX_WORKSPACE_TABS entries")
+        }
+        if (tabColors != null && tabColors.size > MAX_WORKSPACE_TABS) {
+            throw ProtocolException("tab colors exceed $MAX_WORKSPACE_TABS entries")
+        }
+        if (activeTab.isEmpty() && tabOrder.isEmpty() && tabColors == null) {
+            return "WORKSPACE_SNAPSHOT save\n"
+        }
+        val payload = JSONObject()
+        if (activeTab.isNotEmpty()) {
+            payload.put("active_tab", activeTab)
+        }
+        if (tabOrder.isNotEmpty()) {
+            val arr = org.json.JSONArray()
+            for (name in tabOrder) {
+                if (!isValidSessionName(name)) {
+                    throw ProtocolException("invalid session name in tab order")
+                }
+                arr.put(name)
+            }
+            payload.put("tab_order", arr)
+        }
+        if (tabColors != null) {
+            val colorObj = JSONObject()
+            for ((name, color) in tabColors) {
+                if (!isValidSessionName(name)) {
+                    throw ProtocolException("invalid session name in tab colors")
+                }
+                if (color.isNotEmpty() && !isValidTabColor(color)) {
+                    throw ProtocolException("invalid color in tab colors")
+                }
+                if (color.isNotEmpty()) {
+                    colorObj.put(name, color)
+                }
+            }
+            payload.put("tab_colors", colorObj)
+        }
+        return "WORKSPACE_SNAPSHOT save $payload\n"
+    }
+
+    fun workspaceSnapshotClearLine(): String = "WORKSPACE_SNAPSHOT clear\n"
+
+    fun workspaceRestoreLine(scrollback: Boolean = true): String =
+        if (scrollback) "WORKSPACE_RESTORE\n" else "WORKSPACE_RESTORE {\"scrollback\":false}\n"
+
+    private fun requireAllowedKeys(json: JSONObject, allowed: Set<String>, label: String) {
+        val keys = json.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            if (!allowed.contains(key)) {
+                throw ProtocolException("$label carries unexpected field $key")
+            }
+        }
+    }
+
+    private fun requireStringField(json: JSONObject, key: String, label: String): String {
+        val raw = json.opt(key)
+        if (raw == null || raw === JSONObject.NULL || raw !is String) {
+            throw ProtocolException("$label carries invalid $key")
+        }
+        return raw
+    }
+
+    private fun optionalStringField(json: JSONObject, key: String, label: String): String {
+        if (!json.has(key)) {
+            return ""
+        }
+        val raw = json.opt(key)
+        if (raw == null || raw === JSONObject.NULL || raw !is String) {
+            throw ProtocolException("$label carries invalid $key")
+        }
+        return raw
+    }
+
+    private fun requireStrictIntField(json: JSONObject, key: String, label: String): Int {
+        val raw = json.opt(key)
+        if (raw !is Number || raw is Double || raw is Float) {
+            throw ProtocolException("$label carries invalid $key")
+        }
+        val value = raw.toLong()
+        if (value < Int.MIN_VALUE || value > Int.MAX_VALUE) {
+            throw ProtocolException("$label carries invalid $key")
+        }
+        return value.toInt()
+    }
+
+    private fun optionalNonNegativeLongField(json: JSONObject, key: String, label: String): Long {
+        if (!json.has(key)) {
+            return 0L
+        }
+        val raw = json.opt(key)
+        if (raw !is Number || raw is Double || raw is Float) {
+            throw ProtocolException("$label carries invalid $key")
+        }
+        val value = raw.toLong()
+        if (value < 0L) {
+            throw ProtocolException("$label carries invalid $key")
+        }
+        return value
+    }
+
+    private fun parseWorkspaceTab(entry: JSONObject): WorkspaceTab {
+        requireAllowedKeys(entry, WORKSPACE_TAB_KEYS, "workspace tab")
+        val session = requireStringField(entry, "session", "workspace tab")
+        if (!isValidSessionName(session)) {
+            throw ProtocolException("workspace tab carries an invalid session")
+        }
+        val cwd = requireStringField(entry, "cwd", "workspace tab")
+        if (!isSafeWorkspaceCwd(cwd)) {
+            throw ProtocolException("workspace tab carries an invalid cwd")
+        }
+        val agent = optionalStringField(entry, "agent", "workspace tab")
+        if (agent.isNotEmpty() && !isAllowedWorkspaceAgent(agent)) {
+            throw ProtocolException("workspace tab carries a disallowed agent")
+        }
+        val agentSessionId = optionalStringField(entry, "agent_session_id", "workspace tab")
+        if (agentSessionId.isNotEmpty() &&
+            (agent.isEmpty() || !isValidAgentSessionId(agent, agentSessionId))
+        ) {
+            throw ProtocolException("workspace tab carries an invalid agent session id")
+        }
+        val color = optionalStringField(entry, "color", "workspace tab")
+        if (color.isNotEmpty() && !isValidTabColor(color)) {
+            throw ProtocolException("workspace tab carries an invalid color")
+        }
+        val scrollback = mutableListOf<String>()
+        if (entry.has("scrollback")) {
+            val rawScroll = entry.opt("scrollback")
+            if (rawScroll !is org.json.JSONArray) {
+                throw ProtocolException("workspace tab scrollback must be an array")
+            }
+            if (rawScroll.length() > MAX_WORKSPACE_SCROLLBACK_LINES) {
+                throw ProtocolException("workspace tab scrollback exceeds $MAX_WORKSPACE_SCROLLBACK_LINES lines")
+            }
+            for (index in 0 until rawScroll.length()) {
+                val item = rawScroll.opt(index)
+                if (item !is String) {
+                    throw ProtocolException("workspace tab scrollback carries non-string entry")
+                }
+                scrollback.add(sanitizeWorkspaceLine(item))
+            }
+        }
+        return WorkspaceTab(
+            session = session,
+            cwd = cwd,
+            agent = agent,
+            agentSessionId = agentSessionId,
+            color = color,
+            scrollback = scrollback,
+        )
+    }
+
+    fun parseWorkspaceSnapshot(reply: String): WorkspaceSnapshot {
+        val json = jsonFromOkReply(reply)
+        requireAllowedKeys(json, WORKSPACE_SNAPSHOT_KEYS, "workspace snapshot")
+        val schema = requireStrictIntField(json, "schema", "workspace snapshot")
+        if (schema != WORKSPACE_SNAPSHOT_SCHEMA) {
+            throw ProtocolException("unsupported workspace snapshot schema $schema")
+        }
+        val savedAt = optionalNonNegativeLongField(json, "saved_at", "workspace snapshot")
+        val tabs = mutableListOf<WorkspaceTab>()
+        val seen = HashSet<String>()
+        if (json.has("tabs")) {
+            val rawTabs = json.opt("tabs")
+            if (rawTabs !is org.json.JSONArray) {
+                throw ProtocolException("workspace snapshot tabs must be an array")
+            }
+            if (rawTabs.length() > MAX_WORKSPACE_TABS) {
+                throw ProtocolException("workspace snapshot exceeds $MAX_WORKSPACE_TABS tabs")
+            }
+            for (index in 0 until rawTabs.length()) {
+                val entry = rawTabs.opt(index) as? JSONObject
+                    ?: throw ProtocolException("workspace snapshot tab must be an object")
+                val tab = parseWorkspaceTab(entry)
+                if (!seen.add(tab.session)) {
+                    throw ProtocolException("workspace snapshot carries duplicate session ${tab.session}")
+                }
+                tabs.add(tab)
+            }
+        }
+        val rawActive = optionalStringField(json, "active_tab", "workspace snapshot")
+        if (rawActive.isNotEmpty() && !isValidSessionName(rawActive)) {
+            throw ProtocolException("workspace snapshot carries an invalid active tab")
+        }
+        val activeTab = when {
+            rawActive.isNotEmpty() && tabs.any { it.session == rawActive } -> rawActive
+            tabs.isNotEmpty() -> tabs.first().session
+            else -> ""
+        }
+        return WorkspaceSnapshot(
+            schema = schema,
+            savedAtEpochSeconds = savedAt,
+            activeTab = activeTab,
+            tabs = tabs,
+        )
+    }
+
+    fun parseWorkspaceRestore(reply: String): WorkspaceRestoreResult {
+        val json = jsonFromOkReply(reply)
+        requireAllowedKeys(json, WORKSPACE_RESTORE_KEYS, "workspace restore")
+        val restored = mutableListOf<WorkspaceTab>()
+        val seen = HashSet<String>()
+        if (json.has("restored")) {
+            val rawRestored = json.opt("restored")
+            if (rawRestored !is org.json.JSONArray) {
+                throw ProtocolException("workspace restore tabs must be an array")
+            }
+            if (rawRestored.length() > MAX_WORKSPACE_TABS) {
+                throw ProtocolException("workspace restore exceeds $MAX_WORKSPACE_TABS tabs")
+            }
+            for (index in 0 until rawRestored.length()) {
+                val entry = rawRestored.opt(index) as? JSONObject
+                    ?: throw ProtocolException("workspace restore entry must be an object")
+                val tab = parseWorkspaceTab(entry)
+                if (!seen.add(tab.session)) {
+                    throw ProtocolException("workspace restore carries duplicate session ${tab.session}")
+                }
+                restored.add(tab)
+            }
+        }
+        val rawActive = optionalStringField(json, "active_tab", "workspace restore")
+        if (rawActive.isNotEmpty() && !isValidSessionName(rawActive)) {
+            throw ProtocolException("workspace restore carries an invalid active tab")
+        }
+        val activeTab = when {
+            rawActive.isNotEmpty() && restored.any { it.session == rawActive } -> rawActive
+            restored.isNotEmpty() -> restored.first().session
+            else -> ""
+        }
+        return WorkspaceRestoreResult(
+            activeTab = activeTab,
+            restored = restored,
+        )
+    }
+
+    fun containerStatsLine(): String = "CONTAINER_STATS\n"
+
+    fun parseContainerStats(reply: String): ContainerStats {
+        val json = jsonFromOkReply(reply)
+        requireAllowedKeys(json, CONTAINER_STATS_KEYS, "container stats")
+        val processCount = requireStrictIntField(json, "process_count", "container stats")
+        val cpuCores = requireStrictIntField(json, "cpu_cores", "container stats")
+        val cpuTenths = requireStrictIntField(json, "cpu_tenths", "container stats")
+        if (processCount < 0 || cpuCores < 1 || cpuTenths < 0) {
+            throw ProtocolException("container stats carries negative counter")
+        }
+        val totalRss = optionalNonNegativeLongField(json, "total_rss_bytes", "container stats")
+        val pssRaw = json.opt("total_pss_bytes")
+        val totalPss = when {
+            !json.has("total_pss_bytes") -> -1L
+            pssRaw !is Number || pssRaw is Double || pssRaw is Float ->
+                throw ProtocolException("container stats carries invalid total_pss_bytes")
+            else -> pssRaw.toLong().also {
+                if (it < -1L) {
+                    throw ProtocolException("container stats carries invalid total_pss_bytes")
+                }
+            }
+        }
+        val memTotal = optionalNonNegativeLongField(json, "mem_total_bytes", "container stats")
+        val memAvailable = optionalNonNegativeLongField(json, "mem_available_bytes", "container stats")
+        val top = mutableListOf<ContainerProcessStat>()
+        if (json.has("top")) {
+            val rawTop = json.opt("top")
+            if (rawTop !is org.json.JSONArray) {
+                throw ProtocolException("container stats top must be an array")
+            }
+            if (rawTop.length() > MAX_TOP_PROCESSES) {
+                throw ProtocolException("container stats top exceeds $MAX_TOP_PROCESSES entries")
+            }
+            for (index in 0 until rawTop.length()) {
+                val entry = rawTop.opt(index) as? JSONObject
+                    ?: throw ProtocolException("container stats top entry must be an object")
+                requireAllowedKeys(entry, CONTAINER_PROC_STAT_KEYS, "container process stat")
+                val pid = requireStrictIntField(entry, "pid", "container process stat")
+                val comm = sanitizeWorkspaceLine(requireStringField(entry, "comm", "container process stat"))
+                val rss = optionalNonNegativeLongField(entry, "rss_bytes", "container process stat")
+                val procCpu = requireStrictIntField(entry, "cpu_tenths", "container process stat")
+                if (pid <= 0 || procCpu < 0) {
+                    throw ProtocolException("container process stat carries invalid value")
+                }
+                top.add(
+                    ContainerProcessStat(
+                        pid = pid,
+                        comm = comm.ifEmpty { "pid-$pid" },
+                        rssBytes = rss,
+                        cpuTenths = procCpu,
+                    ),
+                )
+            }
+        }
+        return ContainerStats(
+            processCount = processCount,
+            cpuCores = cpuCores,
+            cpuTenths = cpuTenths,
+            totalRssBytes = totalRss,
+            totalPssBytes = totalPss,
+            memTotalBytes = memTotal,
+            memAvailableBytes = memAvailable,
+            top = top,
+        )
+    }
+
+    fun listPortsLine(): String = "LIST_PORTS\n"
+
+    fun localPortPreviewUrl(port: Int): String? =
+        if (port in 1..65535) "http://127.0.0.1:$port" else null
+
+    fun localPortPreviewUrl(entry: ListeningPort): String? {
+        if (entry.port !in 1..65535) {
+            return null
+        }
+        return if (entry.bind == "::1") {
+            "http://[::1]:${entry.port}"
+        } else {
+            "http://127.0.0.1:${entry.port}"
+        }
+    }
+
+    fun parseListeningPorts(reply: String): List<ListeningPort> {
+        val json = jsonFromOkReply(reply)
+        requireAllowedKeys(json, LISTENING_PORTS_KEYS, "listening ports")
+        val rawPorts = json.opt("ports")
+        if (rawPorts !is org.json.JSONArray) {
+            throw ProtocolException("listening ports must be an array")
+        }
+        if (rawPorts.length() > MAX_LISTENING_PORTS) {
+            throw ProtocolException("listening ports exceeds $MAX_LISTENING_PORTS entries")
+        }
+        val out = mutableListOf<ListeningPort>()
+        for (index in 0 until rawPorts.length()) {
+            val entry = rawPorts.opt(index) as? JSONObject
+                ?: throw ProtocolException("listening port entry must be an object")
+            requireAllowedKeys(entry, LISTENING_PORT_ENTRY_KEYS, "listening port")
+            val port = requireStrictIntField(entry, "port", "listening port")
+            if (port !in 1..65535) {
+                throw ProtocolException("listening port out of range $port")
+            }
+            val proto = requireStringField(entry, "proto", "listening port")
+            if (proto != "tcp" && proto != "tcp6") {
+                throw ProtocolException("listening port carries invalid proto $proto")
+            }
+            val bind = requireStringField(entry, "bind", "listening port")
+            if (bind.isEmpty() || bind.length > 64 || bind.any { isForbiddenControlOrBidi(it, allowNewline = false) }) {
+                throw ProtocolException("listening port carries invalid bind address")
+            }
+            val loopbackRaw = entry.opt("loopback")
+            if (loopbackRaw !is Boolean) {
+                throw ProtocolException("listening port carries invalid loopback flag")
+            }
+            val pid = requireStrictIntField(entry, "pid", "listening port")
+            if (pid <= 0) {
+                throw ProtocolException("listening port carries invalid pid")
+            }
+            val comm = sanitizeWorkspaceLine(optionalStringField(entry, "comm", "listening port"))
+            out.add(
+                ListeningPort(
+                    port = port,
+                    proto = proto,
+                    bind = bind,
+                    loopback = loopbackRaw,
+                    pid = pid,
+                    comm = comm.ifEmpty { "pid-$pid" },
+                ),
+            )
+        }
+        return out
     }
 
     fun isValidUsbId(id: String): Boolean {
@@ -907,6 +1517,7 @@ object ProtocolFrames {
             usbGrants = json.optInt("usb_grants", 0).coerceIn(0, MAX_USB_GRANTS),
             usbRevision = json.optLong("usb_revision", 0L).coerceAtLeast(0L),
             usbUevents = json.optBoolean("usb_uevents", false),
+            workspaceTabs = json.optInt("workspace_tabs", 0).coerceIn(0, MAX_WORKSPACE_TABS),
         )
     }
 

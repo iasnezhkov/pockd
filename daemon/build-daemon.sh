@@ -5,28 +5,31 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 BUILD_DIR="$SCRIPT_DIR/build"
-SOURCE="$SCRIPT_DIR/pockd.cpp"
-TEST_SOURCE="$SCRIPT_DIR/tests/daemon_test.cpp"
-MODULE_SOURCES=(
-  "$SCRIPT_DIR/ContainerRuntime.cpp"
-  "$SCRIPT_DIR/ContainerRuntimeFs.cpp"
-  "$SCRIPT_DIR/ContainerRuntimeUsb.cpp"
-  "$SCRIPT_DIR/Server.cpp"
-  "$SCRIPT_DIR/ServerBridge.cpp"
-  "$SCRIPT_DIR/ServerUsb.cpp"
-)
 HOST_BINARY="$BUILD_DIR/pockd-host"
-TEST_BINARY="$BUILD_DIR/daemon_test"
 ARM64_BINARY="$BUILD_DIR/pockd-arm64"
 CANDIDATE_BINARY="$BUILD_DIR/pockd-update-candidate"
-SIGN_TOOL="$(cd "$SCRIPT_DIR/.." && pwd)/tools/sign-daemon.py"
+SIGN_TOOL="$REPO_ROOT/tools/sign-daemon.py"
+PUBKEY_SOURCE="$SCRIPT_DIR/crates/pockd-crypto/src/self_update.rs"
 CANDIDATE_VERSION="9.9.9"
 EXPECTED_ALIGN="0x4000"
+ANDROID_TARGET="aarch64-linux-android"
+
+if command -v rustup >/dev/null 2>&1; then
+  RUSTUP_RUSTC="$(rustup which rustc 2>/dev/null || true)"
+  if [ -n "$RUSTUP_RUSTC" ] && [ -x "$RUSTUP_RUSTC" ]; then
+    export PATH="$(dirname "$RUSTUP_RUSTC"):$PATH"
+  fi
+fi
 
 detect_ndk_root() {
   if [ -n "${POCKD_NDK_ROOT:-}" ] && [ -d "$POCKD_NDK_ROOT" ]; then
     printf '%s' "$POCKD_NDK_ROOT"
+    return
+  fi
+  if [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "$ANDROID_NDK_LATEST_HOME" ]; then
+    printf '%s' "$ANDROID_NDK_LATEST_HOME"
     return
   fi
   if [ -n "${ANDROID_NDK_HOME:-}" ] && [ -d "$ANDROID_NDK_HOME" ]; then
@@ -50,30 +53,26 @@ detect_ndk_root() {
 }
 
 NDK_ROOT="$(detect_ndk_root)"
-HOST_CXX="${CXX:-clang++}"
-
-COMMON_FLAGS=(-std=c++20 -O2 -Wall -Wextra -Werror -Wunused-result -pthread "-I$SCRIPT_DIR")
-SANITIZER_FLAGS=(-fsanitize=address,undefined -fno-omit-frame-pointer)
-ARM64_FLAGS=(-std=c++20 -O2 -Wall -Wextra -Werror -Wunused-result -pthread -static-libstdc++
-  -Wl,-z,max-page-size=16384)
 
 usage() {
   cat <<'USAGE'
 Usage: build-daemon.sh [options]
 
-Builds and verifies the pockd Linux container daemon.
+Builds and verifies the Rust pockd Linux container daemon workspace.
 
 Stages:
-  1. Compile tests/daemon_test.cpp with AddressSanitizer and UndefinedBehaviorSanitizer.
-  2. Compile build/pockd-host for this machine.
-  3. Compile build/pockd-update-candidate at version 9.9.9 and run the sanitized unit and
-     live loopback integration suite, including the signed SELF_UPDATE restart test.
-  4. Cross-compile build/pockd-arm64 with the Android NDK (API 31+) and verify that every
-     PT_LOAD segment uses 16 KB (0x4000) alignment, that libc++_shared.so is absent, that
-     the pinned release update key cannot be replaced at run time, and that the USB sysfs
-     and dev roots cannot be redirected.
+  1. Build build/pockd-host for this machine (with test-hooks enabled).
+  2. Run cargo fmt --check and cargo clippy (-D warnings), build build/pockd-update-candidate
+     at version 9.9.9, and run the Rust unit and live loopback integration test suite (via
+     cargo nextest when installed, else cargo test), including signed Ed25519 SELF_UPDATE.
+  3. Cross-compile build/pockd-arm64 for aarch64-linux-android (NDK API 31+, without
+     test-hooks) and verify that every PT_LOAD segment uses 16 KB (0x4000) alignment,
+     that libc++_shared.so is absent, that the pinned release update key cannot be
+     replaced at run time, and that the USB sysfs and dev roots cannot be redirected.
 
 Options:
+  --fast          Iterative host build using dev-fast profile (no LTO, skips NDK arm64).
+  --crates <csv>  Comma-separated crate list for clippy and tests (default: full workspace).
   --host-only     Only compile build/pockd-host, skip tests and the NDK stage.
   --skip-tests    Compile every target but do not run the test suite.
   --skip-ndk      Skip the Android NDK cross-compile and alignment check.
@@ -81,9 +80,9 @@ Options:
 
 Environment:
   POCKD_NDK_ROOT            Android NDK root (also checks ANDROID_NDK_HOME / ANDROID_HOME/ndk)
-  CXX                       Host compiler, default clang++
   POCKD_DAEMON_VERSION      Override the compiled daemon version, validated semver
   POCKD_UPDATE_PUBKEY_HEX   Override the pinned SELF_UPDATE key, 64 lower case hex characters
+  POCKD_NEXTEST_PROFILE     Cargo nextest profile name (default: default, CI uses ci)
 USAGE
 }
 
@@ -96,12 +95,26 @@ fail() {
   exit 1
 }
 
+FAST_MODE=0
+CRATES_CSV=""
 HOST_ONLY=0
 SKIP_TESTS=0
 SKIP_NDK=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --fast)
+      FAST_MODE=1
+      SKIP_NDK=1
+      ;;
+    --crates)
+      shift
+      [ "$#" -gt 0 ] || fail "--crates requires a comma-separated list"
+      CRATES_CSV="$1"
+      ;;
+    --crates=*)
+      CRATES_CSV="${1#--crates=}"
+      ;;
     --host-only)
       HOST_ONLY=1
       SKIP_TESTS=1
@@ -126,20 +139,64 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
+command -v cargo >/dev/null 2>&1 || fail "cargo is required to build the Rust daemon"
+command -v rustc >/dev/null 2>&1 || fail "rustc is required to build the Rust daemon"
+
+if [ "$FAST_MODE" -eq 0 ] && [ -z "${RUSTC_WRAPPER:-}" ] && command -v sccache >/dev/null 2>&1; then
+  export RUSTC_WRAPPER="sccache"
+  export CARGO_INCREMENTAL=0
+fi
+
 if [ -n "${POCKD_DAEMON_VERSION:-}" ]; then
   [[ "$POCKD_DAEMON_VERSION" =~ ^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+){0,7})?$ ]] \
-    || fail "POCKD_DAEMON_VERSION must be a semantic version like 0.2.0 or 0.2.0-rc.1"
-  COMMON_FLAGS+=("-DPOCKD_DAEMON_VERSION=\"$POCKD_DAEMON_VERSION\"")
-  ARM64_FLAGS+=("-DPOCKD_DAEMON_VERSION=\"$POCKD_DAEMON_VERSION\"")
+    || fail "POCKD_DAEMON_VERSION must be a semantic version like 0.4.0 or 0.4.0-rc.1"
+  export POCKD_DAEMON_VERSION
   log "compiled daemon version $POCKD_DAEMON_VERSION"
 fi
 
 if [ -n "${POCKD_UPDATE_PUBKEY_HEX:-}" ]; then
   [[ "$POCKD_UPDATE_PUBKEY_HEX" =~ ^[0-9a-f]{64}$ ]] \
     || fail "POCKD_UPDATE_PUBKEY_HEX must be exactly 64 lower case hex characters"
-  COMMON_FLAGS+=("-DPOCKD_UPDATE_PUBKEY_HEX=\"$POCKD_UPDATE_PUBKEY_HEX\"")
-  ARM64_FLAGS+=("-DPOCKD_UPDATE_PUBKEY_HEX=\"$POCKD_UPDATE_PUBKEY_HEX\"")
+  export POCKD_UPDATE_PUBKEY_HEX
   log "pinned SELF_UPDATE key ${POCKD_UPDATE_PUBKEY_HEX:0:12}..."
+fi
+
+SCOPE_ARGS=(--workspace)
+FEATURE_ARGS=(--features test-hooks)
+NEED_CANDIDATE=1
+if [ -n "$CRATES_CSV" ]; then
+  SCOPE_ARGS=()
+  FEATURE_ARGS=()
+  NEED_CANDIDATE=0
+  HAS_RUNTIME=0
+  IFS=',' read -r -a crate_list <<<"$CRATES_CSV"
+  for crate in "${crate_list[@]}"; do
+    [ -n "$crate" ] || continue
+    SCOPE_ARGS+=(-p "$crate")
+    if [ "$crate" = "pockd-daemon" ]; then
+      NEED_CANDIDATE=1
+    elif [ "$crate" = "pockd-runtime" ]; then
+      HAS_RUNTIME=1
+    fi
+  done
+  if [ "${#SCOPE_ARGS[@]}" -eq 0 ]; then
+    SCOPE_ARGS=(--workspace)
+    FEATURE_ARGS=(--features test-hooks)
+    NEED_CANDIDATE=1
+  elif [ "$NEED_CANDIDATE" -eq 1 ]; then
+    FEATURE_ARGS=(--features pockd-daemon/test-hooks)
+  elif [ "$HAS_RUNTIME" -eq 1 ]; then
+    FEATURE_ARGS=(--features pockd-runtime/test-hooks)
+  fi
+fi
+
+HOST_PROFILE_ARGS=(--release)
+HOST_ARTIFACT_DIR="$SCRIPT_DIR/target/release"
+CANDIDATE_ARTIFACT_DIR="$SCRIPT_DIR/target/candidate/release"
+if [ "$FAST_MODE" -eq 1 ]; then
+  HOST_PROFILE_ARGS=(--profile dev-fast)
+  HOST_ARTIFACT_DIR="$SCRIPT_DIR/target/dev-fast"
+  CANDIDATE_ARTIFACT_DIR="$SCRIPT_DIR/target/candidate/dev-fast"
 fi
 
 detect_toolchain() {
@@ -179,56 +236,86 @@ detect_toolchain() {
 
 mkdir -p "$BUILD_DIR"
 
-log "regenerating KitHelperScript.h from rootfs/bin/pockd-kit"
-python3 "$SCRIPT_DIR/tools/embed-kit-helper.py" || fail "daemon/tools/embed-kit-helper.py"
-
-log "regenerating HandoffHelperBundle.h from pockd-handoff sources"
-python3 "$SCRIPT_DIR/tools/embed-handoff-helper.py" || fail "daemon/tools/embed-handoff-helper.py"
-
-log "regenerating BridgeHelperBundle.h from rootfs/bin bridge helpers"
-python3 "$SCRIPT_DIR/tools/embed-bridge-helpers.py" || fail "daemon/tools/embed-bridge-helpers.py"
-
-if [ "$HOST_ONLY" -eq 0 ]; then
-  log "compiling sanitized test binary"
-  "$HOST_CXX" "${COMMON_FLAGS[@]}" "${SANITIZER_FLAGS[@]}" -DPOCKD_ALLOW_TEST_PUBKEY \
-    -DPOCKD_ALLOW_TEST_USB_ROOT -o "$TEST_BINARY" "$TEST_SOURCE" "${MODULE_SOURCES[@]}"
-  log "compiled $TEST_BINARY"
-fi
-
-log "compiling host daemon binary"
-"$HOST_CXX" "${COMMON_FLAGS[@]}" -DPOCKD_ALLOW_TEST_PUBKEY -DPOCKD_ALLOW_TEST_USB_ROOT \
-  -o "$HOST_BINARY" "$SOURCE" "${MODULE_SOURCES[@]}"
+log "compiling host daemon binary ($(rustc --version), profile=$([ "$FAST_MODE" -eq 1 ] && printf 'dev-fast' || printf 'release'))"
+(cd "$SCRIPT_DIR" && cargo build "${HOST_PROFILE_ARGS[@]}" --features test-hooks --bin pockd) \
+  || fail "cargo build host daemon"
+HOST_TMP="$HOST_BINARY.tmp.$$"
+cp "$HOST_ARTIFACT_DIR/pockd" "$HOST_TMP"
+chmod 0755 "$HOST_TMP"
+mv -f "$HOST_TMP" "$HOST_BINARY"
 log "compiled $HOST_BINARY"
 
-if [ "$SKIP_TESTS" -eq 0 ]; then
-  log "compiling the self-update candidate binary at version $CANDIDATE_VERSION"
-  "$HOST_CXX" "${COMMON_FLAGS[@]}" -DPOCKD_ALLOW_TEST_PUBKEY -DPOCKD_ALLOW_TEST_USB_ROOT \
-    -UPOCKD_DAEMON_VERSION "-DPOCKD_DAEMON_VERSION=\"$CANDIDATE_VERSION\"" \
-    -o "$CANDIDATE_BINARY" "$SOURCE" "${MODULE_SOURCES[@]}"
-  log "compiled $CANDIDATE_BINARY"
+if [ "$SKIP_TESTS" -eq 0 ] && [ "$HOST_ONLY" -eq 0 ]; then
+  if cargo fmt --version >/dev/null 2>&1; then
+    log "checking rustfmt"
+    (cd "$SCRIPT_DIR" && cargo fmt --check) || fail "cargo fmt --check"
+  fi
 
-  log "running sanitized unit and live integration suite"
-  ASAN_OPTIONS="detect_leaks=0:abort_on_error=0" \
-    UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
-    POCKD_TEST_DAEMON_BINARY="$HOST_BINARY" \
-    POCKD_TEST_UPDATE_BINARY="$CANDIDATE_BINARY" \
-    POCKD_TEST_SIGN_TOOL="$SIGN_TOOL" \
-    POCKD_TEST_KIT_HELPER="$(cd "$SCRIPT_DIR/.." && pwd)/rootfs/bin/pockd-kit" \
-    POCKD_TEST_ROOTFS_BIN="$(cd "$SCRIPT_DIR/.." && pwd)/rootfs/bin" \
-    "$TEST_BINARY"
+  log "running clippy on host (${SCOPE_ARGS[*]})"
+  (cd "$SCRIPT_DIR" && cargo clippy "${SCOPE_ARGS[@]}" --all-targets ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"} -- -D warnings) \
+    || fail "cargo clippy host workspace"
+
+  if [ "$NEED_CANDIDATE" -eq 1 ]; then
+    log "compiling the self-update candidate binary at version $CANDIDATE_VERSION"
+    (cd "$SCRIPT_DIR" && POCKD_DAEMON_VERSION="$CANDIDATE_VERSION" \
+      cargo build "${HOST_PROFILE_ARGS[@]}" --features test-hooks --bin pockd --target-dir "$SCRIPT_DIR/target/candidate") \
+      || fail "cargo build self-update candidate"
+    CAND_TMP="$CANDIDATE_BINARY.tmp.$$"
+    cp "$CANDIDATE_ARTIFACT_DIR/pockd" "$CAND_TMP"
+    chmod 0755 "$CAND_TMP"
+    mv -f "$CAND_TMP" "$CANDIDATE_BINARY"
+    log "compiled $CANDIDATE_BINARY"
+  fi
+
+  if cargo nextest --version >/dev/null 2>&1; then
+    NEXTEST_PROFILE="${POCKD_NEXTEST_PROFILE:-default}"
+    log "running Rust unit and live integration suite with cargo nextest (profile=$NEXTEST_PROFILE)"
+    (cd "$SCRIPT_DIR" && \
+      POCKD_TEST_DAEMON_BINARY="$HOST_BINARY" \
+      POCKD_TEST_UPDATE_BINARY="$CANDIDATE_BINARY" \
+      POCKD_TEST_SIGN_TOOL="$SIGN_TOOL" \
+      POCKD_TEST_KIT_HELPER="$REPO_ROOT/rootfs/bin/pockd-kit" \
+      POCKD_TEST_ROOTFS_BIN="$REPO_ROOT/rootfs/bin" \
+      cargo nextest run --profile "$NEXTEST_PROFILE" "${SCOPE_ARGS[@]}" ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}) \
+      || fail "cargo nextest workspace"
+  else
+    log "running Rust unit and live integration suite with cargo test"
+    (cd "$SCRIPT_DIR" && \
+      POCKD_TEST_DAEMON_BINARY="$HOST_BINARY" \
+      POCKD_TEST_UPDATE_BINARY="$CANDIDATE_BINARY" \
+      POCKD_TEST_SIGN_TOOL="$SIGN_TOOL" \
+      POCKD_TEST_KIT_HELPER="$REPO_ROOT/rootfs/bin/pockd-kit" \
+      POCKD_TEST_ROOTFS_BIN="$REPO_ROOT/rootfs/bin" \
+      cargo test "${SCOPE_ARGS[@]}" ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}) || fail "cargo test workspace"
+  fi
   log "tests passed"
+fi
+
+if [ "$SKIP_NDK" -eq 1 ] && [ "$FAST_MODE" -eq 0 ] && [ "$HOST_ONLY" -eq 0 ]; then
+  log "checking non-test-hooks workspace compilation"
+  (cd "$SCRIPT_DIR" && cargo check --workspace) || fail "cargo check --workspace"
 fi
 
 if [ "$SKIP_NDK" -eq 0 ]; then
   TOOLCHAIN_BIN="$(detect_toolchain)"
-  ARM64_CXX="$TOOLCHAIN_BIN/aarch64-linux-android31-clang++"
+  ARM64_CC="$TOOLCHAIN_BIN/aarch64-linux-android31-clang"
   READELF="$TOOLCHAIN_BIN/llvm-readelf"
-  [ -x "$ARM64_CXX" ] || fail "missing NDK compiler $ARM64_CXX"
+  [ -x "$ARM64_CC" ] || fail "missing NDK compiler $ARM64_CC"
   [ -x "$READELF" ] || fail "missing NDK llvm-readelf $READELF"
 
+  export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ARM64_CC"
+  export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+
+  log "running clippy for $ANDROID_TARGET"
+  (cd "$SCRIPT_DIR" && cargo clippy --workspace --target "$ANDROID_TARGET" -- -D warnings) \
+    || fail "cargo clippy $ANDROID_TARGET"
+
   log "cross-compiling arm64 daemon binary"
-  "$ARM64_CXX" "${ARM64_FLAGS[@]}" -o "$ARM64_BINARY" "$SOURCE" "${MODULE_SOURCES[@]}"
-  log "compiled $ARM64_BINARY"
+  (cd "$SCRIPT_DIR" && cargo build --release --target "$ANDROID_TARGET" --bin pockd) \
+    || fail "cargo build $ANDROID_TARGET"
+  cp "$SCRIPT_DIR/target/$ANDROID_TARGET/release/pockd" "$ARM64_BINARY"
+  chmod 0755 "$ARM64_BINARY"
+  log "compiled $ARM64_BINARY ($(du -h "$ARM64_BINARY" | cut -f1))"
 
   machine="$("$READELF" -hW "$ARM64_BINARY" | awk -F: '/Machine/ { print $2 }' | tr -d ' ')"
   [ "$machine" = "AArch64" ] || fail "unexpected ELF machine $machine"
@@ -268,7 +355,7 @@ if [ "$SKIP_NDK" -eq 0 ]; then
 
   active_pubkey="${POCKD_UPDATE_PUBKEY_HEX:-}"
   if [ -z "$active_pubkey" ]; then
-    active_pubkey="$(grep -o '"[0-9a-f]\{64\}"' "$SCRIPT_DIR/SelfUpdate.h" | head -n 1 | tr -d '"')"
+    active_pubkey="$(grep -o '"[0-9a-f]\{64\}"' "$PUBKEY_SOURCE" | head -n 1 | tr -d '"')"
   fi
   [[ "$active_pubkey" =~ ^[0-9a-f]{64}$ ]] \
     || fail "cannot determine the pinned SELF_UPDATE public key for $ARM64_BINARY"
