@@ -1681,9 +1681,9 @@ class LaunchTests(unittest.TestCase):
                 self.assertEqual(handoff.resolve_agent_binary("agy"), agy_fake)
                 binary, argv = handoff.build_launch_argv("agy", "/tmp/brief.md")
                 self.assertEqual(binary, agy_fake)
-                self.assertEqual(argv, ["agy", handoff.RESUME_SENTENCE % "/tmp/brief.md"])
+                self.assertEqual(argv, ["agy", "-i", handoff.RESUME_SENTENCE % "/tmp/brief.md"])
                 _, argv = handoff.build_launch_argv("agy", "/tmp/brief.md", "argv", "Check tests")
-                self.assertEqual(argv, ["agy", "Check tests"])
+                self.assertEqual(argv, ["agy", "-i", "Check tests"])
                 with self.assertRaises(handoff.HandoffError):
                     handoff.build_launch_argv("claude", "/tmp/brief.md",
                                               resume_uuid="x; rm -rf ~")

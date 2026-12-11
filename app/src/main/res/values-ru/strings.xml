@@ -13,7 +13,9 @@
     <string name="status_offline">Нет связи</string>
     <string name="status_update_daemon">Обновите демон</string>
 
-    <string name="cd_keep_awake">Не спать</string>
+    <string name="cd_keep_awake_off">Не спать: выкл</string>
+    <string name="cd_keep_awake_cpu">Не спать: только CPU</string>
+    <string name="cd_keep_awake_screen">Не спать: экран и CPU</string>
     <string name="cd_quick_keys">Быстрые клавиши</string>
     <string name="cd_controls">Управление</string>
     <string name="cd_terminal">Терминал</string>
@@ -32,7 +34,10 @@
     <string name="label_fsck">Проверка ФС</string>
     <string name="label_mode">Транспорт</string>
     <string name="label_keep_awake">Не спать</string>
-    <string name="subtitle_keep_awake">CPU работает при выключенном экране</string>
+    <string name="subtitle_keep_awake">Работа CPU в фоне или также не гасить экран</string>
+    <string name="value_keep_awake_off">Выкл</string>
+    <string name="value_keep_awake_cpu">Только CPU</string>
+    <string name="value_keep_awake_screen">Экран + CPU</string>
     <string name="label_keep_awake_timeout">Авто-выключение через</string>
     <string name="subtitle_keep_awake_timeout">Отпускать «не спать» через это время</string>
     <string name="label_keep_awake_floor">Порог заряда</string>
@@ -186,6 +191,9 @@
     <string name="feedback_update_permission_required">Разрешите установку обновлений и нажмите ещё раз.</string>
     <string name="feedback_daemon_updated">Демон обновлён до v%1$s.</string>
     <string name="feedback_rootfs_resized">Образ rootfs расширен до %1$s.</string>
+    <string name="feedback_keep_awake_off">Не спать: выкл.</string>
+    <string name="feedback_keep_awake_cpu">Не спать: только CPU (экран гаснет).</string>
+    <string name="feedback_keep_awake_screen">Не спать: экран + CPU (экран не гаснет).</string>
     <string name="feedback_failed">Ошибка: %1$s</string>
 
     <string name="channel_status_name">Состояние контейнера</string>
@@ -202,6 +210,9 @@
     <string name="notification_keep_awake_off">Не спать: выкл</string>
     <string name="notification_keep_awake_on_floor">Не спать: вкл · порог %1$d%%</string>
     <string name="notification_keep_awake_on_remaining">Не спать: вкл · осталось %1$s</string>
+    <string name="notification_keep_awake_screen_on">Не спать: экран + CPU</string>
+    <string name="notification_keep_awake_screen_on_floor">Не спать: экран + CPU · порог %1$d%%</string>
+    <string name="notification_keep_awake_screen_on_remaining">Не спать: экран + CPU · осталось %1$s</string>
     <string name="notification_keep_awake_guard_timeout">Не спать: выкл · прошло %1$s</string>
     <string name="notification_keep_awake_guard_battery">Не спать: выкл · заряд %1$d%%</string>
     <string name="alert_keep_awake_guard_title">«Не спать» выключено</string>

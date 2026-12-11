@@ -13,7 +13,9 @@
     <string name="status_offline">Offline</string>
     <string name="status_update_daemon">Update daemon</string>
 
-    <string name="cd_keep_awake">Keep awake</string>
+    <string name="cd_keep_awake_off">Keep awake: off</string>
+    <string name="cd_keep_awake_cpu">Keep awake: CPU only</string>
+    <string name="cd_keep_awake_screen">Keep awake: screen and CPU</string>
     <string name="cd_quick_keys">Quick keys</string>
     <string name="cd_controls">Controls and setup</string>
     <string name="cd_terminal">Terminal</string>
@@ -32,7 +34,10 @@
     <string name="label_fsck">Filesystem check</string>
     <string name="label_mode">Transport</string>
     <string name="label_keep_awake">Keep awake</string>
-    <string name="subtitle_keep_awake">Keep CPU awake while screen is off</string>
+    <string name="subtitle_keep_awake">Keep CPU running in background or also keep display on</string>
+    <string name="value_keep_awake_off">Off</string>
+    <string name="value_keep_awake_cpu">CPU only</string>
+    <string name="value_keep_awake_screen">Screen + CPU</string>
     <string name="label_keep_awake_timeout">Auto-release after</string>
     <string name="subtitle_keep_awake_timeout">Release keep awake after this long</string>
     <string name="label_keep_awake_floor">Low-battery cutoff</string>
@@ -186,6 +191,9 @@
     <string name="feedback_update_permission_required">Allow installing updates, then tap Install again.</string>
     <string name="feedback_daemon_updated">Daemon updated to v%1$s.</string>
     <string name="feedback_rootfs_resized">Rootfs expanded to %1$s.</string>
+    <string name="feedback_keep_awake_off">Awake: off.</string>
+    <string name="feedback_keep_awake_cpu">Awake: CPU only (screen can sleep).</string>
+    <string name="feedback_keep_awake_screen">Awake: Screen + CPU (display stays on).</string>
     <string name="feedback_failed">Failed: %1$s</string>
 
     <string name="channel_status_name">Container status</string>
@@ -202,6 +210,9 @@
     <string name="notification_keep_awake_off">Keep awake off</string>
     <string name="notification_keep_awake_on_floor">Keep awake ON · cutoff %1$d%%</string>
     <string name="notification_keep_awake_on_remaining">Keep awake ON · %1$s left</string>
+    <string name="notification_keep_awake_screen_on">Keep awake: Screen + CPU</string>
+    <string name="notification_keep_awake_screen_on_floor">Keep awake: Screen + CPU · cutoff %1$d%%</string>
+    <string name="notification_keep_awake_screen_on_remaining">Keep awake: Screen + CPU · %1$s left</string>
     <string name="notification_keep_awake_guard_timeout">Keep awake off · %1$s limit reached</string>
     <string name="notification_keep_awake_guard_battery">Keep awake off · battery %1$d%%</string>
     <string name="alert_keep_awake_guard_title">Keep awake turned off</string>

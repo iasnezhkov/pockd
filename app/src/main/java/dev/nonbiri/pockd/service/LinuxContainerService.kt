@@ -835,16 +835,30 @@ class LinuxContainerService : Service() {
         )
 
         plan.hold && plan.remainingMs >= 0L -> getString(
-            R.string.notification_keep_awake_on_remaining,
+            if (state.keepScreenOn) {
+                R.string.notification_keep_awake_screen_on_remaining
+            } else {
+                R.string.notification_keep_awake_on_remaining
+            },
             remainingLabel(plan.remainingMs),
         )
 
         plan.hold && state.keepAwakeFloor != BatteryFloor.OFF -> getString(
-            R.string.notification_keep_awake_on_floor,
+            if (state.keepScreenOn) {
+                R.string.notification_keep_awake_screen_on_floor
+            } else {
+                R.string.notification_keep_awake_on_floor
+            },
             state.keepAwakeFloor.percent,
         )
 
-        plan.hold -> getString(R.string.notification_keep_awake_on)
+        plan.hold -> getString(
+            if (state.keepScreenOn) {
+                R.string.notification_keep_awake_screen_on
+            } else {
+                R.string.notification_keep_awake_on
+            },
+        )
         else -> getString(R.string.notification_keep_awake_off)
     }
 

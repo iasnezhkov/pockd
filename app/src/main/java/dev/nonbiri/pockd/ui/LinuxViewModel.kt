@@ -11,7 +11,7 @@ import dev.nonbiri.pockd.protocol.TokenStore
 import dev.nonbiri.pockd.protocol.UsbDeviceSummary
 import dev.nonbiri.pockd.service.BatteryFloor
 import dev.nonbiri.pockd.service.Feedback
-import dev.nonbiri.pockd.service.GuardTrip
+import dev.nonbiri.pockd.service.KeepAwakeMode
 import dev.nonbiri.pockd.service.KeepAwakeTimeout
 import dev.nonbiri.pockd.service.KitLaunchKind
 import dev.nonbiri.pockd.service.LinuxRepository
@@ -90,16 +90,35 @@ class LinuxViewModel(private val repository: LinuxRepository) : ViewModel() {
         }
     }
 
-    fun toggleKeepAwake() {
+    fun cycleKeepAwakeMode() {
         viewModelScope.launch {
-            val next = !state.value.keepAwake || state.value.keepAwakeTrip != GuardTrip.NONE
-            if (next) {
-                repository.requestKeepAwakeRearm()
-            }
-            repository.setKeepAwake(next).onFailure { error ->
-                repository.publishFeedback(Feedback.FAILED, error.message)
-            }
+            repository.cycleKeepAwakeMode().fold(
+                onSuccess = { mode -> publishKeepAwakeFeedback(mode) },
+                onFailure = { error ->
+                    repository.publishFeedback(Feedback.FAILED, error.message)
+                },
+            )
         }
+    }
+
+    fun setKeepAwakeMode(mode: KeepAwakeMode) {
+        viewModelScope.launch {
+            repository.setKeepAwakeMode(mode).fold(
+                onSuccess = { resolved -> publishKeepAwakeFeedback(resolved) },
+                onFailure = { error ->
+                    repository.publishFeedback(Feedback.FAILED, error.message)
+                },
+            )
+        }
+    }
+
+    private fun publishKeepAwakeFeedback(mode: KeepAwakeMode) {
+        val feedback = when (mode) {
+            KeepAwakeMode.OFF -> Feedback.KEEP_AWAKE_OFF
+            KeepAwakeMode.CPU -> Feedback.KEEP_AWAKE_CPU
+            KeepAwakeMode.SCREEN -> Feedback.KEEP_AWAKE_SCREEN
+        }
+        repository.publishFeedback(feedback)
     }
 
     fun setKeepAwakeTimeout(timeout: KeepAwakeTimeout) {

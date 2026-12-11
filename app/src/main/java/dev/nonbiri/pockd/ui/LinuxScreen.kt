@@ -75,6 +75,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -142,6 +143,7 @@ import dev.nonbiri.pockd.service.GuardTrip
 import dev.nonbiri.pockd.service.HandoffNotice
 import dev.nonbiri.pockd.service.HandoffReadiness
 import dev.nonbiri.pockd.service.KeepAwakeLabels
+import dev.nonbiri.pockd.service.KeepAwakeMode
 import dev.nonbiri.pockd.service.KeepAwakeTimeout
 import dev.nonbiri.pockd.service.LinuxState
 import dev.nonbiri.pockd.service.PtySessionController
@@ -150,6 +152,7 @@ import dev.nonbiri.pockd.service.TabActivity
 import dev.nonbiri.pockd.service.TabActivitySignals
 import dev.nonbiri.pockd.service.TabActivityState
 import dev.nonbiri.pockd.service.UsbStateRules
+import dev.nonbiri.pockd.service.WakeLockPolicy
 import dev.nonbiri.pockd.terminal.QuickKeyStrip
 import dev.nonbiri.pockd.terminal.TerminalCanvas
 import dev.nonbiri.pockd.terminal.renderTerminal
@@ -366,6 +369,14 @@ fun LinuxScreen(viewModel: LinuxViewModel) {
         }
     }
 
+    val keepScreenOn = WakeLockPolicy.screenAwakeDesired(state)
+    DisposableEffect(hostView, keepScreenOn) {
+        hostView.keepScreenOn = keepScreenOn
+        onDispose {
+            hostView.keepScreenOn = false
+        }
+    }
+
     LaunchedEffect(state.paired, state.reachable, state.status.state) {
         val ready = state.paired && state.reachable && state.status.isRunning
         val idle = ptyState is PtyState.Detached || ptyState is PtyState.Failed ||
@@ -438,7 +449,7 @@ fun LinuxScreen(viewModel: LinuxViewModel) {
                     viewModel.closeTab(name)
                     focusTicket += 1
                 },
-                onToggleKeepAwake = viewModel::toggleKeepAwake,
+                onCycleKeepAwake = viewModel::cycleKeepAwakeMode,
                 onToggleSoftKeys = viewModel::toggleSoftKeys,
                 onScanHandoff = viewModel::openHandoffScan,
                 onOpenControls = { openControls(false) },
@@ -810,7 +821,7 @@ private fun TopStatusBar(
     onSelectTab: (String) -> Unit,
     onNewTab: () -> Unit,
     onCloseTab: (String) -> Unit,
-    onToggleKeepAwake: () -> Unit,
+    onCycleKeepAwake: () -> Unit,
     onToggleSoftKeys: () -> Unit,
     onScanHandoff: () -> Unit,
     onOpenControls: () -> Unit,
@@ -926,11 +937,10 @@ private fun TopStatusBar(
                     .height(16.dp)
                     .background(colors.outlineVariant.copy(alpha = 0.7f)),
             )
-            TopBarIconToggle(
-                iconRes = R.drawable.ic_keep_awake,
-                contentDescription = stringResource(R.string.cd_keep_awake),
-                active = state.keepAwake,
-                onClick = onToggleKeepAwake,
+            KeepAwakeTopBarToggle(
+                mode = WakeLockPolicy.mode(state),
+                enabled = !state.busy,
+                onClick = onCycleKeepAwake,
             )
             TopBarIconToggle(
                 iconRes = R.drawable.ic_keyboard,
@@ -1135,6 +1145,59 @@ private fun TopBarIconToggle(
             Icon(
                 painter = painterResource(iconRes),
                 contentDescription = contentDescription,
+                modifier = Modifier.size(ICON_SIZE),
+            )
+        }
+    }
+}
+
+@Composable
+private fun KeepAwakeTopBarToggle(
+    mode: KeepAwakeMode,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val idleContent = if (enabled) {
+        colors.onSurfaceVariant
+    } else {
+        colors.onSurfaceVariant.copy(alpha = 0.38f)
+    }
+    val iconRes = when (mode) {
+        KeepAwakeMode.OFF -> R.drawable.ic_keep_awake
+        KeepAwakeMode.CPU -> R.drawable.ic_keep_awake_cpu
+        KeepAwakeMode.SCREEN -> R.drawable.ic_keep_awake_screen
+    }
+    val containerColor = when (mode) {
+        KeepAwakeMode.OFF -> Color.Transparent
+        KeepAwakeMode.CPU -> colors.secondaryContainer
+        KeepAwakeMode.SCREEN -> colors.tertiaryContainer
+    }
+    val contentColor = when (mode) {
+        KeepAwakeMode.OFF -> idleContent
+        KeepAwakeMode.CPU -> colors.onSecondaryContainer
+        KeepAwakeMode.SCREEN -> colors.onTertiaryContainer
+    }
+    val border = when (mode) {
+        KeepAwakeMode.OFF -> null
+        KeepAwakeMode.CPU -> BorderStroke(1.dp, colors.secondary.copy(alpha = 0.42f))
+        KeepAwakeMode.SCREEN -> BorderStroke(1.dp, colors.tertiary.copy(alpha = 0.55f))
+    }
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        shape = CircleShape,
+        color = containerColor,
+        contentColor = contentColor,
+        border = border,
+        modifier = Modifier
+            .padding(horizontal = 2.dp)
+            .size(TOGGLE_CHIP_SIZE),
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                painter = painterResource(iconRes),
+                contentDescription = stringResource(KeepAwakeLabels.modeCdRes(mode)),
                 modifier = Modifier.size(ICON_SIZE),
             )
         }
@@ -1451,6 +1514,9 @@ private fun FeedbackOverlay(
         Feedback.HANDOFF_FORGOTTEN -> stringResource(R.string.feedback_handoff_forgotten)
         Feedback.HANDOFF_PUT_UNSUPPORTED ->
             stringResource(R.string.warning_handoff_put_unsupported)
+        Feedback.KEEP_AWAKE_OFF -> stringResource(R.string.feedback_keep_awake_off)
+        Feedback.KEEP_AWAKE_CPU -> stringResource(R.string.feedback_keep_awake_cpu)
+        Feedback.KEEP_AWAKE_SCREEN -> stringResource(R.string.feedback_keep_awake_screen)
         Feedback.FAILED -> stringResource(R.string.feedback_failed, detail.orEmpty())
     }
     Surface(
@@ -2349,13 +2415,21 @@ private fun TerminalTabContent(
 
                 HorizontalDivider(thickness = 1.dp, color = dividerColor)
 
-                SwitchSettingRow(
+                val awakeMode = WakeLockPolicy.mode(state)
+                ChipSettingRow(
                     title = stringResource(R.string.label_keep_awake),
                     subtitle = stringResource(R.string.subtitle_keep_awake),
-                    checked = state.keepAwake,
                     enabled = running && !state.busy,
-                    onCheckedChange = { viewModel.toggleKeepAwake() },
-                )
+                ) {
+                    KeepAwakeMode.entries.forEach { option ->
+                        CompactFilterChip(
+                            selected = awakeMode == option,
+                            enabled = running && !state.busy,
+                            label = stringResource(KeepAwakeLabels.modeRes(option)),
+                            onClick = { viewModel.setKeepAwakeMode(option) },
+                        )
+                    }
+                }
 
                 HorizontalDivider(thickness = 1.dp, color = dividerColor)
 
@@ -3241,16 +3315,30 @@ private fun keepAwakeStatusText(state: LinuxState): String = when {
     !state.keepAwake -> stringResource(R.string.notification_keep_awake_off)
 
     state.keepAwakeRemainingMinutes >= 0 -> stringResource(
-        R.string.notification_keep_awake_on_remaining,
+        if (state.keepScreenOn) {
+            R.string.notification_keep_awake_screen_on_remaining
+        } else {
+            R.string.notification_keep_awake_on_remaining
+        },
         formatRemainingMinutes(state.keepAwakeRemainingMinutes),
     )
 
     state.keepAwakeFloor != BatteryFloor.OFF -> stringResource(
-        R.string.notification_keep_awake_on_floor,
+        if (state.keepScreenOn) {
+            R.string.notification_keep_awake_screen_on_floor
+        } else {
+            R.string.notification_keep_awake_on_floor
+        },
         state.keepAwakeFloor.percent,
     )
 
-    else -> stringResource(R.string.notification_keep_awake_on)
+    else -> stringResource(
+        if (state.keepScreenOn) {
+            R.string.notification_keep_awake_screen_on
+        } else {
+            R.string.notification_keep_awake_on
+        },
+    )
 }
 
 @Composable

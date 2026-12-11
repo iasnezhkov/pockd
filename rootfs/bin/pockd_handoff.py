@@ -33,7 +33,7 @@ EXIT_TIMEOUT = 5
 EXIT_SECRET = 6
 EXIT_VERIFY = 7
 
-HANDOFF_VERSION = "0.3.0-rc4"
+HANDOFF_VERSION = "0.3.0-rc5"
 UPDATE_REPO_DEFAULT = "iasnezhkov/pockd"
 UPDATE_ALLOWED_HOSTS = frozenset({
     "api.github.com",
@@ -1568,10 +1568,10 @@ def build_launch_argv(agent, brief_path, prompt_mode="file", prompt_text="", res
             )
         if not prompt_text.strip():
             raise HandoffError("a handoff prompt is empty, nothing to pass in argv mode")
-        if agent == "gemini":
+        if agent in ("gemini", "agy"):
             return binary, [agent, "-i", prompt_text]
         return binary, [agent, prompt_text]
-    if agent == "gemini":
+    if agent in ("gemini", "agy"):
         return binary, [agent, "-i", RESUME_SENTENCE % brief_path]
     return binary, [agent, RESUME_SENTENCE % brief_path]
 

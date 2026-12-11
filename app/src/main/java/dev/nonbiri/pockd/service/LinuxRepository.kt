@@ -90,6 +90,9 @@ enum class Feedback {
     HANDOFF_PAIRED,
     HANDOFF_FORGOTTEN,
     HANDOFF_PUT_UNSUPPORTED,
+    KEEP_AWAKE_OFF,
+    KEEP_AWAKE_CPU,
+    KEEP_AWAKE_SCREEN,
     FAILED,
 }
 
@@ -103,6 +106,7 @@ data class LinuxState(
     val sessions: List<SessionInfo> = emptyList(),
     val tabs: List<String> = listOf(PtySessionController.DEFAULT_SESSION),
     val keepAwake: Boolean = false,
+    val keepScreenOn: Boolean = false,
     val keepAwakeTimeout: KeepAwakeTimeout = KeepAwakeTimeout.OFF,
     val keepAwakeFloor: BatteryFloor = BatteryFloor.P15,
     val keepAwakeTrip: GuardTrip = GuardTrip.NONE,
@@ -140,6 +144,7 @@ class LinuxRepository(context: Context) {
     private val preferences = appContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
     private val busyCounter = AtomicInteger(0)
     private val updateMutex = Mutex()
+    private val keepAwakeMutex = Mutex()
 
     val tokenStore: TokenStore = TokenStore(File(appContext.filesDir, TokenStore.FILE_NAME))
 
@@ -263,13 +268,16 @@ class LinuxRepository(context: Context) {
 
     fun publishKeepAwakeGuard(trip: GuardTrip, remainingMinutes: Int, trippedAtPercent: Int) {
         stateFlow.update { current ->
+            val nextScreen = if (trip != GuardTrip.NONE) false else current.keepScreenOn
             if (current.keepAwakeTrip == trip &&
                 current.keepAwakeRemainingMinutes == remainingMinutes &&
-                current.keepAwakeTripPercent == trippedAtPercent
+                current.keepAwakeTripPercent == trippedAtPercent &&
+                current.keepScreenOn == nextScreen
             ) {
                 current
             } else {
                 current.copy(
+                    keepScreenOn = nextScreen,
                     keepAwakeTrip = trip,
                     keepAwakeRemainingMinutes = remainingMinutes,
                     keepAwakeTripPercent = trippedAtPercent,
@@ -618,6 +626,7 @@ class LinuxRepository(context: Context) {
                     status = DaemonStatus.UNKNOWN,
                     sessions = emptyList(),
                     keepAwake = false,
+                    keepScreenOn = false,
                 )
             }
             return
@@ -646,6 +655,13 @@ class LinuxRepository(context: Context) {
                 sessions = sessions,
                 tabs = mergedTabs,
                 keepAwake = status.getOrNull()?.keepAwake ?: current.keepAwake,
+                keepScreenOn = if (status.isSuccess && parsed.isRunning &&
+                    (status.getOrNull()?.keepAwake ?: current.keepAwake)
+                ) {
+                    current.keepScreenOn
+                } else {
+                    false
+                },
                 allowSudo = status.getOrNull()?.allowSudo ?: current.allowSudo,
                 sudoRestartRequired = status.getOrNull()?.let {
                     it.isRunning && it.allowSudo != it.activeAllowSudo
@@ -724,6 +740,7 @@ class LinuxRepository(context: Context) {
                 daemonUpgradeRequired = false,
                 status = DaemonStatus.UNKNOWN,
                 keepAwake = false,
+                keepScreenOn = false,
                 sessions = emptyList(),
                 kitInstall = null,
             )
@@ -797,13 +814,52 @@ class LinuxRepository(context: Context) {
             .distinct()
     }
 
-    suspend fun setKeepAwake(enabled: Boolean): Result<Boolean> {
+    suspend fun setKeepAwake(enabled: Boolean, keepScreenOn: Boolean = false): Result<Boolean> {
         val action = if (enabled) KeepAwakeAction.ON else KeepAwakeAction.OFF
         val result = withContext(Dispatchers.IO) { client().keepAwake(action) }
         result.getOrNull()?.let { value ->
-            stateFlow.update { current -> current.copy(keepAwake = value) }
+            stateFlow.update { current ->
+                current.copy(
+                    keepAwake = value,
+                    keepScreenOn = if (value) keepScreenOn else false,
+                )
+            }
         }
         return result
+    }
+
+    suspend fun setKeepAwakeMode(mode: KeepAwakeMode): Result<KeepAwakeMode> =
+        keepAwakeMutex.withLock { applyKeepAwakeMode(mode) }
+
+    suspend fun cycleKeepAwakeMode(): Result<KeepAwakeMode> = keepAwakeMutex.withLock {
+        val next = WakeLockPolicy.nextMode(WakeLockPolicy.mode(stateFlow.value))
+        applyKeepAwakeMode(next)
+    }
+
+    private suspend fun applyKeepAwakeMode(mode: KeepAwakeMode): Result<KeepAwakeMode> {
+        val wantAwake = mode != KeepAwakeMode.OFF
+        val wantScreen = mode == KeepAwakeMode.SCREEN
+        if (wantAwake && (!stateFlow.value.keepAwake || stateFlow.value.keepAwakeTrip != GuardTrip.NONE)) {
+            requestKeepAwakeRearm()
+        }
+        val result = setKeepAwake(wantAwake, keepScreenOn = wantScreen)
+        return result.map { value ->
+            val resolved = when {
+                !value -> KeepAwakeMode.OFF
+                wantScreen -> KeepAwakeMode.SCREEN
+                else -> KeepAwakeMode.CPU
+            }
+            if (value) {
+                stateFlow.update { current ->
+                    if (current.keepAwakeTrip == GuardTrip.NONE) {
+                        current
+                    } else {
+                        current.copy(keepAwakeTrip = GuardTrip.NONE, keepAwakeTripPercent = -1)
+                    }
+                }
+            }
+            resolved
+        }
     }
 
     suspend fun setAllowSudo(enabled: Boolean): Result<Boolean> {
@@ -1443,7 +1499,12 @@ class LinuxRepository(context: Context) {
     fun applyEvent(event: DaemonEvent) {
         when (event) {
             is DaemonEvent.KeepAwake ->
-                stateFlow.update { current -> current.copy(keepAwake = event.keepAwake) }
+                stateFlow.update { current ->
+                    current.copy(
+                        keepAwake = event.keepAwake,
+                        keepScreenOn = if (event.keepAwake) current.keepScreenOn else false,
+                    )
+                }
 
             is DaemonEvent.State ->
                 stateFlow.update { current ->
@@ -1459,6 +1520,7 @@ class LinuxRepository(context: Context) {
                     current.copy(
                         reachable = true,
                         status = nextStatus,
+                        keepScreenOn = if (nextStatus.isRunning) current.keepScreenOn else false,
                         kitInstall = nextInstall,
                     )
                 }

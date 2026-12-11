@@ -2,6 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 package dev.nonbiri.pockd.service
 
+enum class KeepAwakeMode {
+    OFF,
+    CPU,
+    SCREEN,
+}
+
 enum class KeepAwakeTimeout(val minutes: Int) {
     OFF(0),
     M30(30),
@@ -56,6 +62,21 @@ object WakeLockPolicy {
 
     fun desired(state: LinuxState): Boolean =
         state.keepAwake && state.paired && state.reachable && state.status.isRunning
+
+    fun mode(state: LinuxState): KeepAwakeMode = when {
+        !state.keepAwake || state.keepAwakeTrip != GuardTrip.NONE -> KeepAwakeMode.OFF
+        state.keepScreenOn -> KeepAwakeMode.SCREEN
+        else -> KeepAwakeMode.CPU
+    }
+
+    fun nextMode(current: KeepAwakeMode): KeepAwakeMode = when (current) {
+        KeepAwakeMode.OFF -> KeepAwakeMode.CPU
+        KeepAwakeMode.CPU -> KeepAwakeMode.SCREEN
+        KeepAwakeMode.SCREEN -> KeepAwakeMode.OFF
+    }
+
+    fun screenAwakeDesired(state: LinuxState): Boolean =
+        desired(state) && state.keepScreenOn && state.keepAwakeTrip == GuardTrip.NONE
 
     fun reading(level: Int, scale: Int, plugged: Int, status: Int): BatteryReading {
         if (level < 0 || scale <= 0) {

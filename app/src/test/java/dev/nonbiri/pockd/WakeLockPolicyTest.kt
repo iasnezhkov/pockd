@@ -11,6 +11,7 @@ import dev.nonbiri.pockd.service.BatteryFloor
 import dev.nonbiri.pockd.service.BatteryReading
 import dev.nonbiri.pockd.service.GuardState
 import dev.nonbiri.pockd.service.GuardTrip
+import dev.nonbiri.pockd.service.KeepAwakeMode
 import dev.nonbiri.pockd.service.KeepAwakeTimeout
 import dev.nonbiri.pockd.service.LinuxState
 import dev.nonbiri.pockd.service.WakeLockPolicy
@@ -513,6 +514,70 @@ class WakeLockPolicyTest {
         assertTrue(
             WakeLockPolicy.selfRearmable(
                 latched, BatteryReading(23, charging = true, known = true), BatteryFloor.P20,
+            ),
+        )
+    }
+
+    @Test
+    fun keepAwakeModeReflectsAwakeScreenAndGuardTrip() {
+        assertEquals(KeepAwakeMode.OFF, WakeLockPolicy.mode(state(keepAwake = false)))
+        assertEquals(
+            KeepAwakeMode.OFF,
+            WakeLockPolicy.mode(state(keepAwake = false).copy(keepScreenOn = true)),
+        )
+        assertEquals(KeepAwakeMode.CPU, WakeLockPolicy.mode(state(keepAwake = true)))
+        assertEquals(
+            KeepAwakeMode.SCREEN,
+            WakeLockPolicy.mode(state(keepAwake = true).copy(keepScreenOn = true)),
+        )
+        assertEquals(
+            KeepAwakeMode.OFF,
+            WakeLockPolicy.mode(
+                state(keepAwake = true).copy(
+                    keepScreenOn = true,
+                    keepAwakeTrip = GuardTrip.LOW_BATTERY,
+                ),
+            ),
+        )
+        assertEquals(
+            KeepAwakeMode.OFF,
+            WakeLockPolicy.mode(
+                state(keepAwake = true).copy(
+                    keepScreenOn = false,
+                    keepAwakeTrip = GuardTrip.TIMEOUT,
+                ),
+            ),
+        )
+    }
+
+    @Test
+    fun nextModeCyclesOffCpuScreenOff() {
+        assertEquals(KeepAwakeMode.CPU, WakeLockPolicy.nextMode(KeepAwakeMode.OFF))
+        assertEquals(KeepAwakeMode.SCREEN, WakeLockPolicy.nextMode(KeepAwakeMode.CPU))
+        assertEquals(KeepAwakeMode.OFF, WakeLockPolicy.nextMode(KeepAwakeMode.SCREEN))
+    }
+
+    @Test
+    fun screenAwakeRequiresRunningPairedAwakeAndNoGuardTrip() {
+        val screenState = state(keepAwake = true).copy(keepScreenOn = true)
+        assertTrue(WakeLockPolicy.screenAwakeDesired(screenState))
+        assertFalse(WakeLockPolicy.screenAwakeDesired(screenState.copy(keepScreenOn = false)))
+        assertFalse(WakeLockPolicy.screenAwakeDesired(screenState.copy(keepAwake = false)))
+        assertFalse(WakeLockPolicy.screenAwakeDesired(screenState.copy(paired = false)))
+        assertFalse(WakeLockPolicy.screenAwakeDesired(screenState.copy(reachable = false)))
+        assertFalse(
+            WakeLockPolicy.screenAwakeDesired(
+                screenState.copy(status = DaemonStatus.UNKNOWN.copy(state = DaemonStatus.STATE_STOPPED)),
+            ),
+        )
+        assertFalse(
+            WakeLockPolicy.screenAwakeDesired(
+                screenState.copy(keepAwakeTrip = GuardTrip.TIMEOUT),
+            ),
+        )
+        assertFalse(
+            WakeLockPolicy.screenAwakeDesired(
+                screenState.copy(keepAwakeTrip = GuardTrip.LOW_BATTERY),
             ),
         )
     }
