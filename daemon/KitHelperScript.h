@@ -7,9 +7,9 @@
 
 namespace pockd {
 
-inline constexpr int kKitHelperVersion = 4;
+inline constexpr int kKitHelperVersion = 5;
 inline constexpr const char* kKitHelperPath = "usr/local/bin/pockd-kit";
-inline constexpr const char* kKitHelperSha256 = "336669321ab8f6cc3f6ee3d77c09fcc702d1e8568ccf9fadfb347937d8da6636";
+inline constexpr const char* kKitHelperSha256 = "d79a4c934312b2aa2eb4edc4e5272e0749650c6cd8c4e914798a98055ab30260";
 
 inline constexpr const char* kKitHelperScript = R"POCKDKIT(#!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 pockd Contributors
@@ -21,13 +21,14 @@ import json
 import os
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
 import tarfile
 import time
 
-HELPER_VERSION = 4
+HELPER_VERSION = 5
 CATALOG_VERSION = 3
 PROBE_SCHEMA = 1
 
@@ -71,14 +72,37 @@ PINNED_NODE_TARBALL = "node-v%s-linux-arm64.tar.xz" % PINNED_NODE_VERSION
 PINNED_NODE_URL = "https://nodejs.org/dist/v%s/%s" % (PINNED_NODE_VERSION, PINNED_NODE_TARBALL)
 PINNED_NODE_SHA256 = "2c80687029b236cb3db838be270e061391b6cee0bf32ac9aa303a3f15c405152"
 
-CONFIRM_GRACE_SECONDS = 3
-DOWNLOAD_TIMEOUT_SECONDS = 180
+CONFIRM_GRACE_SECONDS = 1
+METADATA_TIMEOUT_SECONDS = 60
+DOWNLOAD_CONNECT_TIMEOUT_SECONDS = 30
+DOWNLOAD_SPEED_LIMIT_BYTES = 10240
+DOWNLOAD_SPEED_TIME_SECONDS = 60
+DOWNLOAD_TIMEOUT_SECONDS = 1800
 STEP_TIMEOUT_SECONDS = 1800
 DEEP_PROBE_TIMEOUT_SECONDS = 5
 MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_TARBALL_BYTES = 256 * 1024 * 1024
 MAX_VENDOR_TARBALL_BYTES = 384 * 1024 * 1024
 MAX_BINARY_BYTES = 512 * 1024 * 1024
+BRIDGE_SOCKET_DEFAULT = "/run/pockd/bridge.sock"
+BRIDGE_SOCKET_ENV = "POCKD_BRIDGE_SOCK"
+PROGRESS_TAG_PREFIX = "pockd-kit:progress:"
+PROGRESS_THROTTLE_SECONDS = 0.6
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+BIDI_CONTROL_CODES = {
+    0x061C,
+    0x200E,
+    0x200F,
+    0x202A,
+    0x202B,
+    0x202C,
+    0x202D,
+    0x202E,
+    0x2066,
+    0x2067,
+    0x2068,
+    0x2069,
+}
 
 PATH_BLOCK_BEGIN = "# >>> pockd path >>>"
 PATH_BLOCK_END = "# <<< pockd path <<<"
@@ -167,9 +191,13 @@ KITS = [
 VERIFIED_CORE_TOOLS = ["git", "rg", "tmux", "python3", "node", "npm", "curl", "jq"]
 
 SYSTEM_BINARY_DIRECTORIES = ["/usr/bin", "/bin"]
+_ACTIVE_PROGRESS = None
+_LAST_ERROR = ""
 
 
 def report(message):
+    global _LAST_ERROR
+    _LAST_ERROR = str(message)
     try:
         sys.stderr.write("pockd-kit: %s\n" % message)
         sys.stderr.flush()
@@ -183,6 +211,260 @@ def emit(message):
         sys.stdout.flush()
     except (BrokenPipeError, OSError):
         pass
+
+
+def format_size(num_bytes):
+    value = float(max(0, num_bytes))
+    if value >= 1024.0 * 1024.0 * 1024.0:
+        return "%.2f GB" % (value / (1024.0 * 1024.0 * 1024.0))
+    if value >= 1024.0 * 1024.0:
+        return "%.1f MB" % (value / (1024.0 * 1024.0))
+    if value >= 1024.0:
+        return "%.0f KB" % (value / 1024.0)
+    return "%d B" % int(value)
+
+
+def format_duration(seconds):
+    total = max(0, int(seconds))
+    minutes, secs = divmod(total, 60)
+    if minutes >= 60:
+        hours, minutes = divmod(minutes, 60)
+        return "%dh%02dm" % (hours, minutes)
+    if minutes > 0:
+        return "%02d:%02d" % (minutes, secs)
+    return "%ds" % secs
+
+
+def sanitize_bridge_text(value, max_bytes):
+    text = ANSI_ESCAPE_RE.sub("", str(value or ""))
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F or (0x80 <= code <= 0x9F) or code in BIDI_CONTROL_CODES:
+            out.append(" ")
+        else:
+            out.append(ch)
+    collapsed = " ".join("".join(out).split())
+    encoded = collapsed.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return collapsed
+    return encoded[:max_bytes].decode("utf-8", errors="ignore").rstrip()
+
+
+def send_bridge_notify(title, body, tag):
+    sock_path = os.environ.get(BRIDGE_SOCKET_ENV) or BRIDGE_SOCKET_DEFAULT
+    if not sock_path or not os.path.exists(sock_path):
+        return False
+    clean_title = sanitize_bridge_text(title, 120) or "pockd-kit"
+    clean_body = str(body or "")
+    if len(clean_body.encode("utf-8")) > 500:
+        clean_body = sanitize_bridge_text(clean_body, 500)
+    clean_tag = str(tag)[:64]
+    payload = (
+        json.dumps(
+            {"cmd": "notify", "title": clean_title, "body": clean_body, "tag": clean_tag},
+            separators=(",", ":"),
+        )
+        + "\n"
+    ).encode("utf-8")
+    conn = None
+    try:
+        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        conn.settimeout(0.25)
+        conn.connect(sock_path)
+        conn.sendall(payload)
+        try:
+            reply = conn.recv(256)
+            return b'"ok":true' in reply
+        except OSError:
+            return False
+    except OSError:
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+def parse_content_length(header_path):
+    if not header_path or not os.path.isfile(header_path):
+        return 0
+    try:
+        with open(header_path, "r", encoding="latin-1", errors="ignore") as handle:
+            text = handle.read(65536)
+    except OSError:
+        return 0
+    found = 0
+    for line in text.splitlines():
+        lowered = line.strip().lower()
+        if lowered.startswith("content-length:"):
+            value = lowered.split(":", 1)[1].strip()
+            if value.isdigit():
+                parsed = int(value)
+                if 0 < parsed <= MAX_BINARY_BYTES:
+                    found = parsed
+    return found
+
+
+class ProgressReporter:
+    def __init__(self, kit_id, title, total_steps):
+        self.kit_id = kit_id
+        self.title = title
+        self.total_steps = max(1, int(total_steps))
+        self.step = 0
+        self.phase = "init"
+        self.label = ""
+        self.detail = ""
+        self.expected_bytes = 0
+        self.downloaded_bytes = 0
+        self.speed_bps = 0
+        self.download_active = False
+        self.last_bridge_at = 0.0
+        self.last_bridge_pct = -2
+        self.bar_drawn = False
+        self.is_tty = bool(getattr(sys.stdout, "isatty", lambda: False)())
+
+    def _clear_bar(self):
+        if self.bar_drawn:
+            try:
+                if self.is_tty:
+                    sys.stdout.write("\r\033[K")
+                else:
+                    sys.stdout.write("\n")
+                sys.stdout.flush()
+            except (BrokenPipeError, OSError):
+                pass
+            self.bar_drawn = False
+
+    def clear_download_bar(self):
+        self._clear_bar()
+
+    def _publish(self, state, detail="", force=False):
+        now = time.monotonic()
+        pct = -1
+        if state == "done":
+            pct = 100
+        elif self.download_active and self.expected_bytes > 0:
+            pct = min(100, max(0, int((self.downloaded_bytes * 100) // self.expected_bytes)))
+        if not force and now - self.last_bridge_at < PROGRESS_THROTTLE_SECONDS:
+            return
+        self.last_bridge_at = now
+        self.last_bridge_pct = pct
+        clean_label = sanitize_bridge_text(self.label, 60)
+        clean_detail = sanitize_bridge_text(detail or self.detail, 120)
+        doc = {
+            "v": 1,
+            "s": self.step,
+            "n": self.total_steps,
+            "p": self.phase,
+            "l": clean_label,
+            "d": int(self.downloaded_bytes),
+            "t": int(self.expected_bytes),
+            "r": int(self.speed_bps),
+            "pct": pct,
+            "st": state,
+            "m": clean_detail,
+        }
+        body = json.dumps(doc, separators=(",", ":"), ensure_ascii=True)
+        while len(body.encode("utf-8")) > 480 and doc["m"]:
+            doc["m"] = doc["m"][: max(0, len(doc["m"]) - 20)]
+            body = json.dumps(doc, separators=(",", ":"), ensure_ascii=True)
+        if len(body.encode("utf-8")) > 480:
+            doc["l"] = doc["l"][:30]
+            body = json.dumps(doc, separators=(",", ":"), ensure_ascii=True)
+        send_bridge_notify(self.title, body, PROGRESS_TAG_PREFIX + self.kit_id)
+
+    def begin_step(self, step_num, phase, label, detail="", expected_bytes=0, download=False):
+        self._clear_bar()
+        self.step = max(1, min(self.total_steps, int(step_num)))
+        self.phase = phase
+        self.label = label
+        self.detail = detail
+        self.expected_bytes = max(0, int(expected_bytes or 0))
+        self.downloaded_bytes = 0
+        self.speed_bps = 0
+        self.download_active = bool(download)
+        suffix = (" (%s)" % detail) if detail else ""
+        if self.download_active and self.expected_bytes > 0 and not suffix:
+            suffix = " (%s)" % format_size(self.expected_bytes)
+        emit("  [%d/%d] %s%s" % (self.step, self.total_steps, self.label, suffix))
+        self._publish("running", detail=detail, force=True)
+
+    def update_download(self, downloaded, total, speed_bps):
+        self.downloaded_bytes = max(0, int(downloaded))
+        if total and total > 0:
+            self.expected_bytes = int(total)
+        self.speed_bps = max(0, int(speed_bps))
+        if self.expected_bytes > 0:
+            ratio = min(1.0, float(self.downloaded_bytes) / float(self.expected_bytes))
+            pct = int(ratio * 100)
+            filled = int(ratio * 20)
+            bar = "#" * filled + "-" * (20 - filled)
+            eta = ""
+            if self.speed_bps > 0 and self.expected_bytes > self.downloaded_bytes:
+                eta = "  ETA %s" % format_duration(
+                    (self.expected_bytes - self.downloaded_bytes) / float(self.speed_bps)
+                )
+            line = "        [%s] %3d%%  %s / %s  %s/s%s" % (
+                bar,
+                pct,
+                format_size(self.downloaded_bytes),
+                format_size(self.expected_bytes),
+                format_size(self.speed_bps),
+                eta,
+            )
+        else:
+            line = "        %s downloaded  %s/s" % (
+                format_size(self.downloaded_bytes),
+                format_size(self.speed_bps),
+            )
+        try:
+            if self.is_tty:
+                sys.stdout.write("\r\033[K" + line)
+                sys.stdout.flush()
+                self.bar_drawn = True
+        except (BrokenPipeError, OSError):
+            pass
+        self._publish("running", force=False)
+
+    def finish_step(self, summary=""):
+        was_download = self.download_active
+        final_bytes = self.downloaded_bytes
+        final_total = self.expected_bytes
+        self._clear_bar()
+        self.download_active = False
+        if was_download and final_bytes > 0:
+            size_text = format_size(final_total or final_bytes)
+            emit("        ok · %s" % (summary or size_text))
+        elif summary:
+            emit("        ok · %s" % summary)
+        self._publish("running", detail=summary or self.detail, force=True)
+
+    def finish(self, version):
+        self._clear_bar()
+        self.download_active = False
+        self.step = self.total_steps
+        self.phase = "done"
+        self.label = "Ready"
+        self._publish("done", detail="v%s" % version if version else "ready", force=True)
+
+    def fail(self, reason):
+        self._clear_bar()
+        self.download_active = False
+        self._publish("failed", detail=reason or "install failed", force=True)
+
+
+def active_progress():
+    return _ACTIVE_PROGRESS
+
+
+def detect_handoff_helper():
+    for candidate in binary_candidates("pockd-handoff", system=True):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return True
+    return False
 
 
 def home_directory():
@@ -488,6 +770,7 @@ def build_probe(deep):
         "free_bytes": free_bytes,
         "free_inodes": free_inodes,
         "sudo_usable": detect_sudo_usable(),
+        "handoff_helper": detect_handoff_helper(),
         "kits": [probe_kit(entry, deep) for entry in sorted(KITS, key=lambda item: item["id"])],
     }
     return document
@@ -507,10 +790,124 @@ def quote_argv(argv):
     return " ".join(out)
 
 
+def run_curl_monitored(argv, merged, progress):
+    destination = argv[-2]
+    header_path = None
+    for index, token in enumerate(argv):
+        if token == "--dump-header" and index + 1 < len(argv):
+            header_path = argv[index + 1]
+            break
+    stderr_path = destination + ".stderr"
+    stderr_handle = None
+    proc = None
+    try:
+        try:
+            stderr_handle = open(stderr_path, "wb")
+            proc = subprocess.Popen(
+                argv,
+                env=merged,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr_handle,
+            )
+        except OSError as error:
+            report("cannot run %s: %s" % (argv[0], error))
+            return False
+        finally:
+            if stderr_handle is not None:
+                try:
+                    stderr_handle.close()
+                except OSError:
+                    pass
+                stderr_handle = None
+        started = time.monotonic()
+        last_sample_time = started
+        last_sample_bytes = 0
+        smoothed_bps = 0.0
+        total_bytes = progress.expected_bytes
+        while True:
+            code = proc.poll()
+            try:
+                current_bytes = os.path.getsize(destination)
+            except OSError:
+                current_bytes = 0
+            if total_bytes <= 0 and header_path:
+                total_bytes = parse_content_length(header_path)
+            now = time.monotonic()
+            dt = now - last_sample_time
+            if dt >= 0.4:
+                instant_bps = max(0.0, float(current_bytes - last_sample_bytes) / dt)
+                if smoothed_bps <= 0.0:
+                    smoothed_bps = instant_bps
+                else:
+                    smoothed_bps = smoothed_bps * 0.65 + instant_bps * 0.35
+                last_sample_time = now
+                last_sample_bytes = current_bytes
+            if current_bytes > 0 or total_bytes > 0:
+                elapsed = max(0.2, now - started)
+                avg_bps = float(current_bytes) / elapsed
+                shown_bps = smoothed_bps if smoothed_bps > 0.0 else avg_bps
+                progress.update_download(current_bytes, total_bytes, int(shown_bps))
+            if code is not None:
+                break
+            if now - started >= STEP_TIMEOUT_SECONDS:
+                proc.kill()
+                proc.wait()
+                report("download timed out after %ds" % STEP_TIMEOUT_SECONDS)
+                return False
+            time.sleep(0.25)
+        stderr_text = ""
+        try:
+            with open(stderr_path, "rb") as err_in:
+                stderr_text = err_in.read(8192).decode("utf-8", errors="replace").strip()
+        except OSError:
+            stderr_text = ""
+        if proc.returncode != 0:
+            first_line = stderr_text.splitlines()[-1] if stderr_text else ""
+            if first_line:
+                report(first_line)
+            else:
+                report("download failed with exit %d: curl" % proc.returncode)
+            return False
+        try:
+            final_bytes = os.path.getsize(destination)
+        except OSError:
+            final_bytes = 0
+        if final_bytes > 0:
+            elapsed = max(0.1, time.monotonic() - started)
+            progress.update_download(
+                final_bytes, total_bytes or final_bytes, int(final_bytes / elapsed)
+            )
+        return True
+    except BaseException:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait()
+            except OSError:
+                pass
+        raise
+    finally:
+        try:
+            os.unlink(stderr_path)
+        except OSError:
+            pass
+
+
 def run_step(argv, environment, interactive=False):
-    emit("+ %s" % quote_argv(argv))
+    progress = active_progress()
     merged = dict(os.environ)
     merged.update(environment or {})
+    if (
+        progress is not None
+        and progress.download_active
+        and len(argv) >= 3
+        and argv[0] == "curl"
+        and argv[-3] == "--output"
+    ):
+        return run_curl_monitored(argv, merged, progress)
+    if progress is None:
+        emit("+ %s" % quote_argv(argv))
     try:
         completed = subprocess.run(
             argv,
@@ -565,7 +962,7 @@ def download_text(url, destination, headers=None, max_bytes=MAX_MANIFEST_BYTES):
     if not isinstance(url, str) or not url.startswith("https://"):
         report("refusing non-https url %s" % url)
         return None
-    if not run_step(curl_argv(url, destination, headers=headers), {}):
+    if not run_step(curl_argv(url, destination, headers=headers, metadata=True), {}):
         return None
     try:
         size = os.path.getsize(destination)
@@ -591,12 +988,28 @@ def download_verified(
     max_bytes=MAX_TARBALL_BYTES,
     expected_size=None,
     headers=None,
+    verify_step_num=None,
 ):
     if not isinstance(url, str) or not url.startswith("https://"):
         report("refusing non-https url %s" % url)
         return False
-    if not run_step(curl_argv(url, destination, headers=headers), {}):
+    header_file = destination + ".headers"
+    if not run_step(curl_argv(url, destination, headers=headers, dump_header=header_file), {}):
+        try:
+            os.unlink(header_file)
+        except OSError:
+            pass
         return False
+    try:
+        os.unlink(header_file)
+    except OSError:
+        pass
+    progress = active_progress()
+    if progress is not None:
+        if verify_step_num is not None:
+            progress.finish_step()
+        else:
+            progress.clear_download_bar()
     try:
         size = os.path.getsize(destination)
     except OSError as error:
@@ -608,11 +1021,16 @@ def download_verified(
     if expected_size is not None and size != expected_size:
         report("downloaded artifact size %d does not match expected %d bytes" % (size, expected_size))
         return False
+    if progress is not None and verify_step_num is not None:
+        progress.begin_step(verify_step_num, "verify", "Verifying %s checksum" % algorithm.upper())
     actual = hash_file(destination, algorithm)
-    emit("%s %s" % (algorithm, actual))
+    if progress is None:
+        emit("%s %s" % (algorithm, actual))
     if actual != expected_digest:
         report("checksum mismatch for %s (expected %s)" % (url, expected_digest))
         return False
+    if progress is not None and verify_step_num is not None:
+        progress.finish_step("%s %s..." % (algorithm, actual[:12]))
     return True
 
 
@@ -787,7 +1205,7 @@ def npm_environment(entry, libc):
     return environment
 
 
-def curl_argv(url, destination, headers=None):
+def curl_argv(url, destination, headers=None, metadata=False, dump_header=None):
     argv = [
         "curl",
         "--fail",
@@ -799,11 +1217,24 @@ def curl_argv(url, destination, headers=None):
         "--proto-redir",
         "=https",
         "--tlsv1.2",
-        "--max-time",
-        str(DOWNLOAD_TIMEOUT_SECONDS),
+        "--connect-timeout",
+        str(DOWNLOAD_CONNECT_TIMEOUT_SECONDS),
     ]
+    if metadata:
+        argv.extend(["--max-time", str(METADATA_TIMEOUT_SECONDS)])
+    else:
+        argv.extend([
+            "--speed-limit",
+            str(DOWNLOAD_SPEED_LIMIT_BYTES),
+            "--speed-time",
+            str(DOWNLOAD_SPEED_TIME_SECONDS),
+            "--max-time",
+            str(DOWNLOAD_TIMEOUT_SECONDS),
+        ])
     for header in headers or ():
         argv.extend(["--header", header])
+    if dump_header:
+        argv.extend(["--dump-header", dump_header])
     argv.extend(["--output", destination, url])
     return argv
 
@@ -1296,20 +1727,43 @@ def bootstrap_node22():
 
 
 def install_npm_home(entry, steps):
+    progress = active_progress()
     needs_node = any(step.get("bootstrap_node22") for step in steps)
-    if needs_node and not bootstrap_node22():
-        return None
+    step_num = 1
+    if needs_node:
+        if progress is not None:
+            progress.begin_step(
+                step_num,
+                "node",
+                "Installing Node.js %s" % PINNED_NODE_VERSION,
+                download=True,
+            )
+        if not bootstrap_node22():
+            return None
+        if progress is not None:
+            progress.finish_step("Node.js %s" % PINNED_NODE_VERSION)
+        step_num += 1
+    if progress is not None:
+        progress.begin_step(
+            step_num,
+            "install",
+            "Installing %s" % entry["title"],
+            detail="%s@%s" % (entry["package"], entry["version"]),
+        )
     for step in steps:
         if step.get("bootstrap_node22"):
             continue
         if not run_step(step["argv"], step["env"], interactive=step["sudo"]):
             return None
+    if progress is not None:
+        progress.finish_step()
     shutil.rmtree(os.path.join(home_directory(), ".cache", "npm"), ignore_errors=True)
     version = npm_package_version(entry["package"]) or entry["version"]
     return version
 
 
 def install_vendor_claude(entry, libc):
+    progress = active_progress()
     platform = "linux-arm64-musl" if libc == "musl" else "linux-arm64"
     root = staging_root(entry["id"])
     try:
@@ -1319,10 +1773,14 @@ def install_vendor_claude(entry, libc):
         return None
     attempt = fresh_directory(os.path.join(root, str(int(time.time()))))
     try:
+        if progress is not None:
+            progress.begin_step(1, "manifest", "Fetching release manifest")
         latest_raw = download_text(
             CLAUDE_RELEASES_BASE + "/latest",
             os.path.join(attempt, "latest"),
         )
+        if latest_raw is None:
+            return None
         version = parse_claude_version(latest_raw)
         if version is None:
             report("invalid Claude Code latest version response")
@@ -1340,6 +1798,16 @@ def install_vendor_claude(entry, libc):
         if meta is None:
             report("Claude Code manifest missing verified %s entry" % platform)
             return None
+        if progress is not None:
+            progress.finish_step("v%s (%s)" % (version, format_size(meta["size"])))
+            progress.begin_step(
+                2,
+                "download",
+                "Downloading %s" % entry["title"],
+                detail="v%s" % version,
+                expected_bytes=meta["size"],
+                download=True,
+            )
         binary_url = "%s/%s/%s/claude" % (CLAUDE_RELEASES_BASE, version, platform)
         staged_binary = os.path.join(attempt, "claude")
         if not download_verified(
@@ -1349,6 +1817,7 @@ def install_vendor_claude(entry, libc):
             algorithm="sha256",
             max_bytes=MAX_BINARY_BYTES,
             expected_size=meta["size"],
+            verify_step_num=3,
         ):
             return None
         try:
@@ -1356,14 +1825,19 @@ def install_vendor_claude(entry, libc):
         except OSError as error:
             report("cannot chmod staged Claude Code binary: %s" % error)
             return None
+        if progress is not None:
+            progress.begin_step(4, "install", "Installing binary and PATH")
         if not run_step([staged_binary, "install"], local_bin_environment()):
             return None
+        if progress is not None:
+            progress.finish_step("v%s" % version)
         return version, binary_url, meta["checksum"], "sha256"
     finally:
         shutil.rmtree(attempt, ignore_errors=True)
 
 
 def install_vendor_codex(entry):
+    progress = active_progress()
     root = staging_root(entry["id"])
     try:
         os.makedirs(root, exist_ok=True)
@@ -1372,6 +1846,8 @@ def install_vendor_codex(entry):
         return None
     attempt = fresh_directory(os.path.join(root, str(int(time.time()))))
     try:
+        if progress is not None:
+            progress.begin_step(1, "manifest", "Fetching release metadata")
         release_raw = download_text(
             CODEX_RELEASE_API,
             os.path.join(attempt, "release.json"),
@@ -1388,6 +1864,17 @@ def install_vendor_codex(entry):
         if meta is None:
             report("Codex CLI release metadata missing verified arm64 asset or sha256 digest")
             return None
+        if progress is not None:
+            size_hint = (" (%s)" % format_size(meta["size"])) if meta.get("size") else ""
+            progress.finish_step("v%s%s" % (meta["version"], size_hint))
+            progress.begin_step(
+                2,
+                "download",
+                "Downloading %s" % entry["title"],
+                detail="v%s" % meta["version"],
+                expected_bytes=meta.get("size") or 0,
+                download=True,
+            )
         archive = os.path.join(attempt, CODEX_ASSET_NAME)
         if not download_verified(
             meta["url"],
@@ -1396,8 +1883,11 @@ def install_vendor_codex(entry):
             algorithm="sha256",
             max_bytes=MAX_VENDOR_TARBALL_BYTES,
             expected_size=meta["size"],
+            verify_step_num=3,
         ):
             return None
+        if progress is not None:
+            progress.begin_step(4, "install", "Extracting and installing binary")
         unpacked = fresh_directory(os.path.join(attempt, "unpacked"))
         if not extract_tarball(archive, unpacked):
             return None
@@ -1414,12 +1904,15 @@ def install_vendor_codex(entry):
         target_bin = os.path.join(target_dir, entry["binary"])
         if not run_step(["install", "-m", "0755", located, target_bin], {}):
             return None
+        if progress is not None:
+            progress.finish_step("v%s" % meta["version"])
         return meta["version"], meta["url"], meta["sha256"], "sha256"
     finally:
         shutil.rmtree(attempt, ignore_errors=True)
 
 
 def install_vendor_agy(entry, libc):
+    progress = active_progress()
     platform = "linux_arm64_musl" if libc == "musl" else "linux_arm64"
     root = staging_root(entry["id"])
     try:
@@ -1429,6 +1922,8 @@ def install_vendor_agy(entry, libc):
         return None
     attempt = fresh_directory(os.path.join(root, str(int(time.time()))))
     try:
+        if progress is not None:
+            progress.begin_step(1, "manifest", "Fetching release manifest")
         manifest_url = "%s/%s.json" % (AGY_MANIFEST_BASE, platform)
         manifest_raw = download_text(manifest_url, os.path.join(attempt, "manifest.json"))
         if manifest_raw is None:
@@ -1442,6 +1937,15 @@ def install_vendor_agy(entry, libc):
         if meta is None:
             report("Antigravity CLI manifest missing verified url or sha512 for %s" % platform)
             return None
+        if progress is not None:
+            progress.finish_step("v%s" % meta["version"])
+            progress.begin_step(
+                2,
+                "download",
+                "Downloading %s" % entry["title"],
+                detail="v%s" % meta["version"],
+                download=True,
+            )
         archive = os.path.join(attempt, "artifact.tar.gz")
         if not download_verified(
             meta["url"],
@@ -1449,8 +1953,11 @@ def install_vendor_agy(entry, libc):
             archive,
             algorithm="sha512",
             max_bytes=MAX_VENDOR_TARBALL_BYTES,
+            verify_step_num=3,
         ):
             return None
+        if progress is not None:
+            progress.begin_step(4, "install", "Extracting and installing binary")
         unpacked = fresh_directory(os.path.join(attempt, "unpacked"))
         if not extract_tarball(archive, unpacked):
             return None
@@ -1472,6 +1979,8 @@ def install_vendor_agy(entry, libc):
                 "Antigravity CLI post-install setup returned non-zero; binary installed at %s"
                 % target_bin
             )
+        if progress is not None:
+            progress.finish_step("v%s" % meta["version"])
         return meta["version"], meta["url"], meta["sha512"], "sha512"
     finally:
         shutil.rmtree(attempt, ignore_errors=True)
@@ -1490,6 +1999,7 @@ def install_vendor_release(entry, libc):
 
 
 def install_native_tarball(entry, _steps):
+    progress = active_progress()
     root = staging_root(entry["id"])
     try:
         os.makedirs(root, exist_ok=True)
@@ -1498,9 +2008,20 @@ def install_native_tarball(entry, _steps):
         return None
     attempt = fresh_directory(os.path.join(root, str(int(time.time()))))
     try:
+        if progress is not None:
+            progress.begin_step(1, "download", "Downloading %s" % entry["title"], download=True)
         archive = os.path.join(attempt, "artifact.tar.gz")
-        if not download_pinned(entry["url"], entry["sha256"], archive):
+        if not download_verified(
+            entry["url"],
+            entry["sha256"],
+            archive,
+            algorithm="sha256",
+            max_bytes=MAX_TARBALL_BYTES,
+            verify_step_num=2,
+        ):
             return None
+        if progress is not None:
+            progress.begin_step(3, "install", "Extracting and installing binary")
         unpacked = fresh_directory(os.path.join(attempt, "unpacked"))
         if not extract_tarball(archive, unpacked):
             return None
@@ -1522,15 +2043,28 @@ def install_native_tarball(entry, _steps):
             ["install", "-m", "0755", located, os.path.join(target_dir, entry["binary"])], {}
         ):
             return None
+        if progress is not None:
+            progress.finish_step()
         return entry["version"]
     finally:
         shutil.rmtree(attempt, ignore_errors=True)
 
 
 def install_distro_packages(entry, steps):
-    for step in steps:
+    progress = active_progress()
+    for index, step in enumerate(steps, start=1):
+        if progress is not None:
+            argv = step["argv"]
+            label = "Installing distro packages"
+            if "update" in argv:
+                label = "Updating package index"
+            elif "clean" in argv:
+                label = "Cleaning package cache"
+            progress.begin_step(index, "packages", label)
         if not run_step(step["argv"], step["env"], interactive=step["sudo"]):
             return None
+        if progress is not None:
+            progress.finish_step()
     missing = [
         name for name in provided_binaries(entry) if resolve_provided_binary(name) is None
     ]
@@ -1541,6 +2075,16 @@ def install_distro_packages(entry, steps):
     if absent:
         report("base tools this kit does not install are absent: %s" % " ".join(absent))
     return entry["version"]
+
+
+def step_count_for(entry, steps):
+    if entry["method"] == METHOD_VENDOR_RELEASE:
+        return 4
+    if entry["method"] == METHOD_NATIVE_TARBALL:
+        return 3
+    if entry["method"] == METHOD_NPM_HOME:
+        return 2 if any(step.get("bootstrap_node22") for step in steps) else 1
+    return max(1, len(steps))
 
 
 def announce_done(entry, version):
@@ -1570,29 +2114,39 @@ def announce_done(entry, version):
         pass
 
 
-def announce_failed(entry):
+def announce_failed(entry, detail=""):
+    raw_reason = detail or _LAST_ERROR or ("open tab kit-%s to inspect the error" % entry["id"])
+    reason = sanitize_bridge_text(raw_reason, 240) or ("open tab kit-%s to inspect the error" % entry["id"])
+    title = sanitize_bridge_text("%s install failed" % entry["title"], 120)
+    tag = "pockd-kit:fail:%s" % entry["id"]
     argv = [
         "notify-android",
-        "%s install failed" % entry["title"],
-        "open tab kit-%s to inspect the error" % entry["id"],
+        "--quiet",
         "--tag",
-        "pockd-kit:fail:%s" % entry["id"],
+        tag,
+        "--body=" + reason,
+        "--",
+        title,
     ]
-    if shutil.which(argv[0]) is None:
-        return
-    try:
-        subprocess.run(
-            argv,
-            check=False,
-            timeout=DEEP_PROBE_TIMEOUT_SECONDS,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-        )
-    except (OSError, subprocess.SubprocessError):
-        pass
+    if shutil.which(argv[0]) is not None:
+        try:
+            result = subprocess.run(
+                argv,
+                check=False,
+                timeout=DEEP_PROBE_TIMEOUT_SECONDS,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+            )
+            if result.returncode == 0:
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
+    send_bridge_notify(title, reason, tag)
 
 
 def command_install(arguments):
+    global _ACTIVE_PROGRESS, _LAST_ERROR
+    _LAST_ERROR = ""
     entry = catalog_entry(arguments.kit)
     if entry is None:
         report("unknown kit %s" % arguments.kit)
@@ -1602,38 +2156,53 @@ def command_install(arguments):
     refusal = preflight(entry, distro, libc, probe)
     if refusal is not None:
         report(refusal)
+        announce_failed(entry, refusal)
         return EXIT_REFUSED
     steps = plan_for(entry, distro, libc, probe["node_major"])
     if not steps:
-        report("%s has no install plan for %s" % (entry["title"], distro or "this image"))
+        reason = "%s has no install plan for %s" % (entry["title"], distro or "this image")
+        report(reason)
+        announce_failed(entry, reason)
         return EXIT_REFUSED
 
-    emit("pockd-kit %s - install plan for %s" % (HELPER_VERSION, entry["title"]))
-    emit("user: %s (uid %d) - prefix: %s" % (os.environ.get("USER", "pockd"), os.getuid(),
-                                             local_prefix()))
-    emit("image: %s (%s) - free %d MB, %d inodes" % (distro or "unknown", libc,
-                                                     probe["free_bytes"] // (1024 * 1024),
-                                                     probe["free_inodes"]))
-    emit("")
-    for step in steps:
-        emit("  %s" % quote_argv(step["argv"]))
-    emit("")
     if not arguments.confirmed:
+        emit("pockd-kit %s - install plan for %s" % (HELPER_VERSION, entry["title"]))
+        emit("user: %s (uid %d) - prefix: %s" % (os.environ.get("USER", "pockd"), os.getuid(),
+                                                 local_prefix()))
+        emit("image: %s (%s) - free %d MB, %d inodes" % (distro or "unknown", libc,
+                                                         probe["free_bytes"] // (1024 * 1024),
+                                                         probe["free_inodes"]))
+        emit("")
+        for step in steps:
+            emit("  %s" % quote_argv(step["argv"]))
+        emit("")
         emit("Re-run with --confirmed to execute this plan.")
         return EXIT_OK
-    emit("Starting in %d seconds, press Ctrl+C to abort." % CONFIRM_GRACE_SECONDS)
+
+    emit("")
+    emit("pockd-kit · Installing %s" % entry["title"])
+    emit("  %s (%s) · %d MB free · Ctrl+C to cancel" % (
+        distro or "linux",
+        libc,
+        probe["free_bytes"] // (1024 * 1024),
+    ))
+    emit("")
     try:
         time.sleep(CONFIRM_GRACE_SECONDS)
     except KeyboardInterrupt:
         report("aborted before the first step")
+        announce_failed(entry, "cancelled")
         return EXIT_ABORTED
     if not confirm_sudo(steps):
         report("aborted at the sudo confirmation")
+        announce_failed(entry, "cancelled at sudo")
         return EXIT_ABORTED
 
     resolved_url = entry.get("url")
     resolved_digest = entry.get("sha256")
     digest_alg = "sha256"
+    progress = ProgressReporter(entry["id"], entry["title"], step_count_for(entry, steps))
+    _ACTIVE_PROGRESS = progress
     try:
         if entry["method"] == METHOD_NPM_HOME:
             version = install_npm_home(entry, steps)
@@ -1649,27 +2218,33 @@ def command_install(arguments):
             version = install_distro_packages(entry, steps)
     except KeyboardInterrupt:
         report("aborted by Ctrl+C")
+        progress.fail("cancelled")
+        announce_failed(entry, "cancelled")
         return EXIT_ABORTED
+    finally:
+        _ACTIVE_PROGRESS = None
     if version is None:
-        announce_failed(entry)
+        progress.fail(_LAST_ERROR or "install failed")
+        announce_failed(entry, _LAST_ERROR)
         return EXIT_FAILED
 
     if not write_receipt(entry, version, resolved_url, resolved_digest, digest_alg):
-        announce_failed(entry)
+        progress.fail(_LAST_ERROR or "failed to write receipt")
+        announce_failed(entry, _LAST_ERROR)
         return EXIT_FAILED
     extra_exports = entry.get("musl_env") if libc == "musl" and entry.get("musl_env") else None
-    for path in ensure_path_block(extra_exports):
-        emit("path block ready in %s" % path)
+    ensure_path_block(extra_exports)
     resolved = None
     for candidate in binary_candidates(entry["binary"], system=system_owned_candidates(entry)):
         if os.access(candidate, os.X_OK):
             resolved = candidate
             break
+    progress.finish(version)
     emit("")
-    emit("%s %s installed" % (entry["title"], version))
+    emit("%s %s ready" % (entry["title"], version))
     if resolved is not None:
-        emit("binary: %s" % resolved)
-    emit("run '%s' to start (run 'hash -r' first in older shells)" % entry["binary"])
+        emit("  binary: %s" % resolved)
+    emit("  run '%s' to start" % entry["binary"])
     announce_done(entry, version)
     return EXIT_OK
 
@@ -1725,7 +2300,7 @@ if __name__ == "__main__":
     raise SystemExit(main(sys.argv[1:]))
 )POCKDKIT";
 
-inline constexpr std::size_t kKitHelperScriptBytes = 58799;
+inline constexpr std::size_t kKitHelperScriptBytes = 79311;
 
 }
 

@@ -54,6 +54,7 @@
 #endif
 
 #include "DnsSync.h"
+#include "HandoffHelperBundle.h"
 #include "KitHelperScript.h"
 #include "MountPlan.h"
 #include "Protocol.h"
@@ -307,6 +308,8 @@ class ContainerRuntime {
   static constexpr const char* kKitHelperProgram = "/usr/local/bin/pockd-kit";
   static constexpr const char* kKitHelperDirectory = "usr/local/bin";
   static constexpr const char* kKitHelperFileName = "pockd-kit";
+  static constexpr const char* kHandoffHelperDirectory = "usr/local/bin";
+  static constexpr const char* kHandoffHelperFileName = "pockd-handoff";
 
   [[nodiscard]] static int parseKitHelperVersion(std::string_view script);
 
@@ -316,6 +319,10 @@ class ContainerRuntime {
   [[nodiscard]] int installedKitHelperVersion();
 
   [[nodiscard]] bool installKitHelper(std::string& error);
+
+  [[nodiscard]] bool handoffHelperMatches();
+
+  [[nodiscard]] bool installHandoffHelper(std::string& error);
 
   [[nodiscard]] bool runKitProbe(bool deep, std::string& output, std::string& error);
 

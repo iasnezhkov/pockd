@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package dev.nonbiri.pockd.service
 
+import dev.nonbiri.pockd.protocol.DaemonStatus
 import dev.nonbiri.pockd.protocol.HandoffBrief
 import dev.nonbiri.pockd.protocol.HandoffBundle
 import dev.nonbiri.pockd.protocol.HandoffBundlePreview
@@ -239,5 +240,55 @@ object HandoffReader {
     fun launchCommand(preview: HandoffPreviewState, id: String): String = when (preview.kind) {
         HandoffKind.BRIEF -> HandoffLaunch.commandFor(HandoffLaunch.COMMAND_RESUME, id)
         HandoffKind.BUNDLE -> HandoffLaunch.applyCommand(id, preview.selectedTarget, preview.agent)
+    }
+
+    fun shellFallbackCommand(preview: HandoffPreviewState, id: String): String = when (preview.kind) {
+        HandoffKind.BRIEF -> HandoffLaunch.resumeCommand(id, "shell")
+        HandoffKind.BUNDLE -> HandoffLaunch.applyCommand(id, preview.selectedTarget, "shell")
+    }
+}
+
+sealed interface HandoffEnvStatus {
+    data object ContainerStopped : HandoffEnvStatus
+    data object Checking : HandoffEnvStatus
+    data class ProbeFailed(val message: String) : HandoffEnvStatus
+    data object MissingHandoffHelper : HandoffEnvStatus
+    data class MissingAgentKit(val kit: Kit, val eligibility: KitEligibility) : HandoffEnvStatus
+    data class Ready(val agentVersion: String? = null) : HandoffEnvStatus
+}
+
+object HandoffReadiness {
+    fun evaluate(
+        status: DaemonStatus,
+        probe: KitProbe?,
+        kitsRefreshing: Boolean,
+        kitsMessage: String?,
+        agent: String,
+    ): HandoffEnvStatus {
+        if (!status.isRunning) {
+            return HandoffEnvStatus.ContainerStopped
+        }
+        if (probe == null) {
+            return if (kitsRefreshing) {
+                HandoffEnvStatus.Checking
+            } else if (!kitsMessage.isNullOrBlank()) {
+                HandoffEnvStatus.ProbeFailed(kitsMessage)
+            } else {
+                HandoffEnvStatus.Checking
+            }
+        }
+        if (!probe.handoffHelper) {
+            return HandoffEnvStatus.MissingHandoffHelper
+        }
+        val kitId = KitCatalog.kitIdForHandoffAgent(agent) ?: return HandoffEnvStatus.Ready(null)
+        val kit = KitCatalog.byId(kitId) ?: return HandoffEnvStatus.Ready(null)
+        return when (val kitStatus = KitRules.status(kit, probe)) {
+            is KitStatus.Installed -> HandoffEnvStatus.Ready(kitStatus.version)
+            is KitStatus.UpdateAvailable -> HandoffEnvStatus.Ready(kitStatus.installed)
+            KitStatus.NotInstalled, KitStatus.Unknown -> HandoffEnvStatus.MissingAgentKit(
+                kit = kit,
+                eligibility = KitRules.eligibility(kit, status, probe),
+            )
+        }
     }
 }

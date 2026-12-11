@@ -64,6 +64,7 @@ data class KitProbe(
     val freeInodes: Long,
     val sudoUsable: Boolean,
     val entries: List<KitEntry>,
+    val handoffHelper: Boolean = false,
 ) {
     val kitIds: Set<String> get() = entries.map { it.id }.toSet()
     val helperOutdated: Boolean get() = catalogVersion < KitCatalog.CATALOG_VERSION
@@ -77,6 +78,8 @@ object KitCatalog {
     const val PROBE_SCHEMA: Int = 1
     const val SESSION_PREFIX: String = "kit-"
     const val DONE_TAG_PREFIX: String = "pockd-kit:done:"
+    const val FAIL_TAG_PREFIX: String = "pockd-kit:fail:"
+    const val PROGRESS_TAG_PREFIX: String = "pockd-kit:progress:"
     const val GLOBAL_MIN_FREE_BYTES: Long = 512L * MB
     const val GLOBAL_MIN_FREE_INODES: Long = 20_000L
 
@@ -171,12 +174,54 @@ object KitCatalog {
         return "pockd-kit install ${kit.id} --confirmed\n"
     }
 
-    fun doneTagToId(tag: String?): String? {
+    fun doneTagToId(tag: String?): String? = tagToId(tag, DONE_TAG_PREFIX)
+
+    fun failTagToId(tag: String?): String? = tagToId(tag, FAIL_TAG_PREFIX)
+
+    fun progressTagToId(tag: String?): String? = tagToId(tag, PROGRESS_TAG_PREFIX)
+
+    fun isProgressTag(tag: String?): Boolean = tag != null && tag.startsWith(PROGRESS_TAG_PREFIX)
+
+    fun kitIdForHandoffAgent(agent: String): String? = when (agent) {
+        "claude" -> "claude-code"
+        "codex" -> "codex"
+        "agy" -> "agy"
+        else -> null
+    }
+
+    fun defaultStepsFor(kit: Kit, needsNode22: Boolean): List<String> = when (kit.method) {
+        KitMethod.VENDOR_RELEASE -> listOf(
+            "Fetch release manifest",
+            "Download archive",
+            "Verify checksum",
+            "Install binary & PATH",
+        )
+
+        KitMethod.NATIVE_TARBALL -> listOf(
+            "Download archive",
+            "Verify checksum",
+            "Extract & install binary",
+        )
+
+        KitMethod.NPM_HOME -> if (needsNode22) {
+            listOf("Install Node.js 22 LTS", "Install npm package")
+        } else {
+            listOf("Install npm package")
+        }
+
+        KitMethod.DISTRO_PACKAGES -> listOf(
+            "Update package index",
+            "Install build toolchain",
+            "Clean package cache",
+        )
+    }
+
+    private fun tagToId(tag: String?, prefix: String): String? {
         val raw = tag ?: return null
-        if (!raw.startsWith(DONE_TAG_PREFIX)) {
+        if (!raw.startsWith(prefix)) {
             return null
         }
-        val id = raw.removePrefix(DONE_TAG_PREFIX)
+        val id = raw.removePrefix(prefix)
         return if (byId(id) != null) id else null
     }
 }
@@ -349,6 +394,7 @@ object KitProbeParser {
                 freeInodes = json.optLong("free_inodes", -1L),
                 sudoUsable = json.optBoolean("sudo_usable", false),
                 entries = entries.sortedBy { it.id },
+                handoffHelper = json.optBoolean("handoff_helper", false),
             ),
         )
     }

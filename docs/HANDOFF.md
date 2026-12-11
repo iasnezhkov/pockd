@@ -19,7 +19,9 @@ Phone → Mac over Wi-Fi through the Android app is deliberately **not wired up.
 
 ## 2. Quick start
 
-On the laptop, install the standalone `pockd-handoff` CLI and the bundled desktop agent skill in one command (downloads `pockd-handoff.pyz` from [GitHub Releases](https://github.com/iasnezhkov/pockd/releases), verifies `SHA256SUMS`, installs to `~/.local/bin/pockd-handoff`, updates `PATH` if needed, and runs `install-skill --all`):
+### Desktop agent integration (macOS / Linux)
+
+Install the standalone `pockd-handoff` CLI and bundled agent skill in one command (downloads `pockd-handoff.pyz` from [GitHub Releases](https://github.com/iasnezhkov/pockd/releases), verifies `SHA256SUMS`, installs to `~/.local/bin/pockd-handoff`, updates `PATH` if needed, and runs `pockd-handoff install-skill --all`):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/iasnezhkov/pockd/main/install-handoff.sh | bash
@@ -27,7 +29,27 @@ curl -fsSL https://raw.githubusercontent.com/iasnezhkov/pockd/main/install-hando
 
 Pass `--tag v0.3.0`, `--dir <path>`, `--no-skill`, or `--dry-run` via `bash -s -- ...`, or build the single-file stdlib-only zipapp directly from a checkout (`python3 tools/build-handoff-pyz.py`).
 
-Pair the laptop once so Claude Code, Antigravity, Codex, or Gemini CLI briefs show a green *Verified sender* banner on the phone:
+`pockd-handoff install-skill --all` installs `SKILL.md` into every standard desktop agent location:
+
+| Agent / Ecosystem | Installed Skill Path | Flag |
+|---|---|---|
+| Cross-agent standard (OpenCode, Amp, Windsurf, Copilot, Goose, etc.) | `~/.agents/skills/pockd-handoff/SKILL.md` | `--agents` |
+| Claude Code | `~/.claude/skills/pockd-handoff/SKILL.md` | `--claude` |
+| Antigravity (CLI 2.0 / IDE) | `~/.gemini/config/skills/pockd-handoff/SKILL.md` | `--antigravity` |
+| Antigravity / Gemini CLI | `~/.gemini/skills/pockd-handoff/SKILL.md` | `--gemini` / `--antigravity` |
+| OpenAI Codex CLI | `~/.codex/skills/pockd-handoff/SKILL.md` | `--codex` |
+| Cursor | `~/.cursor/skills/pockd-handoff/SKILL.md` | `--cursor` |
+| Any other agent | Print markdown to stdout and add to your agent's prompt/skills folder | `--print` |
+
+Running `pockd-handoff install-skill` with no flags auto-detects and installs only into agent directories that already exist on your machine.
+
+Once installed, you do not need to memorize CLI flags — just ask your desktop agent:
+- *"Hand off this session to my phone"* (clean tree → runs `pockd-handoff brief --open`)
+- *"Send my uncommitted diff and Claude session to pockd"* (dirty tree → runs `pockd-handoff send --diff --session latest --open`)
+
+### Pair your laptop once (optional, recommended)
+
+Pair the laptop once so briefs from Claude Code, Antigravity, Codex, Cursor, or any other agent show a green *Verified sender* banner on the phone:
 
 ```console
 $ pockd-handoff pair --label "$(hostname -s)" --open
@@ -148,7 +170,7 @@ pockd-handoff apply         <id> [--repo-dir PATH] [--project-dir SLUG] [--agent
 pockd-handoff resume        <id> [--agent NAME] [--prompt-mode file|argv] [--resume-session UUID]
 pockd-handoff show          <id> | --last
 pockd-handoff pair          [--show] [--reset] [--label NAME] [--png OUT] [--open]
-pockd-handoff install-skill [--all] [--claude] [--antigravity] [--gemini] [--codex] [--print]
+pockd-handoff install-skill [--all] [--agents] [--claude] [--antigravity] [--gemini] [--codex] [--cursor] [--print]
 pockd-handoff gc
 ```
 

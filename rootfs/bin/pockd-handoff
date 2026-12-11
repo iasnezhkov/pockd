@@ -683,6 +683,11 @@ def launch(agent, brief_path, prompt_mode, prompt_text, resume_session, cwd_hint
            exact_target=None):
     target = exact_target if (exact_target and os.path.isdir(exact_target)) else \
         handoff.resolve_target_directory(cwd_hint)
+    local_bin = os.path.join(os.path.expanduser("~"), ".local", "bin")
+    if os.path.isdir(local_bin):
+        path_parts = [p for p in (os.environ.get("PATH") or "").split(os.pathsep) if p]
+        if local_bin not in path_parts:
+            os.environ["PATH"] = os.pathsep.join([local_bin] + path_parts)
     try:
         binary, argv = handoff.build_launch_argv(agent, brief_path, prompt_mode, prompt_text,
                                                  resume_session)
@@ -851,9 +856,12 @@ def command_push(args):
 
 SKILL_REL_PATH = os.path.join("skills", "pockd-handoff", "SKILL.md")
 SKILL_DESTINATIONS = (
-    ("claude", (".claude", "skills", "pockd-handoff", "SKILL.md")),
-    ("antigravity", (".gemini", "skills", "pockd-handoff", "SKILL.md")),
-    ("codex", (".codex", "skills", "pockd-handoff", "SKILL.md")),
+    ("agents", (".agents",), (".agents", "skills", "pockd-handoff", "SKILL.md")),
+    ("claude", (".claude",), (".claude", "skills", "pockd-handoff", "SKILL.md")),
+    ("antigravity", (".gemini", "config"), (".gemini", "config", "skills", "pockd-handoff", "SKILL.md")),
+    ("gemini", (".gemini",), (".gemini", "skills", "pockd-handoff", "SKILL.md")),
+    ("codex", (".codex",), (".codex", "skills", "pockd-handoff", "SKILL.md")),
+    ("cursor", (".cursor",), (".cursor", "skills", "pockd-handoff", "SKILL.md")),
 )
 
 
@@ -878,19 +886,30 @@ def command_install_skill(args):
         return handoff.EXIT_OK
     home = os.path.expanduser("~")
     explicit = set()
+    if args.agents:
+        explicit.add("agents")
     if args.claude:
         explicit.add("claude")
-    if args.antigravity or args.gemini:
+    if args.antigravity:
         explicit.add("antigravity")
+        explicit.add("gemini")
+    if args.gemini:
+        explicit.add("gemini")
     if args.codex:
         explicit.add("codex")
+    if args.cursor:
+        explicit.add("cursor")
     targets = []
-    for name, parts in SKILL_DESTINATIONS:
-        root_dir = os.path.join(home, parts[0])
-        if args.all or name in explicit or (not explicit and os.path.isdir(root_dir)):
-            targets.append((name, os.path.join(home, *parts)))
+    for name, probe_parts, dest_parts in SKILL_DESTINATIONS:
+        probe_dir = os.path.join(home, *probe_parts)
+        if args.all or name in explicit or (not explicit and os.path.isdir(probe_dir)):
+            targets.append((name, os.path.join(home, *dest_parts)))
     if not targets:
-        targets = [("claude", os.path.join(home, *SKILL_DESTINATIONS[0][1]))]
+        targets = [
+            (name, os.path.join(home, *dest_parts))
+            for name, _, dest_parts in SKILL_DESTINATIONS
+            if name in ("agents", "claude")
+        ]
     for name, dest in targets:
         os.makedirs(os.path.dirname(dest), mode=0o755, exist_ok=True)
         with open(dest, "w", encoding="utf-8") as handle:
@@ -1035,10 +1054,12 @@ def build_parser():
 
     skill = commands.add_parser("install-skill", help="install the pockd-handoff skill for desktop AI agents")
     skill.add_argument("--all", action="store_true")
+    skill.add_argument("--agents", action="store_true")
     skill.add_argument("--claude", action="store_true")
     skill.add_argument("--antigravity", action="store_true")
     skill.add_argument("--gemini", action="store_true")
     skill.add_argument("--codex", action="store_true")
+    skill.add_argument("--cursor", action="store_true")
     skill.add_argument("--print", dest="print_only", action="store_true")
     skill.set_defaults(handler=command_install_skill)
 

@@ -241,7 +241,9 @@ class LinuxViewModel(private val repository: LinuxRepository) : ViewModel() {
         viewModelScope.launch {
             repository.applyHandoff().fold(
                 onSuccess = { session ->
-                    repository.publishFeedback(Feedback.HANDOFF_LAUNCHED, session)
+                    if (session.isNotEmpty()) {
+                        repository.publishFeedback(Feedback.HANDOFF_LAUNCHED, session)
+                    }
                 },
                 onFailure = { error ->
                     repository.publishFeedback(Feedback.FAILED, error.message)
@@ -314,16 +316,33 @@ class LinuxViewModel(private val repository: LinuxRepository) : ViewModel() {
         val outcome = repository.launchKit(id)
         if (outcome == null) {
             repository.publishFeedback(Feedback.FAILED, id)
-            return
         }
-        repository.publishFeedback(
-            when (outcome.kind) {
-                KitLaunchKind.STARTED -> Feedback.KIT_LAUNCHED
-                KitLaunchKind.RESTARTED -> Feedback.KIT_RELAUNCHED
-                KitLaunchKind.ATTACHED -> Feedback.KIT_ATTACHED
-            },
-            outcome.session,
-        )
+    }
+
+    fun minimizeKitInstallToTerminal() {
+        repository.minimizeKitInstallToTerminal()
+    }
+
+    fun restoreKitInstallDialog() {
+        repository.restoreKitInstallDialog()
+    }
+
+    fun dismissKitInstall() {
+        repository.dismissKitInstall()
+    }
+
+    fun cancelKitInstall() {
+        repository.cancelKitInstall()
+    }
+
+    fun retryKitInstall() {
+        repository.retryKitInstall()
+    }
+
+    fun fallbackPendingHandoffToShell() {
+        repository.fallbackPendingHandoffToShell().onFailure { error ->
+            repository.publishFeedback(Feedback.FAILED, error.message)
+        }
     }
 
     fun createQuickTab() {

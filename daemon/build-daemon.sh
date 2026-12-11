@@ -182,6 +182,9 @@ mkdir -p "$BUILD_DIR"
 log "regenerating KitHelperScript.h from rootfs/bin/pockd-kit"
 python3 "$SCRIPT_DIR/tools/embed-kit-helper.py" || fail "daemon/tools/embed-kit-helper.py"
 
+log "regenerating HandoffHelperBundle.h from pockd-handoff sources"
+python3 "$SCRIPT_DIR/tools/embed-handoff-helper.py" || fail "daemon/tools/embed-handoff-helper.py"
+
 if [ "$HOST_ONLY" -eq 0 ]; then
   log "compiling sanitized test binary"
   "$HOST_CXX" "${COMMON_FLAGS[@]}" "${SANITIZER_FLAGS[@]}" -DPOCKD_ALLOW_TEST_PUBKEY \

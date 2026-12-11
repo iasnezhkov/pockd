@@ -96,6 +96,24 @@ daemon test, shell/pipe/Node WebUSB tests, and repository hygiene checks.
 
 </details>
 
+### Desktop agent integration (QR session handoff)
+
+Install the standalone `pockd-handoff` CLI and bundled agent skill on macOS or Linux in one command (verifies `SHA256SUMS` from GitHub Releases, installs `~/.local/bin/pockd-handoff`, updates `PATH`, and installs `SKILL.md` for your desktop agents):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/iasnezhkov/pockd/main/install-handoff.sh | bash
+```
+
+Pair your laptop once so briefs show a green **Verified sender** banner on the phone:
+
+```bash
+pockd-handoff pair --label "$(hostname -s)" --open
+```
+
+The bundled skill is installed for **Claude Code** (`~/.claude/skills/`), **Antigravity / Gemini CLI** (`~/.gemini/config/skills/` and `~/.gemini/skills/`), **Codex CLI** (`~/.codex/skills/`), **Cursor** (`~/.cursor/skills/`), and the cross-agent standard directory (`~/.agents/skills/` for OpenCode, Amp, Windsurf, Copilot, Goose, and other Agent Skills clients). For any custom agent, run `pockd-handoff install-skill --print`.
+
+Once installed, just ask your laptop agent *"Hand off this session to my phone"* (or run `pockd-handoff brief --open` / `pockd-handoff send --diff --session latest --open`) and scan the QR from the pockd top bar. See [docs/HANDOFF.md](docs/HANDOFF.md) for the full wire format and CLI reference.
+
 ## How it works
 
 ```text

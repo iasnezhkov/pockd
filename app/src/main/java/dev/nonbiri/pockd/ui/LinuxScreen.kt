@@ -139,6 +139,7 @@ import dev.nonbiri.pockd.service.DaemonMode
 import dev.nonbiri.pockd.service.Feedback
 import dev.nonbiri.pockd.service.GuardTrip
 import dev.nonbiri.pockd.service.HandoffNotice
+import dev.nonbiri.pockd.service.HandoffReadiness
 import dev.nonbiri.pockd.service.KeepAwakeLabels
 import dev.nonbiri.pockd.service.KeepAwakeTimeout
 import dev.nonbiri.pockd.service.LinuxState
@@ -397,12 +398,15 @@ fun LinuxScreen(viewModel: LinuxViewModel) {
         state.handoff.preview,
         state.handoff.qr,
         state.handoff.pairing,
+        state.kitInstall?.minimized,
+        state.kitInstall != null,
     ) {
         if (!controlsOpen && !kitsOpen && !sessionDialogOpen && !contextDialogOpen &&
             !resizeDialogOpen && !usbDialogOpen && !sendersDialogOpen && !terminalMenuOpen &&
             !state.handoff.scanOpen && !state.handoff.pasteOpen &&
             state.handoff.preview == null && state.handoff.qr == null &&
-            state.handoff.pairing == null
+            state.handoff.pairing == null &&
+            state.kitInstall?.minimized != false
         ) {
             focusTicket += 1
         }
@@ -439,6 +443,12 @@ fun LinuxScreen(viewModel: LinuxViewModel) {
                 onOpenControls = { openControls(false) },
             )
             HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
+            state.kitInstall?.takeIf { it.minimized }?.let { minimizedInstall ->
+                KitInstallMiniBar(
+                    install = minimizedInstall,
+                    onRestore = viewModel::restoreKitInstallDialog,
+                )
+            }
             Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
                 TerminalPane(
                     state = state,
@@ -672,19 +682,65 @@ fun LinuxScreen(viewModel: LinuxViewModel) {
         )
     }
 
+    LaunchedEffect(state.handoff.preview != null, state.status.isRunning) {
+        if (state.handoff.preview != null &&
+            state.status.isRunning &&
+            state.kits == null &&
+            !state.kitsRefreshing &&
+            state.kitsMessage == null
+        ) {
+            viewModel.refreshKits()
+        }
+    }
+
     state.handoff.preview?.let { preview ->
+        val envStatus = HandoffReadiness.evaluate(
+            status = state.status,
+            probe = state.kits,
+            kitsRefreshing = state.kitsRefreshing,
+            kitsMessage = state.kitsMessage,
+            agent = preview.agent,
+        )
         HandoffPreviewDialog(
             preview = preview,
             stage = state.handoff.stage,
+            envStatus = envStatus,
+            probe = state.kits,
             errorMessage = state.handoff.message,
             onDismiss = viewModel::dismissHandoffPreview,
             onReview = viewModel::markHandoffReviewed,
             onSelectTarget = viewModel::selectHandoffTarget,
             onSelectAgent = viewModel::selectHandoffAgent,
             onFetch = viewModel::fetchHandoffBundle,
+            onOpenUpdates = {
+                viewModel.dismissHandoffPreview()
+                selectedTab = ControlsTab.SYSTEM
+                controlsOpen = true
+            },
+            onRetryProbe = viewModel::refreshKits,
             onApply = {
                 controlsOpen = false
                 viewModel.applyHandoff()
+            },
+        )
+    }
+
+    state.kitInstall?.takeIf { !it.minimized }?.let { install ->
+        KitInstallDialog(
+            install = install,
+            onMinimizeToTerminal = {
+                viewModel.minimizeKitInstallToTerminal()
+                focusTicket += 1
+            },
+            onCancel = viewModel::cancelKitInstall,
+            onRetry = viewModel::retryKitInstall,
+            onFallbackToShell = {
+                viewModel.fallbackPendingHandoffToShell()
+                focusTicket += 1
+            },
+            onDismiss = {
+                viewModel.dismissKitInstall()
+                focusTicket += 1
             },
         )
     }

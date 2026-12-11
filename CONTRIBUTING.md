@@ -33,7 +33,7 @@ Thanks for taking the time to contribute to pockd.
 - `main` always stays at the last verified stable release. Never push release-candidate commits directly to `main`.
 - Develop features and fixes on `feat/*`, `fix/*`, or a short-lived `release/X.Y.Z` branch.
 - Before pushing `release/X.Y.Z` or cutting a `vX.Y.Z-rcN` pre-release tag, squash intermediate WIP/review/polish commits into clean, self-contained commits (without internal task tracker IDs or review-churn messages).
-- Tag and verify `vX.Y.Z-rcN` pre-releases from `release/X.Y.Z`.
+- Tag and verify `vX.Y.Z-rcN` pre-releases from `release/X.Y.Z` (RC tags publish directly as GitHub Pre-releases for opt-in testing; final `vX.Y.Z` tags create a Draft Release until verified).
 - Once verified on hardware, open a pull request from `release/X.Y.Z` to `main` with green CI, squash-merge into `main`, cut the final `vX.Y.Z` tag on `main`, and delete the release branch.
 
 ## Reporting Security Issues

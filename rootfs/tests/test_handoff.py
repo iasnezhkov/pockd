@@ -2171,14 +2171,30 @@ class PackagingTests(unittest.TestCase):
             self.assertEqual(imported.returncode, 0, imported.stderr.decode("utf-8", "replace"))
             self.assertIn(b"brief written to", imported.stdout)
             os.makedirs(os.path.join(home, ".claude"), exist_ok=True)
-            os.makedirs(os.path.join(home, ".gemini"), exist_ok=True)
+            os.makedirs(os.path.join(home, ".gemini", "config"), exist_ok=True)
             installed = subprocess.run(
                 [sys.executable, CLI_PATH, "install-skill"],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, check=False,
             )
             self.assertEqual(installed.returncode, 0, installed.stderr.decode("utf-8", "replace"))
             self.assertTrue(os.path.isfile(os.path.join(home, ".claude", "skills", "pockd-handoff", "SKILL.md")))
+            self.assertTrue(os.path.isfile(os.path.join(home, ".gemini", "config", "skills", "pockd-handoff", "SKILL.md")))
             self.assertTrue(os.path.isfile(os.path.join(home, ".gemini", "skills", "pockd-handoff", "SKILL.md")))
+            self.assertFalse(os.path.isfile(os.path.join(home, ".agents", "skills", "pockd-handoff", "SKILL.md")))
+            installed_all = subprocess.run(
+                [sys.executable, CLI_PATH, "install-skill", "--all"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, check=False,
+            )
+            self.assertEqual(installed_all.returncode, 0, installed_all.stderr.decode("utf-8", "replace"))
+            for rel in (
+                (".agents", "skills", "pockd-handoff", "SKILL.md"),
+                (".claude", "skills", "pockd-handoff", "SKILL.md"),
+                (".gemini", "config", "skills", "pockd-handoff", "SKILL.md"),
+                (".gemini", "skills", "pockd-handoff", "SKILL.md"),
+                (".codex", "skills", "pockd-handoff", "SKILL.md"),
+                (".cursor", "skills", "pockd-handoff", "SKILL.md"),
+            ):
+                self.assertTrue(os.path.isfile(os.path.join(home, *rel)), rel)
 
     def test_the_tools_entry_point_loads_the_container_cli(self):
         with tempfile.TemporaryDirectory() as home:

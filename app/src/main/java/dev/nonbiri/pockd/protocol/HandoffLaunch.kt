@@ -47,6 +47,16 @@ object HandoffLaunch {
         return "pockd-handoff $command $id\n"
     }
 
+    fun resumeCommand(id: String, agent: String): String {
+        if (!isValidId(id)) {
+            throw HandoffLaunchException("handoff id must be exactly 16 lower-case hex characters")
+        }
+        if (agent !in HandoffSchema.AGENTS) {
+            throw HandoffLaunchException("unknown handoff agent $agent")
+        }
+        return "pockd-handoff $COMMAND_RESUME $id --agent $agent\n"
+    }
+
     fun isSafeRelativeTarget(relativeTarget: String): Boolean {
         if (relativeTarget.isEmpty()) {
             return true

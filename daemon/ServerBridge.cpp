@@ -413,6 +413,9 @@ bool Daemon::allowBridgeRequest(const BridgeRequest& request) {
     case BridgeCommand::kOpenUrl:
       return openUrlBucket_.tryConsume(nowMs);
     case BridgeCommand::kNotify:
+      if (request.hasTag && request.tag.rfind("pockd-kit:progress:", 0) == 0) {
+        return kitProgressBucket_.tryConsume(nowMs);
+      }
       return notifyBucket_.tryConsume(nowMs);
     case BridgeCommand::kAsk:
       return askBucket_.tryConsume(nowMs);

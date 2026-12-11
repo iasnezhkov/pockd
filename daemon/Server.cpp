@@ -1510,7 +1510,13 @@ bool Daemon::handleHandoffWrite(int fd, LineReader& reader, const std::string& a
   bool written = false;
   {
     std::lock_guard<std::mutex> guard(runtimeMutex_);
-    written = runtime_.writeHandoffFile(request.fileName, body, error);
+    const bool stillReady = !config_.runtime.contextHomePath.empty() ||
+                            (!config_.runtime.hostPtyMode && runtime_.running());
+    if (!stillReady) {
+      error = "container is not running";
+    } else {
+      written = runtime_.writeHandoffFile(request.fileName, body, error);
+    }
   }
   if (!written) {
     if (!writeAllFd(fd, "ERR " + sanitizeMessage(error) + "\n")) {

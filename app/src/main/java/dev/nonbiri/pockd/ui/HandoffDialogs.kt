@@ -35,11 +35,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -79,11 +82,15 @@ import dev.nonbiri.pockd.protocol.HandoffKind
 import dev.nonbiri.pockd.protocol.HandoffPairedSender
 import dev.nonbiri.pockd.protocol.HandoffPointerCodec
 import dev.nonbiri.pockd.protocol.HandoffSchema
+import dev.nonbiri.pockd.service.HandoffEnvStatus
 import dev.nonbiri.pockd.service.HandoffPairingOffer
 import dev.nonbiri.pockd.service.HandoffPreviewState
 import dev.nonbiri.pockd.service.HandoffQrRequest
 import dev.nonbiri.pockd.service.HandoffStage
 import dev.nonbiri.pockd.service.HandoffTargets
+import dev.nonbiri.pockd.service.KitEligibility
+import dev.nonbiri.pockd.service.KitProbe
+import dev.nonbiri.pockd.service.KitRules
 import java.util.concurrent.Executors
 import kotlin.math.floor
 import kotlinx.coroutines.delay
@@ -403,12 +410,16 @@ fun HandoffPasteDialog(
 fun HandoffPreviewDialog(
     preview: HandoffPreviewState,
     stage: HandoffStage = HandoffStage.IDLE,
+    envStatus: HandoffEnvStatus = HandoffEnvStatus.Ready(),
+    probe: KitProbe? = null,
     errorMessage: String? = null,
     onDismiss: () -> Unit,
     onReview: () -> Unit,
     onSelectTarget: (String) -> Unit,
     onSelectAgent: (String) -> Unit,
     onFetch: () -> Unit,
+    onOpenUpdates: () -> Unit = {},
+    onRetryProbe: () -> Unit = {},
     onApply: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -453,6 +464,42 @@ fun HandoffPreviewDialog(
                     onClick = onReview,
                 )
 
+                envStatus is HandoffEnvStatus.ProbeFailed -> PockdDialogAction(
+                    text = stringResource(R.string.action_retry),
+                    enabled = !busy,
+                    onClick = onRetryProbe,
+                )
+
+                envStatus is HandoffEnvStatus.MissingHandoffHelper -> PockdDialogAction(
+                    text = stringResource(R.string.action_handoff_open_updates),
+                    enabled = !busy,
+                    onClick = onOpenUpdates,
+                )
+
+                envStatus is HandoffEnvStatus.MissingAgentKit -> PockdDialogAction(
+                    text = stringResource(
+                        if (busy) {
+                            R.string.action_handoff_applying
+                        } else {
+                            R.string.action_handoff_install_and_apply
+                        },
+                    ),
+                    enabled = !busy && envStatus.eligibility is KitEligibility.Ok,
+                    onClick = onApply,
+                )
+
+                envStatus is HandoffEnvStatus.ContainerStopped -> PockdDialogAction(
+                    text = stringResource(
+                        if (busy) {
+                            R.string.action_handoff_applying
+                        } else {
+                            R.string.action_handoff_start_and_apply
+                        },
+                    ),
+                    enabled = !busy,
+                    onClick = onApply,
+                )
+
                 else -> PockdDialogAction(
                     text = stringResource(
                         if (busy) {
@@ -461,7 +508,7 @@ fun HandoffPreviewDialog(
                             R.string.action_handoff_apply_short
                         },
                     ),
-                    enabled = !busy,
+                    enabled = !busy && envStatus !is HandoffEnvStatus.Checking,
                     onClick = onApply,
                 )
             }
@@ -662,6 +709,14 @@ fun HandoffPreviewDialog(
                         )
                     }
                 }
+                HandoffEnvBanner(
+                    envStatus = envStatus,
+                    probe = probe,
+                    selectedAgent = preview.agent,
+                    enabled = !busy,
+                    onSwitchToShell = { onSelectAgent("shell") },
+                    onRetryProbe = onRetryProbe,
+                )
             }
             Text(
                 text = if (preview.reviewed && !needsFetch) {
@@ -675,6 +730,200 @@ fun HandoffPreviewDialog(
                 style = MaterialTheme.typography.bodySmall,
                 color = if (preview.reviewed && !needsFetch) colors.primary else colors.onSurfaceVariant,
             )
+        }
+    }
+}
+
+@Composable
+private fun HandoffEnvBanner(
+    envStatus: HandoffEnvStatus,
+    probe: KitProbe?,
+    selectedAgent: String,
+    enabled: Boolean,
+    onSwitchToShell: () -> Unit,
+    onRetryProbe: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    when (envStatus) {
+        HandoffEnvStatus.Checking -> Row(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(12.dp),
+                strokeWidth = 1.8.dp,
+                color = colors.primary,
+                trackColor = colors.outlineVariant,
+            )
+            Text(
+                text = stringResource(R.string.handoff_env_checking),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant,
+            )
+        }
+
+        is HandoffEnvStatus.Ready -> Row(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = colors.primary,
+                modifier = Modifier.size(6.dp),
+            ) {}
+            Text(
+                text = if (!envStatus.agentVersion.isNullOrBlank()) {
+                    stringResource(R.string.handoff_env_ready_ver, selectedAgent, envStatus.agentVersion)
+                } else {
+                    stringResource(R.string.handoff_env_ready, selectedAgent)
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant,
+            )
+        }
+
+        HandoffEnvStatus.ContainerStopped -> Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = colors.surfaceContainer,
+            border = BorderStroke(1.dp, colors.outlineVariant),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.handoff_env_stopped),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.onSurface,
+                )
+                Text(
+                    text = stringResource(R.string.handoff_env_stopped_detail),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant,
+                )
+            }
+        }
+
+        is HandoffEnvStatus.ProbeFailed -> Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = colors.errorContainer,
+            contentColor = colors.onErrorContainer,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.handoff_env_probe_failed),
+                    style = MaterialTheme.typography.labelMedium,
+                )
+                Text(
+                    text = HandoffSchema.sanitizeForDisplay(envStatus.message),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                TextButton(
+                    onClick = onRetryProbe,
+                    enabled = enabled,
+                    contentPadding = PaddingValues(horizontal = 0.dp, vertical = 2.dp),
+                    modifier = Modifier.height(28.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.action_retry),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.onErrorContainer,
+                    )
+                }
+            }
+        }
+
+        HandoffEnvStatus.MissingHandoffHelper -> Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = colors.errorContainer,
+            contentColor = colors.onErrorContainer,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.handoff_env_missing_helper),
+                    style = MaterialTheme.typography.labelMedium,
+                )
+                Text(
+                    text = stringResource(R.string.handoff_env_missing_helper_detail),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        }
+
+        is HandoffEnvStatus.MissingAgentKit -> {
+            val kitTitle = stringResource(envStatus.kit.titleRes)
+            val blocked = envStatus.eligibility as? KitEligibility.Blocked
+            val containerColor = if (blocked != null) {
+                colors.errorContainer
+            } else {
+                colors.surfaceContainer
+            }
+            val borderColor = if (blocked != null) {
+                colors.error.copy(alpha = 0.6f)
+            } else {
+                colors.primary.copy(alpha = 0.55f)
+            }
+            val titleColor = if (blocked != null) colors.onErrorContainer else colors.onSurface
+            val bodyColor = if (blocked != null) colors.onErrorContainer else colors.onSurfaceVariant
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = containerColor,
+                border = BorderStroke(1.dp, borderColor),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.handoff_env_missing_kit, kitTitle),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = titleColor,
+                    )
+                    Text(
+                        text = if (blocked != null) {
+                            when {
+                                blocked.reasonRes == R.string.kit_block_space -> stringResource(
+                                    R.string.kit_block_space,
+                                    formatBytes(KitRules.requiredBytes(envStatus.kit, probe)),
+                                )
+
+                                blocked.arg != null -> stringResource(blocked.reasonRes, blocked.arg)
+                                else -> stringResource(blocked.reasonRes)
+                            }
+                        } else {
+                            stringResource(R.string.handoff_env_missing_kit_detail, kitTitle)
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = bodyColor,
+                    )
+                    if (selectedAgent != "shell") {
+                        TextButton(
+                            onClick = onSwitchToShell,
+                            enabled = enabled,
+                            contentPadding = PaddingValues(horizontal = 0.dp, vertical = 2.dp),
+                            modifier = Modifier.height(28.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.action_handoff_use_shell),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (blocked != null) colors.onErrorContainer else colors.primary,
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }

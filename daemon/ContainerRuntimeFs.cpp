@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ContainerRuntime.h"
+#include "TokenAuth.h"
 
 namespace pockd {
 
@@ -337,6 +338,33 @@ bool ContainerRuntime::installKitHelper(std::string& error) {
                            false, error, false);
 }
 
+bool ContainerRuntime::handoffHelperMatches() {
+  static_assert(kHandoffHelperBytes <= kMaxExistingContextBytes);
+  std::string current;
+  std::string ignored;
+  if (!readInsideRootfs(kHandoffHelperDirectory, kHandoffHelperFileName,
+                        kHandoffHelperBytes + 1, current, ignored)) {
+    return false;
+  }
+  if (current.size() != kHandoffHelperBytes) {
+    return false;
+  }
+  return sha256Hex(current) == kHandoffHelperSha256;
+}
+
+bool ContainerRuntime::installHandoffHelper(std::string& error) {
+  if (config_.hostPtyMode || config_.mount.mountPoint.empty()) {
+    return true;
+  }
+  if (handoffHelperMatches()) {
+    return true;
+  }
+  const std::string_view payload(reinterpret_cast<const char*>(kHandoffHelperData),
+                                 kHandoffHelperBytes);
+  return writeInsideRootfs(kHandoffHelperDirectory, kHandoffHelperFileName, payload, 0755,
+                           false, error, false);
+}
+
 bool ContainerRuntime::runKitProbe(bool deep, std::string& output, std::string& error) {
   output.clear();
   if (config_.hostPtyMode) {
@@ -346,6 +374,14 @@ bool ContainerRuntime::runKitProbe(bool deep, std::string& output, std::string& 
   if (!running()) {
     error = "container is not running";
     return false;
+  }
+  std::string syncError;
+  if (!installKitHelper(syncError)) {
+    std::fprintf(stderr, "pockd: kit helper sync warning %s\n", syncError.c_str());
+  }
+  syncError.clear();
+  if (!installHandoffHelper(syncError)) {
+    std::fprintf(stderr, "pockd: handoff helper sync warning %s\n", syncError.c_str());
   }
   if (installedKitHelperVersion() < 0) {
     error = "kit helper is missing, update the daemon";
@@ -398,6 +434,10 @@ bool ContainerRuntime::writeHandoffFile(const std::string& fileName, std::string
       return false;
     }
   } else {
+    std::string handoffSyncError;
+    if (!installHandoffHelper(handoffSyncError)) {
+      std::fprintf(stderr, "pockd: handoff helper sync warning %s\n", handoffSyncError.c_str());
+    }
     if (!openRootfsRoot(mountFd, rootfsDevice, error)) {
       return false;
     }
@@ -472,6 +512,10 @@ bool ContainerRuntime::syncContext(const std::string& content, std::string& erro
       return false;
     }
   } else {
+    std::string handoffSyncError;
+    if (!installHandoffHelper(handoffSyncError)) {
+      std::fprintf(stderr, "pockd: handoff helper sync warning %s\n", handoffSyncError.c_str());
+    }
     if (!openRootfsRoot(mountFd, rootfsDevice, error)) {
       return false;
     }

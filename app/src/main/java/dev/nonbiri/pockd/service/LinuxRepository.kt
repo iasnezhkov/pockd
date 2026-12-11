@@ -12,6 +12,7 @@ import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -25,6 +26,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import dev.nonbiri.pockd.BuildConfig
+import dev.nonbiri.pockd.R
 import dev.nonbiri.pockd.protocol.DaemonClient
 import dev.nonbiri.pockd.protocol.DaemonEndpoint
 import dev.nonbiri.pockd.protocol.DaemonEvent
@@ -46,6 +48,7 @@ import dev.nonbiri.pockd.protocol.UsbDeviceSummary
 import dev.nonbiri.pockd.protocol.UsbGrantResult
 import dev.nonbiri.pockd.protocol.UsbInventory
 import dev.nonbiri.pockd.protocol.UsbRevokeResult
+import dev.nonbiri.pockd.ui.formatBytes
 
 enum class DaemonMode {
     LOOPBACK,
@@ -119,6 +122,7 @@ data class LinuxState(
     val kits: KitProbe? = null,
     val kitsRefreshing: Boolean = false,
     val kitsMessage: String? = null,
+    val kitInstall: KitInstallState? = null,
     val usb: UsbState = UsbState(),
     val handoff: HandoffState = HandoffState(),
 ) {
@@ -181,6 +185,7 @@ class LinuxRepository(context: Context) {
     private val pendingAskIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val pendingAskSessions = ConcurrentHashMap<String, String>()
     private val kitDoneNotices = ConcurrentHashMap<String, Long>()
+    private val kitInstallGeneration = AtomicLong(0L)
     private val kitsAutoProbed = AtomicBoolean(false)
     private val pendingAskSessionNames: Set<String> get() = pendingAskSessions.values.toSet()
     private val kitMutex = Mutex()
@@ -400,23 +405,80 @@ class LinuxRepository(context: Context) {
         parsed
     }
 
-    fun launchKit(id: String): KitLaunchOutcome? {
+    fun launchKit(
+        id: String,
+        pendingHandoff: PendingHandoffContinuation? = null,
+        forceRestart: Boolean = false,
+    ): KitLaunchOutcome? {
+        val kit = KitCatalog.byId(id) ?: return null
         val command = KitCatalog.installCommand(id) ?: return null
         val session = KitCatalog.sessionName(id)
+        val handoffStepLabel = runCatching {
+            appContext.getString(R.string.kit_step_launch_handoff)
+        }.getOrDefault("Launch transferred session")
+        val existingInstall = stateFlow.value.kitInstall
+        if (!forceRestart &&
+            existingInstall != null &&
+            existingInstall.kitId == id &&
+            existingInstall.active
+        ) {
+            stateFlow.update { current ->
+                val base = current.kitInstall ?: existingInstall
+                val updated = if (pendingHandoff != null) {
+                    KitInstallReducer.attachPendingHandoff(base, pendingHandoff, handoffStepLabel)
+                } else {
+                    base
+                }
+                current.copy(
+                    kitInstall = updated.copy(minimized = kit.requiresSudo && updated.minimized),
+                )
+            }
+            return KitLaunchOutcome(session, KitLaunchKind.ATTACHED)
+        }
+        kitDoneNotices.remove(id)
+        val probe = stateFlow.value.kits
+        val needsNode22 = probe != null && KitRules.canBootstrapNode22(kit, probe)
         val known = stateFlow.value.sessions.any { it.name == session } ||
             launchedKits.contains(session)
         val signals = tabActivityFlow.value[session]
-        val kind = KitRules.launchKind(
-            sessionKnown = known,
-            lastOutputAtMs = signals?.lastOutputAtMs ?: TabActivitySignals.NEVER,
-            nowMs = nowMs(),
+        val kind = if (forceRestart && known) {
+            KitLaunchKind.RESTARTED
+        } else {
+            KitRules.launchKind(
+                sessionKnown = known,
+                lastOutputAtMs = signals?.lastOutputAtMs ?: TabActivitySignals.NEVER,
+                nowMs = nowMs(),
+            )
+        }
+        val generation = kitInstallGeneration.incrementAndGet()
+        val initial = KitInstallReducer.initial(
+            kit = kit,
+            needsNode22 = needsNode22,
+            pendingHandoff = pendingHandoff,
+            handoffStepLabel = handoffStepLabel,
+            minimized = kit.requiresSudo,
+            generation = generation,
+            acceptingEvents = kind != KitLaunchKind.RESTARTED,
         )
+        stateFlow.update { current -> current.copy(kitInstall = initial) }
+
         val cols = controller.currentCols()
         val rows = controller.currentRows()
         if (kind == KitLaunchKind.RESTARTED) {
             launchedKits.add(session)
             scope.launch {
                 withContext(Dispatchers.IO) { client().killSession(session) }
+                stateFlow.update { current ->
+                    val active = current.kitInstall
+                    if (active != null && active.generation == generation) {
+                        current.copy(kitInstall = active.copy(acceptingEvents = true))
+                    } else {
+                        current
+                    }
+                }
+                if (stateFlow.value.kitInstall?.generation != generation) {
+                    return@launch
+                }
                 attachSession(session, cols, rows)
                 controller.sendText(command)
             }
@@ -428,6 +490,65 @@ class LinuxRepository(context: Context) {
             controller.sendText(command)
         }
         return KitLaunchOutcome(session, kind)
+    }
+
+    fun minimizeKitInstallToTerminal() {
+        val currentInstall = stateFlow.value.kitInstall ?: return
+        stateFlow.update { current ->
+            current.copy(kitInstall = currentInstall.copy(minimized = true))
+        }
+        attachSession(currentInstall.sessionName, controller.currentCols(), controller.currentRows())
+    }
+
+    fun restoreKitInstallDialog() {
+        stateFlow.update { current ->
+            val install = current.kitInstall ?: return@update current
+            current.copy(kitInstall = install.copy(minimized = false))
+        }
+    }
+
+    fun dismissKitInstall() {
+        stateFlow.update { current -> current.copy(kitInstall = null) }
+    }
+
+    fun cancelKitInstall() {
+        val currentInstall = stateFlow.value.kitInstall ?: return
+        if (controller.session.value == currentInstall.sessionName) {
+            controller.sendBytes(byteArrayOf(0x03))
+        } else {
+            scope.launch {
+                withContext(Dispatchers.IO) { client().killSession(currentInstall.sessionName) }
+            }
+        }
+        val cancelledText = runCatching {
+            appContext.getString(R.string.body_kit_install_cancelled)
+        }.getOrDefault("Cancelled")
+        stateFlow.update { current ->
+            val install = current.kitInstall ?: return@update current
+            current.copy(kitInstall = KitInstallReducer.applyFailed(install, cancelledText))
+        }
+    }
+
+    fun retryKitInstall() {
+        val currentInstall = stateFlow.value.kitInstall ?: return
+        launchKit(
+            id = currentInstall.kitId,
+            pendingHandoff = currentInstall.pendingHandoff,
+            forceRestart = true,
+        )
+    }
+
+    fun fallbackPendingHandoffToShell(): Result<String> {
+        val continuation = stateFlow.value.kitInstall?.pendingHandoff
+            ?: return Result.failure(IllegalStateException("no pending handoff"))
+        val session = runCatching {
+            HandoffLaunch.allocateTabName(stateFlow.value.tabs.toSet())
+        }.getOrElse { error -> return Result.failure(error) }
+        attachSession(session, controller.currentCols(), controller.currentRows())
+        controller.sendText(continuation.shellFallbackCommand)
+        stateFlow.update { current -> current.copy(kitInstall = null) }
+        publishFeedback(Feedback.HANDOFF_LAUNCHED, session)
+        return Result.success(session)
     }
 
     private fun onTerminalClipboardWrite(text: String) {
@@ -571,6 +692,7 @@ class LinuxRepository(context: Context) {
                 status = DaemonStatus.UNKNOWN,
                 keepAwake = false,
                 sessions = emptyList(),
+                kitInstall = null,
             )
         }
     }
@@ -593,11 +715,22 @@ class LinuxRepository(context: Context) {
             pendingAskSessions.clear()
             tabActivityFlow.value = emptyMap()
             stateFlow.update { current ->
+                val stoppedMessage = runCatching {
+                    appContext.getString(R.string.body_kit_install_container_stopped)
+                }.getOrDefault("Linux container stopped")
+                val nextInstall = current.kitInstall?.let { active ->
+                    if (active.active) {
+                        KitInstallReducer.applyFailed(active, stoppedMessage)
+                    } else {
+                        active
+                    }
+                }
                 current.copy(
                     tabs = listOf(PtySessionController.DEFAULT_SESSION),
                     kits = null,
                     kitsRefreshing = false,
                     kitsMessage = null,
+                    kitInstall = nextInstall,
                     usb = current.usb.copy(grants = emptyList(), listed = false),
                 )
             }
@@ -1157,9 +1290,19 @@ class LinuxRepository(context: Context) {
 
             is DaemonEvent.State ->
                 stateFlow.update { current ->
+                    val nextStatus = current.status.copy(state = event.state)
+                    val nextInstall = if (!nextStatus.isRunning && current.kitInstall?.active == true) {
+                        val stoppedMessage = runCatching {
+                            appContext.getString(R.string.body_kit_install_container_stopped)
+                        }.getOrDefault("Linux container stopped")
+                        KitInstallReducer.applyFailed(current.kitInstall, stoppedMessage)
+                    } else {
+                        current.kitInstall
+                    }
                     current.copy(
                         reachable = true,
-                        status = current.status.copy(state = event.state),
+                        status = nextStatus,
+                        kitInstall = nextInstall,
                     )
                 }
 
@@ -1191,21 +1334,141 @@ class LinuxRepository(context: Context) {
             }
 
             is DaemonEvent.Notify -> {
+                val progressEvent = KitProgressParser.parse(event.tag, event.body)
+                if (progressEvent != null) {
+                    stateFlow.update { current ->
+                        val activeInstall = current.kitInstall
+                        if (activeInstall != null &&
+                            activeInstall.kitId == progressEvent.kitId &&
+                            activeInstall.acceptingEvents
+                        ) {
+                            current.copy(
+                                kitInstall = KitInstallReducer.applyProgress(
+                                    activeInstall,
+                                    progressEvent,
+                                ),
+                            )
+                        } else {
+                            current
+                        }
+                    }
+                    return
+                }
+                val failKitId = KitCatalog.failTagToId(event.tag)
+                if (failKitId != null) {
+                    stateFlow.update { current ->
+                        val activeInstall = current.kitInstall
+                        if (activeInstall != null &&
+                            activeInstall.kitId == failKitId &&
+                            activeInstall.acceptingEvents
+                        ) {
+                            current.copy(
+                                kitInstall = KitInstallReducer.applyFailed(
+                                    activeInstall,
+                                    event.body,
+                                ),
+                            )
+                        } else {
+                            current
+                        }
+                    }
+                    return
+                }
                 val kitId = KitCatalog.doneTagToId(event.tag)
                 if (kitId != null && acceptKitDoneNotice(kitId, nowMs())) {
                     val label = KitCatalog.byId(kitId)?.titleRes
                         ?.let { runCatching { appContext.getString(it) }.getOrNull() }
                         ?: kitId
+                    val matchedInstall = stateFlow.value.kitInstall
+                        ?.takeIf { it.kitId == kitId && it.acceptingEvents }
+                    val installGeneration = matchedInstall?.generation
+                    val pendingContinuation = matchedInstall?.pendingHandoff
+                    stateFlow.update { current ->
+                        val activeInstall = current.kitInstall
+                        if (activeInstall != null &&
+                            activeInstall.kitId == kitId &&
+                            activeInstall.acceptingEvents
+                        ) {
+                            current.copy(kitInstall = KitInstallReducer.applyDone(activeInstall))
+                        } else {
+                            current
+                        }
+                    }
                     scope.launch {
                         val synced = syncContext(force = true)
-                        refreshKits()
-                        if (synced.isSuccess) {
-                            publishFeedback(Feedback.KIT_INSTALLED, label)
+                        val refreshed = refreshKits().getOrNull()
+                        val installedVersion = refreshed?.entry(kitId)?.version
+                        if (pendingContinuation != null) {
+                            val liveInstall = stateFlow.value.kitInstall
+                            if (liveInstall == null ||
+                                liveInstall.kitId != kitId ||
+                                liveInstall.generation != installGeneration ||
+                                liveInstall.phase != KitInstallPhase.APPLYING_HANDOFF
+                            ) {
+                                return@launch
+                            }
+                            val session = runCatching {
+                                HandoffLaunch.allocateTabName(stateFlow.value.tabs.toSet())
+                            }.getOrNull()
+                            if (session != null) {
+                                attachSession(
+                                    session,
+                                    controller.currentCols(),
+                                    controller.currentRows(),
+                                )
+                                controller.sendText(pendingContinuation.launchCommand)
+                                stateFlow.update { current ->
+                                    if (current.kitInstall?.generation == installGeneration) {
+                                        current.copy(kitInstall = null)
+                                    } else {
+                                        current
+                                    }
+                                }
+                                publishFeedback(Feedback.HANDOFF_LAUNCHED, session)
+                            } else {
+                                stateFlow.update { current ->
+                                    val activeInstall = current.kitInstall ?: return@update current
+                                    if (activeInstall.generation == installGeneration) {
+                                        current.copy(
+                                            kitInstall = KitInstallReducer.applyFailed(
+                                                activeInstall,
+                                                "no free handoff tab slot",
+                                            ),
+                                        )
+                                    } else {
+                                        current
+                                    }
+                                }
+                            }
                         } else {
-                            publishFeedback(
-                                Feedback.FAILED,
-                                synced.exceptionOrNull()?.message ?: label,
-                            )
+                            stateFlow.update { current ->
+                                val activeInstall = current.kitInstall
+                                if (activeInstall != null &&
+                                    activeInstall.kitId == kitId &&
+                                    activeInstall.generation == installGeneration
+                                ) {
+                                    current.copy(
+                                        kitInstall = KitInstallReducer.applyDone(
+                                            activeInstall,
+                                            installedVersion,
+                                        ),
+                                    )
+                                } else {
+                                    current
+                                }
+                            }
+                            if (synced.isSuccess) {
+                                if (stateFlow.value.kitInstall == null ||
+                                    stateFlow.value.kitInstall?.minimized == true
+                                ) {
+                                    publishFeedback(Feedback.KIT_INSTALLED, label)
+                                }
+                            } else {
+                                publishFeedback(
+                                    Feedback.FAILED,
+                                    synced.exceptionOrNull()?.message ?: label,
+                                )
+                            }
                         }
                     }
                 }
@@ -1350,35 +1613,45 @@ class LinuxRepository(context: Context) {
                         }
                     }
 
-                    is HandoffScan.Brief -> stateFlow.update { current ->
-                        current.copy(
-                            handoff = current.handoff.copy(
-                                scanOpen = false,
-                                pasteOpen = false,
-                                message = null,
-                                notice = null,
-                                preview = HandoffReader.briefPreview(
-                                    scan,
-                                    pairingStore.labelFor(scan.kidHex),
-                                    System.currentTimeMillis() / 1000L,
+                    is HandoffScan.Brief -> {
+                        stateFlow.update { current ->
+                            current.copy(
+                                handoff = current.handoff.copy(
+                                    scanOpen = false,
+                                    pasteOpen = false,
+                                    message = null,
+                                    notice = null,
+                                    preview = HandoffReader.briefPreview(
+                                        scan,
+                                        pairingStore.labelFor(scan.kidHex),
+                                        System.currentTimeMillis() / 1000L,
+                                    ),
                                 ),
-                            ),
-                        )
+                            )
+                        }
+                        if (stateFlow.value.status.isRunning && !stateFlow.value.kitsRefreshing) {
+                            scope.launch { refreshKits() }
+                        }
                     }
 
-                    is HandoffScan.Pointer -> stateFlow.update { current ->
-                        current.copy(
-                            handoff = current.handoff.copy(
-                                scanOpen = false,
-                                pasteOpen = false,
-                                message = null,
-                                notice = null,
-                                preview = HandoffReader.pointerPreview(
-                                    scan.pointer,
-                                    pairingStore.labelFor(scan.pointer.kidHex),
+                    is HandoffScan.Pointer -> {
+                        stateFlow.update { current ->
+                            current.copy(
+                                handoff = current.handoff.copy(
+                                    scanOpen = false,
+                                    pasteOpen = false,
+                                    message = null,
+                                    notice = null,
+                                    preview = HandoffReader.pointerPreview(
+                                        scan.pointer,
+                                        pairingStore.labelFor(scan.pointer.kidHex),
+                                    ),
                                 ),
-                            ),
-                        )
+                            )
+                        }
+                        if (stateFlow.value.status.isRunning && !stateFlow.value.kitsRefreshing) {
+                            scope.launch { refreshKits() }
+                        }
                     }
                 }
             },
@@ -1442,6 +1715,9 @@ class LinuxRepository(context: Context) {
                     )
                 }
                 pendingBundle = tar
+                if (stateFlow.value.status.isRunning && !stateFlow.value.kitsRefreshing) {
+                    scope.launch { refreshKits() }
+                }
                 Result.success(Unit)
             },
             onFailure = { error ->
@@ -1465,7 +1741,64 @@ class LinuxRepository(context: Context) {
             return@withLock Result.failure(IllegalStateException("review the handoff first"))
         }
         if (!stateFlow.value.status.isRunning) {
-            return@withLock Result.failure(IllegalStateException("container is not running"))
+            stateFlow.update { current ->
+                current.copy(handoff = current.handoff.copy(stage = HandoffStage.WRITING))
+            }
+            val started = startContainer()
+            if (started.isFailure) {
+                stateFlow.update { current ->
+                    current.copy(
+                        handoff = current.handoff.copy(
+                            stage = HandoffStage.IDLE,
+                            message = started.exceptionOrNull()?.message,
+                        ),
+                    )
+                }
+                return@withLock Result.failure(
+                    started.exceptionOrNull() ?: IllegalStateException("container did not start"),
+                )
+            }
+            refreshKits()
+        } else if (stateFlow.value.kits == null) {
+            refreshKits()
+        }
+        val currentSnapshot = stateFlow.value
+        val envStatus = HandoffReadiness.evaluate(
+            status = currentSnapshot.status,
+            probe = currentSnapshot.kits,
+            kitsRefreshing = false,
+            kitsMessage = currentSnapshot.kitsMessage,
+            agent = preview.agent,
+        )
+        val envBlockMessage = when (envStatus) {
+            HandoffEnvStatus.ContainerStopped -> "Linux container is not running"
+            HandoffEnvStatus.Checking -> runCatching {
+                appContext.getString(R.string.handoff_env_probe_failed)
+            }.getOrDefault("Could not check Linux environment")
+
+            is HandoffEnvStatus.ProbeFailed -> envStatus.message
+            HandoffEnvStatus.MissingHandoffHelper -> runCatching {
+                appContext.getString(R.string.error_handoff_helper_missing)
+            }.getOrDefault("pockd-handoff is missing in Linux; update the pockd daemon first")
+
+            is HandoffEnvStatus.MissingAgentKit -> {
+                val blocked = envStatus.eligibility as? KitEligibility.Blocked
+                if (blocked != null) {
+                    formatKitBlockedMessage(envStatus.kit, currentSnapshot.kits, blocked)
+                } else {
+                    null
+                }
+            }
+
+            is HandoffEnvStatus.Ready -> null
+        }
+        if (envBlockMessage != null) {
+            stateFlow.update { current ->
+                current.copy(
+                    handoff = current.handoff.copy(stage = HandoffStage.IDLE, message = envBlockMessage),
+                )
+            }
+            return@withLock Result.failure(IllegalStateException(envBlockMessage))
         }
         val identifier = HandoffLaunch.newId()
         val body = runCatching {
@@ -1477,7 +1810,12 @@ class LinuxRepository(context: Context) {
                     pendingBundle ?: throw IllegalStateException("the bundle was not fetched"),
                 )
             }
-        }.getOrElse { error -> return@withLock Result.failure(error) }
+        }.getOrElse { error ->
+            stateFlow.update { current ->
+                current.copy(handoff = current.handoff.copy(stage = HandoffStage.IDLE))
+            }
+            return@withLock Result.failure(error)
+        }
         stateFlow.update { current ->
             current.copy(handoff = current.handoff.copy(stage = HandoffStage.WRITING))
         }
@@ -1496,6 +1834,33 @@ class LinuxRepository(context: Context) {
             return@withLock Result.failure(
                 written.exceptionOrNull() ?: IllegalStateException("the handoff write failed"),
             )
+        }
+        if (envStatus is HandoffEnvStatus.MissingAgentKit) {
+            val continuation = PendingHandoffContinuation(
+                id = identifier,
+                kind = preview.kind,
+                target = preview.selectedTarget,
+                agent = preview.agent,
+                launchCommand = HandoffReader.launchCommand(preview, identifier),
+                shellFallbackCommand = HandoffReader.shellFallbackCommand(preview, identifier),
+                title = preview.brief?.title?.takeIf { it.isNotEmpty() }
+                    ?: preview.bundle?.manifestRepo?.takeIf { it.isNotEmpty() }
+                    ?: preview.brief?.repo?.takeIf { it.isNotEmpty() }
+                    ?: preview.agent,
+            )
+            pendingBundle = null
+            stateFlow.update { current ->
+                current.copy(
+                    handoff = current.handoff.copy(
+                        stage = HandoffStage.IDLE,
+                        preview = null,
+                        message = null,
+                        notice = null,
+                    ),
+                )
+            }
+            launchKit(envStatus.kit.id, pendingHandoff = continuation)
+            return@withLock Result.success("")
         }
         stateFlow.update { current ->
             current.copy(handoff = current.handoff.copy(stage = HandoffStage.LAUNCHING))
@@ -1540,13 +1905,44 @@ class LinuxRepository(context: Context) {
         }
     }
 
+    private fun formatKitBlockedMessage(
+        kit: Kit,
+        probe: KitProbe?,
+        blocked: KitEligibility.Blocked,
+    ): String = runCatching {
+        when {
+            blocked.reasonRes == R.string.kit_block_space -> appContext.getString(
+                R.string.kit_block_space,
+                formatBytes(KitRules.requiredBytes(kit, probe)),
+            )
+
+            blocked.arg != null -> appContext.getString(blocked.reasonRes, blocked.arg)
+            else -> appContext.getString(blocked.reasonRes)
+        }
+    }.getOrDefault("the chosen agent kit cannot be installed right now")
+
     fun markReachable(reachable: Boolean, upgradeRequired: Boolean = false) {
         stateFlow.update { current ->
             val nextUpgrade = if (reachable) false else upgradeRequired
-            if (current.reachable == reachable && current.daemonUpgradeRequired == nextUpgrade) {
+            val nextInstall = if (!reachable && current.kitInstall?.active == true) {
+                val disconnected = runCatching {
+                    appContext.getString(R.string.body_kit_install_disconnected)
+                }.getOrDefault("Connection to pockd daemon lost")
+                KitInstallReducer.applyFailed(current.kitInstall, disconnected)
+            } else {
+                current.kitInstall
+            }
+            if (current.reachable == reachable &&
+                current.daemonUpgradeRequired == nextUpgrade &&
+                current.kitInstall == nextInstall
+            ) {
                 current
             } else {
-                current.copy(reachable = reachable, daemonUpgradeRequired = nextUpgrade)
+                current.copy(
+                    reachable = reachable,
+                    daemonUpgradeRequired = nextUpgrade,
+                    kitInstall = nextInstall,
+                )
             }
         }
     }

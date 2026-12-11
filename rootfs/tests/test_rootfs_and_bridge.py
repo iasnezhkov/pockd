@@ -33,6 +33,7 @@ ASK_ANDROID = os.path.join(BIN_DIR, "ask-android")
 KEEP_AWAKE = os.path.join(BIN_DIR, "keep-awake")
 POCKD_KIT = os.path.join(BIN_DIR, "pockd-kit")
 EMBED_KIT_HELPER = os.path.join(DAEMON_DIR, "tools", "embed-kit-helper.py")
+EMBED_HANDOFF_HELPER = os.path.join(DAEMON_DIR, "tools", "embed-handoff-helper.py")
 BUILD_ROOTFS = os.path.join(ROOTFS_DIR, "build-rootfs.py")
 INSTALL_SCRIPT = os.path.join(CONTAINER_DIR, "install.sh")
 INSTALL_HANDOFF_SCRIPT = os.path.join(CONTAINER_DIR, "install-handoff.sh")
@@ -1655,7 +1656,7 @@ class KitCatalogTests(unittest.TestCase):
 
     def test_catalog_matches_the_app_golden_list(self):
         self.assertEqual(sorted(entry["id"] for entry in self.kit.KITS), KIT_CATALOG_IDS)
-        self.assertEqual(self.kit.HELPER_VERSION, 4)
+        self.assertEqual(self.kit.HELPER_VERSION, 5)
         self.assertEqual(self.kit.CATALOG_VERSION, 3)
         self.assertEqual(self.kit.PROBE_SCHEMA, 1)
         self.assertIsNone(self.kit.catalog_entry("gemini-cli"))
@@ -1705,6 +1706,50 @@ class KitCatalogTests(unittest.TestCase):
             timeout=30,
         )
         self.assertEqual(result.returncode, EXIT_OK, result.stderr)
+        handoff_result = subprocess.run(
+            [sys.executable, EMBED_HANDOFF_HELPER, "--check"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        self.assertEqual(handoff_result.returncode, EXIT_OK, handoff_result.stderr)
+
+    def test_curl_argv_uses_stall_timeout_for_large_downloads_and_short_for_metadata(self):
+        binary_cmd = self.kit.curl_argv("https://example.invalid/bin", "/tmp/bin")
+        self.assertIn("--speed-limit", binary_cmd)
+        self.assertIn("--speed-time", binary_cmd)
+        self.assertIn(str(self.kit.DOWNLOAD_TIMEOUT_SECONDS), binary_cmd)
+        self.assertGreaterEqual(self.kit.DOWNLOAD_TIMEOUT_SECONDS, 1800)
+        self.assertEqual(binary_cmd[-3:], ["--output", "/tmp/bin", "https://example.invalid/bin"])
+
+        meta_cmd = self.kit.curl_argv("https://example.invalid/m.json", "/tmp/m.json", metadata=True)
+        self.assertNotIn("--speed-limit", meta_cmd)
+        self.assertIn(str(self.kit.METADATA_TIMEOUT_SECONDS), meta_cmd)
+        self.assertEqual(meta_cmd[-3:], ["--output", "/tmp/m.json", "https://example.invalid/m.json"])
+
+    def test_progress_reporter_emits_compact_bridge_json(self):
+        sent = []
+        original_send = self.kit.send_bridge_notify
+        self.kit.send_bridge_notify = lambda title, body, tag: sent.append((title, body, tag))
+        self.addCleanup(setattr, self.kit, "send_bridge_notify", original_send)
+        self.kit.emit = lambda _line: None
+        reporter = self.kit.ProgressReporter("claude-code", "Claude Code", 4)
+        reporter.begin_step(2, "download", "Downloading Claude Code", "v2.1.345", 1000, download=True)
+        reporter.update_download(500, 1000, 250)
+        reporter.finish("2.1.345")
+        self.assertGreaterEqual(len(sent), 2)
+        for title, body, tag in sent:
+            self.assertEqual(title, "Claude Code")
+            self.assertEqual(tag, "pockd-kit:progress:claude-code")
+            self.assertLessEqual(len(body), 500)
+            parsed = json.loads(body)
+            self.assertEqual(parsed["v"], 1)
+            self.assertEqual(parsed["n"], 4)
+        final_doc = json.loads(sent[-1][1])
+        self.assertEqual(final_doc["st"], "done")
+        self.assertEqual(final_doc["pct"], 100)
+        self.assertEqual(final_doc["m"], "v2.1.345")
 
 
 class KitProbeTests(unittest.TestCase):
@@ -2583,6 +2628,31 @@ class KitInstallTests(unittest.TestCase):
         with open(os.path.join(node_header_dir, "node_version.h"), "w", encoding="utf-8") as fh:
             fh.write("#define NODE_MAJOR_VERSION 22\n")
         self.assertEqual(self.kit.detect_node_major(), 22)
+
+    def test_progress_sanitizes_control_chars_and_throttles_without_slicing_json(self):
+        cleaned = self.kit.sanitize_bridge_text("\x1b[31m-error\r\tline\u202e\nnext", 40)
+        self.assertEqual(cleaned, "-error line next")
+        self.assertLessEqual(len(self.kit.sanitize_bridge_text("я" * 100, 30).encode("utf-8")), 30)
+
+        sent = []
+        original_send = self.kit.send_bridge_notify
+        self.kit.send_bridge_notify = lambda title, body, tag: sent.append((title, body, tag))
+        try:
+            reporter = self.kit.ProgressReporter("claude-code", "Claude Code", 4)
+            reporter.begin_step(2, "download", "Downloading", expected_bytes=1000, download=True)
+            reporter.update_download(200, 1000, 100)
+            reporter.update_download(800, 1000, 500)
+            self.assertEqual(len(sent), 1)
+            reporter._publish("running", detail="Ж" * 200, force=True)
+            self.assertEqual(len(sent), 2)
+            _title, body, tag = sent[-1]
+            self.assertEqual(tag, "pockd-kit:progress:claude-code")
+            self.assertLessEqual(len(body.encode("utf-8")), 480)
+            parsed = json.loads(body)
+            self.assertEqual(parsed["v"], 1)
+            self.assertEqual(parsed["s"], 2)
+        finally:
+            self.kit.send_bridge_notify = original_send
 
 
 if __name__ == "__main__":

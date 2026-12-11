@@ -75,6 +75,10 @@ bool ContainerRuntime::start(std::string& error) {
   if (!installKitHelper(kitError)) {
     std::fprintf(stderr, "pockd: kit helper warning %s\n", kitError.c_str());
   }
+  std::string handoffError;
+  if (!installHandoffHelper(handoffError)) {
+    std::fprintf(stderr, "pockd: handoff helper warning %s\n", handoffError.c_str());
+  }
   startedAt_ = std::time(nullptr);
   startedMonotonicMs_ = monotonicMillisecondsNow();
   return true;

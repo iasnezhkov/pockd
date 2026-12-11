@@ -2698,6 +2698,30 @@ void testBridgeRateLimit(LiveFixture& fixture) {
   checkTrue(rejected >= 4, "sustained open_url spam is throttled", __FILE__, __LINE__);
   checkEqualString(rejection, "{\"ok\":false,\"error\":\"rate limit exceeded\"}",
                    "rate limit rejection is clean json", __FILE__, __LINE__);
+
+  int progressRejected = 0;
+  for (int attempt = 0; attempt < 16; ++attempt) {
+    if (!bridge.send(
+            "{\"cmd\":\"notify\",\"title\":\"Claude Code\",\"body\":\"{\\\"v\\\":1}\","
+            "\"tag\":\"pockd-kit:progress:claude-code\"}\n")) {
+      break;
+    }
+    if (!bridge.readLine(response, 3000)) {
+      break;
+    }
+    if (response.find("\"ok\":false") != std::string::npos) {
+      progressRejected += 1;
+    }
+  }
+  checkTrue(progressRejected >= 4, "kit progress spam eventually hits its own bucket", __FILE__,
+            __LINE__);
+  checkTrue(bridge.send(
+                "{\"cmd\":\"notify\",\"title\":\"Claude Code ready\",\"body\":\"ok\","
+                "\"tag\":\"pockd-kit:done:claude-code\"}\n"),
+            "send kit done notify right after progress burst", __FILE__, __LINE__);
+  checkTrue(bridge.readLine(response, 3000), "read kit done notify response", __FILE__, __LINE__);
+  checkTrue(response.find("\"ok\":true") != std::string::npos,
+            "kit progress burst does not starve kit done notify bucket", __FILE__, __LINE__);
   bridge.close();
 }
 
@@ -5400,6 +5424,71 @@ void testKitHelperInstall(const std::string& workDir) {
   checkContains(error, "host-pty", __FILE__, __LINE__);
 }
 
+void testHandoffHelperInstall(const std::string& workDir) {
+  gCurrentTest = "HandoffHelperInstall";
+  using pockd::ContainerRuntime;
+
+  const std::string_view embedded(reinterpret_cast<const char*>(pockd::kHandoffHelperData),
+                                  pockd::kHandoffHelperBytes);
+  checkTrue(pockd::kHandoffHelperBytes > 4096, "embedded handoff bundle is non-trivial", __FILE__,
+            __LINE__);
+  checkEqualString(pockd::sha256Hex(embedded), pockd::kHandoffHelperSha256,
+                   "embedded handoff sha256 matches bytes", __FILE__, __LINE__);
+
+  pockd::RuntimeConfig config;
+  config.hostPtyMode = false;
+  config.mount.mountPoint = workDir + "/handoff-rootfs";
+  checkTrue(pockd::ensureDirectory(config.mount.mountPoint, 0755),
+            "create the handoff fixture rootfs", __FILE__, __LINE__);
+  ContainerRuntime runtime(config);
+  std::string error;
+
+  checkFalse(runtime.handoffHelperMatches(), "fresh rootfs lacks handoff helper", __FILE__,
+             __LINE__);
+  checkTrue(runtime.installHandoffHelper(error), "installHandoffHelper writes the zipapp",
+            __FILE__, __LINE__);
+  const std::string helperPath = config.mount.mountPoint + "/usr/local/bin/pockd-handoff";
+  struct stat info {};
+  checkTrue(::lstat(helperPath.c_str(), &info) == 0 && S_ISREG(info.st_mode),
+            "handoff helper is a regular file", __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(info.st_mode & 0777), 0755,
+                "handoff helper mode is 0755", __FILE__, __LINE__);
+  checkTrue(runtime.handoffHelperMatches(), "installed handoff helper matches sha256", __FILE__,
+            __LINE__);
+  checkTrue(runtime.installHandoffHelper(error), "matching handoff helper is left alone", __FILE__,
+            __LINE__);
+
+  checkTrue(writeTextFile(helperPath, "#!/usr/bin/env python3\nprint('stale')\n", 0755),
+            "plant stale handoff script", __FILE__, __LINE__);
+  checkFalse(runtime.handoffHelperMatches(), "stale handoff script is detected", __FILE__,
+             __LINE__);
+  checkTrue(runtime.installHandoffHelper(error), "stale handoff script is upgraded", __FILE__,
+            __LINE__);
+  checkTrue(runtime.handoffHelperMatches(), "upgraded handoff helper matches sha256", __FILE__,
+            __LINE__);
+
+  pockd::RuntimeConfig symlinkConfig;
+  symlinkConfig.hostPtyMode = false;
+  symlinkConfig.mount.mountPoint = workDir + "/handoff-symlink-rootfs";
+  checkTrue(pockd::ensureDirectory(symlinkConfig.mount.mountPoint + "/usr/local/bin", 0755),
+            "create handoff symlink fixture tree", __FILE__, __LINE__);
+  const std::string victim = workDir + "/handoff-victim.txt";
+  checkTrue(writeTextFile(victim, "untouched\n", 0600), "write handoff victim file", __FILE__,
+            __LINE__);
+  checkEqualInt(::symlink(victim.c_str(),
+                          (symlinkConfig.mount.mountPoint + "/usr/local/bin/pockd-handoff").c_str()),
+                0, "plant symlink at handoff helper path", __FILE__, __LINE__);
+  ContainerRuntime symlinkRuntime(symlinkConfig);
+  checkFalse(symlinkRuntime.installHandoffHelper(error), "planted handoff symlink is refused",
+             __FILE__, __LINE__);
+
+  pockd::RuntimeConfig hostConfig;
+  hostConfig.hostPtyMode = true;
+  ContainerRuntime hostRuntime(hostConfig);
+  checkTrue(hostRuntime.installHandoffHelper(error), "host-pty mode skips handoff helper",
+            __FILE__, __LINE__);
+}
+
 void testEventBusBackpressure() {
   gCurrentTest = "EventBus";
   pockd::EventBus bus;
@@ -6603,6 +6692,7 @@ int main() {
   testUsbNodeCreation(unitWorkDir);
   testKitHelperEmbedded();
   testKitHelperInstall(unitWorkDir);
+  testHandoffHelperInstall(unitWorkDir);
   testEventBusBackpressure();
   testUpdateManifest();
   testContainerInitStdioFailsClosed(unitWorkDir);

@@ -52,7 +52,7 @@ extern char** environ;
 namespace pockd {
 
 #ifndef POCKD_DAEMON_VERSION
-#define POCKD_DAEMON_VERSION "0.3.0-rc1"
+#define POCKD_DAEMON_VERSION "0.3.0-rc2"
 #endif
 
 inline constexpr const char* kDaemonVersion = POCKD_DAEMON_VERSION;
@@ -556,6 +556,7 @@ class Daemon {
   std::mutex rateLimitMutex_;
   TokenBucket openUrlBucket_{3.0, 0.5};
   TokenBucket notifyBucket_{5.0, 2.0};
+  TokenBucket kitProgressBucket_{8.0, 4.0};
   TokenBucket askBucket_{3.0, 0.5};
   TokenBucket keepAwakeBucket_{3.0, 1.0};
   TokenBucket showQrBucket_{2.0, 0.2};

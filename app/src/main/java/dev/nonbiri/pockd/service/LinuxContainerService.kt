@@ -576,7 +576,13 @@ class LinuxContainerService : Service() {
     }
 
     private fun handleNotify(event: DaemonEvent.Notify) {
-        if (KitCatalog.doneTagToId(event.tag) != null && repository.foreground.value) {
+        if (KitCatalog.isProgressTag(event.tag)) {
+            return
+        }
+        if ((KitCatalog.doneTagToId(event.tag) != null ||
+                KitCatalog.failTagToId(event.tag) != null) &&
+            repository.foreground.value
+        ) {
             return
         }
         val title = event.title.ifBlank { getString(R.string.app_name) }
