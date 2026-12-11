@@ -177,14 +177,16 @@ object HandoffReader {
     ): HandoffPreviewState {
         val brief = scan.brief
         val targets = HandoffTargets.candidates(brief.repo, brief.cwdHint)
+        val isVerified = scan.verified && senderLabel != null
         return HandoffPreviewState(
             kind = HandoffKind.BRIEF,
             brief = brief,
-            senderLabel = if (scan.verified) senderLabel else null,
+            senderLabel = if (isVerified) senderLabel else null,
             kidHex = scan.kidHex,
             targets = targets,
             selectedTarget = targets.first(),
             agent = brief.agent,
+            reviewed = isVerified,
             expiresAtSeconds = nowSeconds,
         )
     }
@@ -207,15 +209,17 @@ object HandoffReader {
     ): HandoffPreviewState {
         val preview = HandoffBundle.preview(tar)
         val targets = HandoffTargets.candidates(preview.manifestRepo, null)
+        val isVerified = pointer.verified && senderLabel != null
         return HandoffPreviewState(
             kind = HandoffKind.BUNDLE,
             bundle = preview,
             pointer = pointer,
-            senderLabel = if (pointer.verified) senderLabel else null,
+            senderLabel = if (isVerified) senderLabel else null,
             kidHex = pointer.kidHex,
             targets = targets,
             selectedTarget = targets.first(),
             agent = preview.manifestAgent.ifEmpty { HandoffSchema.AGENTS.first() },
+            reviewed = isVerified && preview.redactions.isEmpty(),
             fetched = true,
             expiresAtSeconds = pointer.expiresAt,
         )

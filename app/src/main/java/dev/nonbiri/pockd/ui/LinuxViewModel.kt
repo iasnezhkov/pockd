@@ -16,6 +16,7 @@ import dev.nonbiri.pockd.service.KeepAwakeTimeout
 import dev.nonbiri.pockd.service.KitLaunchKind
 import dev.nonbiri.pockd.service.LinuxRepository
 import dev.nonbiri.pockd.service.LinuxState
+import dev.nonbiri.pockd.service.PockdRelease
 import dev.nonbiri.pockd.service.PtySessionController
 import dev.nonbiri.pockd.service.PtyState
 import dev.nonbiri.pockd.service.TabActivitySignals
@@ -137,16 +138,28 @@ class LinuxViewModel(private val repository: LinuxRepository) : ViewModel() {
         repository.setIncludePrereleases(!state.value.update.includePrereleases)
     }
 
-    fun checkForUpdates() {
-        viewModelScope.launch { repository.checkForUpdates() }
+    fun setIncludePrereleases(enabled: Boolean) {
+        repository.setIncludePrereleases(enabled)
     }
 
-    fun downloadAndInstallUpdate() {
-        repository.startAppUpdate()
+    fun clearUpdateMessage() {
+        repository.clearUpdateMessage()
     }
 
-    fun updateDaemon() {
-        repository.startDaemonUpdate()
+    fun checkForUpdates(quiet: Boolean = false) {
+        viewModelScope.launch { repository.checkForUpdates(quiet = quiet) }
+    }
+
+    fun downloadAndInstallUpdate(target: PockdRelease? = null) {
+        repository.startAppUpdate(target)
+    }
+
+    fun updateDaemon(target: PockdRelease? = null) {
+        repository.startDaemonUpdate(target)
+    }
+
+    fun updateAll() {
+        repository.startUpdateAll()
     }
 
     fun resizeRootfs(targetMb: Long) {

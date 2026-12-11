@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: 2026 pockd Contributors
 # SPDX-License-Identifier: Apache-2.0
 
+import base64
+import os
 import struct
 import zlib
 
@@ -494,3 +496,73 @@ def render_png(code, scale=8, quiet=QUIET_ZONE):
 def _png_chunk(kind, payload):
     return struct.pack(">I", len(payload)) + kind + payload + \
         struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF)
+
+
+QR_STYLES = ("auto", "iterm", "kitty", "blocks", "plain")
+
+
+def detect_inline_graphics(env=None, is_tty=False):
+    if not is_tty:
+        return "blocks"
+    mapping = os.environ if env is None else env
+    if mapping.get("TMUX") or mapping.get("STY"):
+        return "blocks"
+    term_program = (mapping.get("TERM_PROGRAM") or "").lower()
+    term = (mapping.get("TERM") or "").lower()
+    if mapping.get("KITTY_WINDOW_ID") or term_program == "ghostty" or \
+            term in ("xterm-kitty", "xterm-ghostty"):
+        return "kitty"
+    if term_program in ("iterm.app", "wezterm"):
+        return "iterm"
+    return "blocks"
+
+
+def render_plain_blocks(code, quiet=QUIET_ZONE, invert=True):
+    size = code.size
+    width = size + quiet * 2
+    glyphs = {(False, False): " ", (True, False): "▀", (False, True): "▄",
+              (True, True): "█"}
+    lines = []
+    row = -quiet
+    while row < size + quiet:
+        cells = []
+        for column in range(-quiet, size + quiet):
+            top = code.module(column, row)
+            bottom = code.module(column, row + 1)
+            if invert:
+                top = not top
+                bottom = not bottom
+            cells.append(glyphs[(top, bottom)])
+        lines.append("".join(cells))
+        row += 2
+    return "\n".join(lines), width
+
+
+def render_iterm_inline(code, scale=8, quiet=QUIET_ZONE, rows=16):
+    png = render_png(code, scale=scale, quiet=quiet)
+    encoded = base64.b64encode(png).decode("ascii")
+    name_b64 = base64.b64encode(b"pockd-qr.png").decode("ascii")
+    return "\x1b]1337;File=name=%s;size=%d;inline=1;height=%d;preserveAspectRatio=1:%s\x07" % (
+        name_b64,
+        len(png),
+        max(8, int(rows)),
+        encoded,
+    )
+
+
+def render_kitty_inline(code, scale=8, quiet=QUIET_ZONE, rows=16):
+    png = render_png(code, scale=scale, quiet=quiet)
+    encoded = base64.b64encode(png).decode("ascii")
+    chunks = []
+    step = 4096
+    total = len(encoded)
+    for offset in range(0, total, step):
+        piece = encoded[offset:offset + step]
+        more = 1 if offset + step < total else 0
+        if offset == 0:
+            chunks.append("\x1b_Ga=T,f=100,r=%d,q=2,m=%d;%s\x1b\\" % (
+                max(8, int(rows)), more, piece
+            ))
+        else:
+            chunks.append("\x1b_Gm=%d;%s\x1b\\" % (more, piece))
+    return "".join(chunks)

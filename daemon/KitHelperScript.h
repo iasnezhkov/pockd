@@ -7,9 +7,9 @@
 
 namespace pockd {
 
-inline constexpr int kKitHelperVersion = 5;
+inline constexpr int kKitHelperVersion = 6;
 inline constexpr const char* kKitHelperPath = "usr/local/bin/pockd-kit";
-inline constexpr const char* kKitHelperSha256 = "d79a4c934312b2aa2eb4edc4e5272e0749650c6cd8c4e914798a98055ab30260";
+inline constexpr const char* kKitHelperSha256 = "3266dd9e54cf9c128a90ece8281c31e4cb3e54140284a76b31d5840a1a5caf59";
 
 inline constexpr const char* kKitHelperScript = R"POCKDKIT(#!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 pockd Contributors
@@ -20,7 +20,9 @@ import hashlib
 import json
 import os
 import re
+import select
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -28,7 +30,7 @@ import sys
 import tarfile
 import time
 
-HELPER_VERSION = 5
+HELPER_VERSION = 6
 CATALOG_VERSION = 3
 PROBE_SCHEMA = 1
 
@@ -198,6 +200,8 @@ _LAST_ERROR = ""
 def report(message):
     global _LAST_ERROR
     _LAST_ERROR = str(message)
+    if _ACTIVE_PROGRESS is not None and _ACTIVE_PROGRESS.is_tty and _ACTIVE_PROGRESS.drawn_lines > 0:
+        return
     try:
         sys.stderr.write("pockd-kit: %s\n" % message)
         sys.stderr.flush()
@@ -308,10 +312,59 @@ def parse_content_length(header_path):
     return found
 
 
+SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+ANSI_RESET = "\x1b[0m"
+ANSI_BOLD = "\x1b[1m"
+ANSI_DIM = "\x1b[2m"
+ANSI_GREEN = "\x1b[32m"
+ANSI_CYAN = "\x1b[36m"
+ANSI_RED = "\x1b[31m"
+
+
+def visible_trim(text, limit):
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    if limit <= 1:
+        return text[:limit]
+    return text[: limit - 1] + "…"
+
+
+def default_step_labels(entry, steps):
+    method = entry["method"]
+    if method == METHOD_VENDOR_RELEASE:
+        return [
+            "Fetch release manifest",
+            "Download %s" % entry["title"],
+            "Verify checksum",
+            "Install binary & PATH",
+        ]
+    if method == METHOD_NATIVE_TARBALL:
+        return [
+            "Download %s" % entry["title"],
+            "Verify checksum",
+            "Extract & install binary",
+        ]
+    if method == METHOD_NPM_HOME:
+        if any(step.get("bootstrap_node22") for step in steps):
+            return [
+                "Install Node.js %s" % PINNED_NODE_VERSION,
+                "Install %s" % entry["title"],
+            ]
+        return ["Install %s" % entry["title"]]
+    return [
+        "Update package index",
+        "Install %s" % entry["title"],
+        "Clean package cache",
+    ][: max(1, len(steps))]
+
+
 class ProgressReporter:
-    def __init__(self, kit_id, title, total_steps):
+    def __init__(self, kit_id, title, total_steps, step_labels=None, subtitle=""):
         self.kit_id = kit_id
         self.title = title
+        self.subtitle = subtitle
         self.total_steps = max(1, int(total_steps))
         self.step = 0
         self.phase = "init"
@@ -325,14 +378,39 @@ class ProgressReporter:
         self.last_bridge_pct = -2
         self.bar_drawn = False
         self.is_tty = bool(getattr(sys.stdout, "isatty", lambda: False)())
+        self.drawn_lines = 0
+        self.cursor_hidden = False
+        self.spinner_idx = 0
+        self.tail_lines = []
+        self.error_reason = ""
+        self.finished = False
+        self.failed = False
+        labels = list(step_labels or ())
+        self.steps = []
+        for idx in range(self.total_steps):
+            lbl = labels[idx] if idx < len(labels) else ("Step %d" % (idx + 1))
+            self.steps.append({"label": lbl, "state": "pending", "detail": ""})
+
+    def _term_cols(self):
+        cols = None
+        if os.environ.get("COLUMNS", "").isdigit():
+            cols = int(os.environ["COLUMNS"])
+        elif self.is_tty:
+            try:
+                cols = os.get_terminal_size(sys.stdout.fileno()).columns
+            except (OSError, ValueError):
+                cols = None
+        if cols is None:
+            try:
+                cols = shutil.get_terminal_size((56, 24)).columns
+            except OSError:
+                cols = 56
+        return max(20, min(120, cols))
 
     def _clear_bar(self):
-        if self.bar_drawn:
+        if self.bar_drawn and not self.is_tty:
             try:
-                if self.is_tty:
-                    sys.stdout.write("\r\033[K")
-                else:
-                    sys.stdout.write("\n")
+                sys.stdout.write("\n")
                 sys.stdout.flush()
             except (BrokenPipeError, OSError):
                 pass
@@ -340,6 +418,160 @@ class ProgressReporter:
 
     def clear_download_bar(self):
         self._clear_bar()
+
+    def suspend_live(self):
+        if not self.is_tty:
+            return
+        if self.cursor_hidden:
+            try:
+                sys.stdout.write("\x1b[?25h")
+                sys.stdout.flush()
+            except (BrokenPipeError, OSError):
+                pass
+            self.cursor_hidden = False
+        self.drawn_lines = 0
+
+    def close(self):
+        if self.is_tty and self.cursor_hidden:
+            try:
+                sys.stdout.write("\x1b[?25h")
+                sys.stdout.flush()
+            except (BrokenPipeError, OSError):
+                pass
+            self.cursor_hidden = False
+
+    def _build_live_lines(self):
+        cols = self._term_cols()
+        max_w = cols - 1
+        lines = []
+        head = "pockd-kit · %s" % self.title
+        if self.subtitle and len(head) + len(self.subtitle) + 4 <= max_w:
+            lines.append(
+                "%s%s%s  %s%s%s"
+                % (ANSI_BOLD, head, ANSI_RESET, ANSI_DIM, self.subtitle, ANSI_RESET)
+            )
+        else:
+            lines.append("%s%s%s" % (ANSI_BOLD, visible_trim(head, max_w), ANSI_RESET))
+
+        spin = SPINNER_FRAMES[self.spinner_idx % len(SPINNER_FRAMES)]
+        for idx, item in enumerate(self.steps):
+            state = item["state"]
+            lbl = item["label"]
+            det = item["detail"]
+            if state == "done":
+                glyph = "%s✓%s" % (ANSI_GREEN, ANSI_RESET)
+                text_style = ""
+            elif state == "running":
+                glyph = "%s%s%s" % (ANSI_CYAN, spin, ANSI_RESET)
+                text_style = ANSI_BOLD
+            elif state == "failed":
+                glyph = "%s✕%s" % (ANSI_RED, ANSI_RESET)
+                text_style = ANSI_RED
+            else:
+                glyph = "%s○%s" % (ANSI_DIM, ANSI_RESET)
+                text_style = ANSI_DIM
+            avail = max_w - 4
+            if det and avail > 18:
+                det_trim = visible_trim(det, min(22, avail // 2))
+                lbl_trim = visible_trim(lbl, max(8, avail - len(det_trim) - 2))
+                pad = max(2, avail - len(lbl_trim) - len(det_trim))
+                lines.append(
+                    "  %s %s%s%s%s%s%s%s"
+                    % (glyph, text_style, lbl_trim, ANSI_RESET, " " * pad, ANSI_DIM, det_trim, ANSI_RESET)
+                )
+            else:
+                lines.append(
+                    "  %s %s%s%s" % (glyph, text_style, visible_trim(lbl, avail), ANSI_RESET)
+                )
+            if state == "running" and self.download_active and (idx + 1) == self.step:
+                bar_w = max(10, min(22, max_w - 26))
+                if self.expected_bytes > 0:
+                    ratio = min(1.0, float(self.downloaded_bytes) / float(self.expected_bytes))
+                    pct = int(ratio * 100)
+                    filled = int(ratio * bar_w)
+                    if filled >= bar_w:
+                        bar = "━" * bar_w
+                    else:
+                        bar = "━" * filled + "╺" + "─" * max(0, bar_w - filled - 1)
+                    eta = ""
+                    if self.speed_bps > 0 and self.expected_bytes > self.downloaded_bytes:
+                        eta = " · %s" % format_duration(
+                            (self.expected_bytes - self.downloaded_bytes) / float(self.speed_bps)
+                        )
+                    stat_line = "%3d%% %s/%s" % (
+                        pct,
+                        format_size(self.downloaded_bytes),
+                        format_size(self.expected_bytes),
+                    )
+                    lines.append(
+                        "    %s%s%s %s"
+                        % (ANSI_CYAN, bar, ANSI_RESET, visible_trim(stat_line, max(6, max_w - bar_w - 5)))
+                    )
+                    if self.speed_bps > 0:
+                        speed_line = "%s/s%s" % (format_size(self.speed_bps), eta)
+                        lines.append(
+                            "    %s%s%s" % (ANSI_DIM, visible_trim(speed_line, max_w - 4), ANSI_RESET)
+                        )
+                elif self.downloaded_bytes > 0:
+                    stat_line = "%s · %s/s" % (
+                        format_size(self.downloaded_bytes),
+                        format_size(self.speed_bps),
+                    )
+                    lines.append(
+                        "    %s%s%s" % (ANSI_CYAN, visible_trim(stat_line, max_w - 4), ANSI_RESET)
+                    )
+
+        if not self.finished and not self.failed:
+            for tail in self.tail_lines[-2:]:
+                lines.append("  %s› %s%s" % (ANSI_DIM, visible_trim(tail, max_w - 4), ANSI_RESET))
+            if not self.tail_lines:
+                lines.append("  %sCtrl+C to cancel%s" % (ANSI_DIM, ANSI_RESET))
+        elif self.failed and self.error_reason:
+            lines.append(
+                "  %s%s%s" % (ANSI_RED, visible_trim(self.error_reason, max_w - 2), ANSI_RESET)
+            )
+        return lines
+
+    def _render_live(self, restore_cursor=False):
+        if not self.is_tty:
+            return
+        lines = self._build_live_lines()
+        buf = []
+        if not restore_cursor and not self.cursor_hidden:
+            buf.append("\x1b[?25l")
+            self.cursor_hidden = True
+        if self.drawn_lines > 0:
+            buf.append("\x1b[%dA" % self.drawn_lines)
+        for line in lines:
+            buf.append("\r\x1b[2K" + line + "\n")
+        extra = self.drawn_lines - len(lines)
+        if extra > 0:
+            for _ in range(extra):
+                buf.append("\r\x1b[2K\n")
+            buf.append("\x1b[%dA" % extra)
+        if restore_cursor and self.cursor_hidden:
+            buf.append("\x1b[?25h")
+            self.cursor_hidden = False
+        self.drawn_lines = len(lines)
+        try:
+            sys.stdout.write("".join(buf))
+            sys.stdout.flush()
+        except (BrokenPipeError, OSError):
+            pass
+
+    def tick_spinner(self):
+        self.spinner_idx += 1
+        self._render_live()
+
+    def note_output(self, raw_line):
+        cleaned = sanitize_bridge_text(raw_line, 120)
+        if not cleaned:
+            return
+        self.tail_lines.append(cleaned)
+        if len(self.tail_lines) > 20:
+            self.tail_lines = self.tail_lines[-20:]
+        self.spinner_idx += 1
+        self._render_live()
 
     def _publish(self, state, detail="", force=False):
         now = time.monotonic()
@@ -386,10 +618,23 @@ class ProgressReporter:
         self.downloaded_bytes = 0
         self.speed_bps = 0
         self.download_active = bool(download)
-        suffix = (" (%s)" % detail) if detail else ""
-        if self.download_active and self.expected_bytes > 0 and not suffix:
-            suffix = " (%s)" % format_size(self.expected_bytes)
-        emit("  [%d/%d] %s%s" % (self.step, self.total_steps, self.label, suffix))
+        self.tail_lines = []
+        for idx, item in enumerate(self.steps):
+            if idx + 1 < self.step:
+                item["state"] = "done"
+            elif idx + 1 == self.step:
+                item["label"] = label
+                item["state"] = "running"
+                item["detail"] = detail
+            else:
+                item["state"] = "pending"
+        if self.is_tty:
+            self._render_live()
+        else:
+            suffix = (" (%s)" % detail) if detail else ""
+            if self.download_active and self.expected_bytes > 0 and not suffix:
+                suffix = " (%s)" % format_size(self.expected_bytes)
+            emit("  [%d/%d] %s%s" % (self.step, self.total_steps, self.label, suffix))
         self._publish("running", detail=detail, force=True)
 
     def update_download(self, downloaded, total, speed_bps):
@@ -397,36 +642,9 @@ class ProgressReporter:
         if total and total > 0:
             self.expected_bytes = int(total)
         self.speed_bps = max(0, int(speed_bps))
-        if self.expected_bytes > 0:
-            ratio = min(1.0, float(self.downloaded_bytes) / float(self.expected_bytes))
-            pct = int(ratio * 100)
-            filled = int(ratio * 20)
-            bar = "#" * filled + "-" * (20 - filled)
-            eta = ""
-            if self.speed_bps > 0 and self.expected_bytes > self.downloaded_bytes:
-                eta = "  ETA %s" % format_duration(
-                    (self.expected_bytes - self.downloaded_bytes) / float(self.speed_bps)
-                )
-            line = "        [%s] %3d%%  %s / %s  %s/s%s" % (
-                bar,
-                pct,
-                format_size(self.downloaded_bytes),
-                format_size(self.expected_bytes),
-                format_size(self.speed_bps),
-                eta,
-            )
-        else:
-            line = "        %s downloaded  %s/s" % (
-                format_size(self.downloaded_bytes),
-                format_size(self.speed_bps),
-            )
-        try:
-            if self.is_tty:
-                sys.stdout.write("\r\033[K" + line)
-                sys.stdout.flush()
-                self.bar_drawn = True
-        except (BrokenPipeError, OSError):
-            pass
+        self.spinner_idx += 1
+        if self.is_tty:
+            self._render_live()
         self._publish("running", force=False)
 
     def finish_step(self, summary=""):
@@ -435,25 +653,50 @@ class ProgressReporter:
         final_total = self.expected_bytes
         self._clear_bar()
         self.download_active = False
-        if was_download and final_bytes > 0:
-            size_text = format_size(final_total or final_bytes)
-            emit("        ok · %s" % (summary or size_text))
-        elif summary:
-            emit("        ok · %s" % summary)
-        self._publish("running", detail=summary or self.detail, force=True)
+        final_detail = summary
+        if not final_detail and was_download and final_bytes > 0:
+            final_detail = format_size(final_total or final_bytes)
+        if 1 <= self.step <= len(self.steps):
+            self.steps[self.step - 1]["state"] = "done"
+            if final_detail:
+                self.steps[self.step - 1]["detail"] = final_detail
+        if self.is_tty:
+            self._render_live()
+        elif final_detail:
+            emit("        ok · %s" % final_detail)
+        self._publish("running", detail=final_detail or self.detail, force=True)
 
     def finish(self, version):
         self._clear_bar()
         self.download_active = False
+        self.finished = True
         self.step = self.total_steps
         self.phase = "done"
         self.label = "Ready"
+        for item in self.steps:
+            item["state"] = "done"
+        if self.is_tty:
+            self._render_live(restore_cursor=True)
+            self.close()
         self._publish("done", detail="v%s" % version if version else "ready", force=True)
 
     def fail(self, reason):
         self._clear_bar()
         self.download_active = False
-        self._publish("failed", detail=reason or "install failed", force=True)
+        self.failed = True
+        full_reason = str(reason or "install failed")
+        self.error_reason = sanitize_bridge_text(full_reason, 140)
+        if 1 <= self.step <= len(self.steps):
+            self.steps[self.step - 1]["state"] = "failed"
+        if self.is_tty:
+            self._render_live(restore_cursor=True)
+            self.close()
+            try:
+                sys.stderr.write("pockd-kit: %s\n" % full_reason)
+                sys.stderr.flush()
+            except (BrokenPipeError, OSError):
+                pass
+        self._publish("failed", detail=full_reason, force=True)
 
 
 def active_progress():
@@ -848,6 +1091,8 @@ def run_curl_monitored(argv, merged, progress):
                 avg_bps = float(current_bytes) / elapsed
                 shown_bps = smoothed_bps if smoothed_bps > 0.0 else avg_bps
                 progress.update_download(current_bytes, total_bytes, int(shown_bps))
+            else:
+                progress.tick_spinner()
             if code is not None:
                 break
             if now - started >= STEP_TIMEOUT_SECONDS:
@@ -894,6 +1139,80 @@ def run_curl_monitored(argv, merged, progress):
             pass
 
 
+def run_step_live(argv, merged, progress):
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            argv,
+            env=merged,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+    except OSError as error:
+        report("cannot run %s: %s" % (argv[0], error))
+        return False
+    started = time.monotonic()
+    pending = b""
+    captured = []
+    stream = proc.stdout
+    try:
+        while True:
+            now = time.monotonic()
+            if now - started >= STEP_TIMEOUT_SECONDS:
+                proc.kill()
+                proc.wait()
+                report("step timed out: %s" % argv[0])
+                return False
+            ready, _, _ = select.select([stream], [], [], 0.15)
+            if ready:
+                chunk = os.read(stream.fileno(), 4096)
+                if not chunk:
+                    break
+                pending += chunk
+                while b"\n" in pending or b"\r" in pending:
+                    nl = pending.find(b"\n")
+                    cr = pending.find(b"\r")
+                    cut = nl if (nl >= 0 and (cr < 0 or nl < cr)) else cr
+                    raw_line = pending[:cut].decode("utf-8", errors="replace")
+                    pending = pending[cut + 1 :]
+                    clean = sanitize_bridge_text(raw_line, 140)
+                    if clean:
+                        captured.append(clean)
+                        if len(captured) > 20:
+                            captured = captured[-20:]
+                        progress.note_output(clean)
+            else:
+                if proc.poll() is not None:
+                    break
+                progress.tick_spinner()
+        if pending:
+            clean = sanitize_bridge_text(pending.decode("utf-8", errors="replace"), 140)
+            if clean:
+                captured.append(clean)
+                progress.note_output(clean)
+        proc.wait()
+    except BaseException:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait()
+            except OSError:
+                pass
+        raise
+    finally:
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+    if proc.returncode != 0:
+        detail = captured[-1] if captured else ("step failed with exit %d: %s" % (proc.returncode, argv[0]))
+        report(detail)
+        return False
+    return True
+
+
 def run_step(argv, environment, interactive=False):
     progress = active_progress()
     merged = dict(os.environ)
@@ -906,6 +1225,10 @@ def run_step(argv, environment, interactive=False):
         and argv[-3] == "--output"
     ):
         return run_curl_monitored(argv, merged, progress)
+    if progress is not None and progress.is_tty and not interactive:
+        return run_step_live(argv, merged, progress)
+    if progress is not None and interactive:
+        progress.suspend_live()
     if progress is None:
         emit("+ %s" % quote_argv(argv))
     try:
@@ -1722,7 +2045,9 @@ def bootstrap_node22():
             return False
         if not replace_symlink(tool_target, os.path.join(bin_dir, tool)):
             return False
-    emit("Node.js %s ready in %s" % (PINNED_NODE_VERSION, bin_dir))
+    progress = active_progress()
+    if progress is None or not progress.is_tty:
+        emit("Node.js %s ready in %s" % (PINNED_NODE_VERSION, bin_dir))
     return True
 
 
@@ -1975,10 +2300,13 @@ def install_vendor_agy(entry, libc):
         if not run_step(["install", "-m", "0755", located, target_bin], {}):
             return None
         if not run_step([target_bin, "install"], local_bin_environment()):
-            report(
+            warn = (
                 "Antigravity CLI post-install setup returned non-zero; binary installed at %s"
                 % target_bin
             )
+            report(warn)
+            if progress is not None and progress.is_tty:
+                progress.note_output(warn)
         if progress is not None:
             progress.finish_step("v%s" % meta["version"])
         return meta["version"], meta["url"], meta["sha512"], "sha512"
@@ -2073,7 +2401,10 @@ def install_distro_packages(entry, steps):
         return None
     absent = [tool for tool in VERIFIED_CORE_TOOLS if shutil.which(tool) is None]
     if absent:
-        report("base tools this kit does not install are absent: %s" % " ".join(absent))
+        warn = "base tools this kit does not install are absent: %s" % " ".join(absent)
+        report(warn)
+        if progress is not None and progress.is_tty:
+            progress.note_output(warn)
     return entry["version"]
 
 
@@ -2179,14 +2510,21 @@ def command_install(arguments):
         emit("Re-run with --confirmed to execute this plan.")
         return EXIT_OK
 
-    emit("")
-    emit("pockd-kit · Installing %s" % entry["title"])
-    emit("  %s (%s) · %d MB free · Ctrl+C to cancel" % (
+    subtitle = "%s (%s) · %s free" % (
         distro or "linux",
         libc,
-        probe["free_bytes"] // (1024 * 1024),
-    ))
-    emit("")
+        format_size(probe["free_bytes"]),
+    )
+    has_sudo = any(step["sudo"] for step in steps)
+    if not getattr(sys.stdout, "isatty", lambda: False)() or has_sudo:
+        emit("")
+        emit("pockd-kit · Installing %s" % entry["title"])
+        emit("  %s · Ctrl+C to cancel" % subtitle)
+        if has_sudo:
+            for step in steps:
+                if step["sudo"]:
+                    emit("  %s" % quote_argv(step["argv"]))
+        emit("")
     try:
         time.sleep(CONFIRM_GRACE_SECONDS)
     except KeyboardInterrupt:
@@ -2201,8 +2539,26 @@ def command_install(arguments):
     resolved_url = entry.get("url")
     resolved_digest = entry.get("sha256")
     digest_alg = "sha256"
-    progress = ProgressReporter(entry["id"], entry["title"], step_count_for(entry, steps))
+    labels = default_step_labels(entry, steps)
+    progress = ProgressReporter(
+        entry["id"],
+        entry["title"],
+        step_count_for(entry, steps),
+        step_labels=labels,
+        subtitle=subtitle,
+    )
     _ACTIVE_PROGRESS = progress
+    prev_handlers = {}
+
+    def _on_term_signal(_signum, _frame):
+        progress.close()
+        raise KeyboardInterrupt()
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        try:
+            prev_handlers[sig] = signal.signal(sig, _on_term_signal)
+        except (OSError, ValueError):
+            pass
     try:
         if entry["method"] == METHOD_NPM_HOME:
             version = install_npm_home(entry, steps)
@@ -2222,6 +2578,12 @@ def command_install(arguments):
         announce_failed(entry, "cancelled")
         return EXIT_ABORTED
     finally:
+        for sig, prev in prev_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except (OSError, ValueError):
+                pass
+        progress.close()
         _ACTIVE_PROGRESS = None
     if version is None:
         progress.fail(_LAST_ERROR or "install failed")
@@ -2300,7 +2662,7 @@ if __name__ == "__main__":
     raise SystemExit(main(sys.argv[1:]))
 )POCKDKIT";
 
-inline constexpr std::size_t kKitHelperScriptBytes = 79311;
+inline constexpr std::size_t kKitHelperScriptBytes = 92459;
 
 }
 

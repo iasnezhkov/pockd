@@ -18,6 +18,9 @@ import subprocess
 import sys
 import tarfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import zlib
 
 import pockd_secrets
@@ -29,6 +32,21 @@ EXIT_REJECTED = 4
 EXIT_TIMEOUT = 5
 EXIT_SECRET = 6
 EXIT_VERIFY = 7
+
+HANDOFF_VERSION = "0.3.0-rc3"
+UPDATE_REPO_DEFAULT = "iasnezhkov/pockd"
+UPDATE_ALLOWED_HOSTS = frozenset({
+    "api.github.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "dl.nonbiri.dev",
+})
+UPDATE_MAX_PYZ_BYTES = 2 * 1024 * 1024
+UPDATE_MAX_SUMS_BYTES = 256 * 1024
+UPDATE_MAX_RELEASES_BYTES = 1024 * 1024
+UPDATE_CHECK_TTL_SECONDS = 86400
+UPDATE_CHECK_FILE = "update-check.json"
 
 SCHEMA_VERSION = 1
 ENVELOPE_VERSION = 1
@@ -891,7 +909,7 @@ def _recv_exact(connection, prefix, length, deadline):
     return bytes(buffer)
 
 
-def serve_bundle_once(blob, path_token, bind_ip, port, ttl, report=None):
+def serve_bundle_once(blob, path_token, bind_ip, port, ttl, report=None, on_tick=None):
     listener = socket.socket(socket.AF_INET6 if ":" in bind_ip else socket.AF_INET,
                              socket.SOCK_STREAM)
     try:
@@ -907,10 +925,13 @@ def serve_bundle_once(blob, path_token, bind_ip, port, ttl, report=None):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False
-            listener.settimeout(remaining)
+            listener.settimeout(min(remaining, 0.2) if on_tick is not None else remaining)
             try:
                 connection, _ = listener.accept()
             except (socket.timeout, TimeoutError):
+                if on_tick is not None:
+                    on_tick(max(0.0, deadline - time.monotonic()))
+                    continue
                 return False
             requests += 1
             try:
@@ -951,7 +972,8 @@ def open_uploaded_bundle(blob, key, nonce, expires_at, kid_hex):
     return inflate_raw(plaintext, BUNDLE_TAR_MAX)
 
 
-def receive_bundle_once(key, nonce, expires_at, kid_hex, bind_ip, port, ttl, report=None):
+def receive_bundle_once(key, nonce, expires_at, kid_hex, bind_ip, port, ttl, report=None,
+                        on_tick=None):
     path_token = derive_path_token(key)
     listener = socket.socket(socket.AF_INET6 if ":" in bind_ip else socket.AF_INET,
                              socket.SOCK_STREAM)
@@ -966,10 +988,13 @@ def receive_bundle_once(key, nonce, expires_at, kid_hex, bind_ip, port, ttl, rep
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None
-            listener.settimeout(remaining)
+            listener.settimeout(min(remaining, 0.2) if on_tick is not None else remaining)
             try:
                 connection, _ = listener.accept()
             except (socket.timeout, TimeoutError):
+                if on_tick is not None:
+                    on_tick(max(0.0, deadline - time.monotonic()))
+                    continue
                 return None
             requests += 1
             try:
@@ -1549,3 +1574,244 @@ def build_launch_argv(agent, brief_path, prompt_mode="file", prompt_text="", res
     if agent == "gemini":
         return binary, [agent, "-i", RESUME_SENTENCE % brief_path]
     return binary, [agent, RESUME_SENTENCE % brief_path]
+
+
+def normalize_version(raw):
+    text = (raw or "").strip()
+    if text.startswith(("v", "V")):
+        text = text[1:]
+    return text
+
+
+def compare_versions(left_raw, right_raw):
+    left_clean = normalize_version(left_raw).split("+", 1)[0]
+    right_clean = normalize_version(right_raw).split("+", 1)[0]
+    left_main, _, left_pre = left_clean.partition("-")
+    right_main, _, right_pre = right_clean.partition("-")
+    left_parts = [int(p) if p.isdigit() else 0 for p in left_main.split(".")]
+    right_parts = [int(p) if p.isdigit() else 0 for p in right_main.split(".")]
+    width = max(len(left_parts), len(right_parts), 3)
+    for index in range(width):
+        l_val = left_parts[index] if index < len(left_parts) else 0
+        r_val = right_parts[index] if index < len(right_parts) else 0
+        if l_val != r_val:
+            return -1 if l_val < r_val else 1
+    if left_pre and not right_pre:
+        return -1
+    if not left_pre and right_pre:
+        return 1
+    if left_pre == right_pre:
+        return 0
+    left_ids = left_pre.split(".")
+    right_ids = right_pre.split(".")
+    for index in range(max(len(left_ids), len(right_ids))):
+        if index >= len(left_ids):
+            return -1
+        if index >= len(right_ids):
+            return 1
+        l_id = left_ids[index]
+        r_id = right_ids[index]
+        l_num = int(l_id) if l_id.isdigit() else None
+        r_num = int(r_id) if r_id.isdigit() else None
+        if l_num is not None and r_num is not None:
+            if l_num != r_num:
+                return -1 if l_num < r_num else 1
+        elif l_num is not None:
+            return -1
+        elif r_num is not None:
+            return 1
+        elif l_id != r_id:
+            return -1 if l_id < r_id else 1
+    return 0
+
+
+def is_allowed_release_url(raw_url):
+    if not isinstance(raw_url, str) or not raw_url:
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(raw_url)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    if parsed.username is not None or parsed.password is not None or port is not None:
+        return False
+    host = (parsed.hostname or "").lower()
+    return host in UPDATE_ALLOWED_HOSTS
+
+
+def parse_sha256sums(content):
+    result = {}
+    for raw_line in (content or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) < 2:
+            continue
+        digest = parts[0].lower()
+        if len(digest) != 64 or not HEX_PATTERN.match(digest):
+            continue
+        name = parts[1].strip().lstrip("*").rsplit("/", 1)[-1]
+        if name:
+            result[name] = digest
+    return result
+
+
+def parse_github_releases(json_text, include_prereleases=False):
+    try:
+        items = json.loads(json_text)
+    except ValueError:
+        raise HandoffError("GitHub releases response is not valid json", EXIT_TRANSPORT)
+    if not isinstance(items, list):
+        raise HandoffError("GitHub releases response is not a list", EXIT_TRANSPORT)
+    out = []
+    for entry in items:
+        if not isinstance(entry, dict) or entry.get("draft"):
+            continue
+        prerelease = bool(entry.get("prerelease", False))
+        if prerelease and not include_prereleases:
+            continue
+        tag = str(entry.get("tag_name") or "").strip()
+        if not tag:
+            continue
+        pyz_name = None
+        pyz_url = None
+        sums_url = None
+        for asset in entry.get("assets") or ():
+            if not isinstance(asset, dict):
+                continue
+            name = str(asset.get("name") or "").strip()
+            url = str(asset.get("browser_download_url") or "").strip()
+            if not name or not is_allowed_release_url(url):
+                continue
+            lower = name.lower()
+            if lower == "pockd-handoff.pyz" and pyz_url is None:
+                pyz_name = name
+                pyz_url = url
+            elif lower in ("sha256sums", "sha256sums.txt"):
+                sums_url = url
+        out.append({
+            "tag": tag,
+            "version": normalize_version(tag),
+            "prerelease": prerelease,
+            "pyz_name": pyz_name,
+            "pyz_url": pyz_url,
+            "sums_url": sums_url,
+        })
+    out.sort(key=lambda item: _version_sort_key(item["version"]), reverse=True)
+    return out
+
+
+class _VersionSortKey:
+    def __init__(self, version):
+        self.version = version
+
+    def __lt__(self, other):
+        return compare_versions(self.version, other.version) < 0
+
+    def __eq__(self, other):
+        return compare_versions(self.version, other.version) == 0
+
+
+def _version_sort_key(version):
+    return _VersionSortKey(version)
+
+
+class _AllowlistedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        if not is_allowed_release_url(resolved):
+            raise HandoffError("refused redirect to disallowed host", EXIT_REJECTED)
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def https_fetch_bytes(url, max_bytes, timeout=15.0, accept=None):
+    if not is_allowed_release_url(url):
+        raise HandoffError("refused release url %s" % url, EXIT_REJECTED)
+    headers = {"User-Agent": "pockd-handoff/%s" % HANDOFF_VERSION}
+    if accept:
+        headers["Accept"] = accept
+    opener = urllib.request.build_opener(_AllowlistedRedirectHandler())
+    request = urllib.request.Request(url, headers=headers)
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            final_url = response.geturl()
+            if not is_allowed_release_url(final_url):
+                raise HandoffError("refused final release url host", EXIT_REJECTED)
+            chunks = []
+            total = 0
+            while True:
+                piece = response.read(32768)
+                if not piece:
+                    break
+                total += len(piece)
+                if total > max_bytes:
+                    raise HandoffError("downloaded release asset exceeds limit", EXIT_REJECTED)
+                chunks.append(piece)
+            return b"".join(chunks)
+    except HandoffError:
+        raise
+    except urllib.error.HTTPError as error:
+        raise HandoffError("HTTP %d from release server" % error.code, EXIT_TRANSPORT)
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        raise HandoffError("release download failed: %s" % error, EXIT_TRANSPORT)
+
+
+def update_check_cache_path(home=None):
+    base = os.path.join(home or os.path.expanduser("~"), ".cache", "pockd")
+    os.makedirs(base, mode=0o700, exist_ok=True)
+    return os.path.join(base, UPDATE_CHECK_FILE)
+
+
+def has_tracked_changes(repo_dir):
+    code, output = git_output(
+        ["status", "--porcelain", "--untracked-files=no"], repo_dir, allow_failure=True
+    )
+    return code == 0 and bool(output.strip())
+
+
+def try_auto_fetch_commit(repo_dir, commit, timeout=15):
+    if not commit or not COMMIT_PATTERN.match(commit):
+        return False
+    code, _ = git_output(["cat-file", "-e", commit + "^{commit}"], repo_dir, allow_failure=True)
+    if code == 0:
+        return True
+    try:
+        fetch_env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+        completed = subprocess.run(
+            ["git", "-C", repo_dir, "fetch", "--no-tags", "origin"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
+            env=fetch_env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if completed.returncode != 0:
+        return False
+    code, _ = git_output(["cat-file", "-e", commit + "^{commit}"], repo_dir, allow_failure=True)
+    return code == 0
+
+
+ALLOWED_SELF_SUBCOMMANDS = ("--version", "install-skill")
+
+
+def run_self_subcommand(binary_path, subcommand, timeout=15):
+    if subcommand not in ALLOWED_SELF_SUBCOMMANDS:
+        raise HandoffError("unsupported self subcommand %s" % subcommand, EXIT_USAGE)
+    try:
+        completed = subprocess.run(
+            [sys.executable, binary_path, subcommand],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
+        )
+        return completed.returncode, completed.stdout, ""
+    except (OSError, subprocess.SubprocessError) as error:
+        return None, "", str(error)

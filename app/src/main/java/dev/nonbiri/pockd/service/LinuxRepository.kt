@@ -33,6 +33,7 @@ import dev.nonbiri.pockd.protocol.DaemonEvent
 import dev.nonbiri.pockd.protocol.DaemonStatus
 import dev.nonbiri.pockd.protocol.DaemonUpgradeRequiredException
 import dev.nonbiri.pockd.protocol.HandoffCodec
+import dev.nonbiri.pockd.protocol.HandoffPointer
 import dev.nonbiri.pockd.protocol.HandoffCrypto
 import dev.nonbiri.pockd.protocol.HandoffKind
 import dev.nonbiri.pockd.protocol.HandoffLanClient
@@ -186,6 +187,7 @@ class LinuxRepository(context: Context) {
     private val pendingAskSessions = ConcurrentHashMap<String, String>()
     private val kitDoneNotices = ConcurrentHashMap<String, Long>()
     private val kitInstallGeneration = AtomicLong(0L)
+    private val updateCheckGeneration = AtomicLong(0L)
     private val kitsAutoProbed = AtomicBoolean(false)
     private val pendingAskSessionNames: Set<String> get() = pendingAskSessions.values.toSet()
     private val kitMutex = Mutex()
@@ -281,9 +283,34 @@ class LinuxRepository(context: Context) {
     }
 
     fun setIncludePrereleases(enabled: Boolean) {
+        if (stateFlow.value.update.includePrereleases == enabled) {
+            return
+        }
         preferences.edit { putBoolean(KEY_INCLUDE_PRERELEASES, enabled) }
+        updateCheckGeneration.incrementAndGet()
         stateFlow.update { current ->
-            current.copy(update = current.update.copy(includePrereleases = enabled))
+            current.copy(
+                update = current.update.copy(
+                    includePrereleases = enabled,
+                    latestRelease = null,
+                    releases = emptyList(),
+                    appUpdateAvailable = false,
+                    daemonUpdateAvailable = false,
+                    cachedApkReady = false,
+                    message = null,
+                    isError = false,
+                ),
+            )
+        }
+        val active = stateFlow.value.update
+        if (!active.downloading && !active.updatingDaemon && active.updateAllStage == UpdateAllStage.NONE) {
+            scope.launch { checkForUpdates(quiet = true) }
+        }
+    }
+
+    fun clearUpdateMessage() {
+        stateFlow.update { current ->
+            current.copy(update = current.update.copy(message = null, isError = false))
         }
     }
 
@@ -417,6 +444,8 @@ class LinuxRepository(context: Context) {
             appContext.getString(R.string.kit_step_launch_handoff)
         }.getOrDefault("Launch transferred session")
         val existingInstall = stateFlow.value.kitInstall
+        val existingProbe = stateFlow.value.kits
+        val existingHelperSupportsProgress = existingProbe == null || existingProbe.helperVersion >= 5
         if (!forceRestart &&
             existingInstall != null &&
             existingInstall.kitId == id &&
@@ -429,15 +458,19 @@ class LinuxRepository(context: Context) {
                 } else {
                     base
                 }
+                val keepMinimized = (!existingHelperSupportsProgress || pendingHandoff == null || kit.requiresSudo) &&
+                    updated.minimized
                 current.copy(
-                    kitInstall = updated.copy(minimized = kit.requiresSudo && updated.minimized),
+                    kitInstall = updated.copy(minimized = keepMinimized),
                 )
             }
             return KitLaunchOutcome(session, KitLaunchKind.ATTACHED)
         }
         kitDoneNotices.remove(id)
+        ensureServiceRunning()
         val probe = stateFlow.value.kits
         val needsNode22 = probe != null && KitRules.canBootstrapNode22(kit, probe)
+        val helperSupportsProgress = probe == null || probe.helperVersion >= 5
         val known = stateFlow.value.sessions.any { it.name == session } ||
             launchedKits.contains(session)
         val signals = tabActivityFlow.value[session]
@@ -456,7 +489,7 @@ class LinuxRepository(context: Context) {
             needsNode22 = needsNode22,
             pendingHandoff = pendingHandoff,
             handoffStepLabel = handoffStepLabel,
-            minimized = kit.requiresSudo,
+            minimized = pendingHandoff == null || kit.requiresSudo || !helperSupportsProgress,
             generation = generation,
             acceptingEvents = kind != KitLaunchKind.RESTARTED,
         )
@@ -851,16 +884,23 @@ class LinuxRepository(context: Context) {
         outcome
     }
 
-    suspend fun checkForUpdates() {
+    suspend fun checkForUpdates(quiet: Boolean = false) {
+        val generation = updateCheckGeneration.incrementAndGet()
         val includePre = stateFlow.value.update.includePrereleases
         stateFlow.update { current ->
-            current.copy(update = current.update.copy(checking = true, message = null))
+            current.copy(update = current.update.copy(checking = true, message = null, isError = false))
         }
         val fetched = withContext(Dispatchers.IO) {
-            runCatching { AppUpdater.fetchLatestRelease(BuildConfig.GITHUB_REPO, includePre) }
+            runCatching { AppUpdater.fetchReleases(BuildConfig.GITHUB_REPO, includePre) }
+        }
+        if (generation != updateCheckGeneration.get() ||
+            includePre != stateFlow.value.update.includePrereleases
+        ) {
+            return
         }
         fetched.fold(
-            onSuccess = { release ->
+            onSuccess = { releases ->
+                val release = releases.firstOrNull()
                 val daemonVer = stateFlow.value.status.version
                 val appNewer = release != null &&
                     AppUpdater.compareVersions(release.version, BuildConfig.VERSION_NAME) > 0 &&
@@ -869,18 +909,23 @@ class LinuxRepository(context: Context) {
                     (stateFlow.value.daemonUpgradeRequired && release.daemonUrl != null) ||
                         (daemonVer.isNotEmpty() && AppUpdater.compareVersions(release.version, daemonVer) > 0)
                     )
+                val cachedApk = appNewer && AppUpdater.hasCachedApk(appContext, release)
                 stateFlow.update { current ->
                     current.copy(
                         update = current.update.copy(
                             checking = false,
                             latestRelease = release,
+                            releases = releases,
                             appUpdateAvailable = appNewer,
                             daemonUpdateAvailable = daemonNewer,
+                            cachedApkReady = cachedApk,
+                            lastCheckedAtMs = System.currentTimeMillis(),
                             message = if (release == null) "No releases published yet" else null,
+                            isError = false,
                         ),
                     )
                 }
-                if (release != null && !appNewer && !daemonNewer) {
+                if (!quiet && release != null && !appNewer && !daemonNewer) {
                     publishFeedback(Feedback.UPDATE_UP_TO_DATE)
                 }
             },
@@ -889,7 +934,8 @@ class LinuxRepository(context: Context) {
                     current.copy(
                         update = current.update.copy(
                             checking = false,
-                            message = error.message ?: "Update check failed",
+                            message = AppUpdater.friendlyError(error, "Update check failed"),
+                            isError = true,
                         ),
                     )
                 }
@@ -897,24 +943,34 @@ class LinuxRepository(context: Context) {
         )
     }
 
-    fun startAppUpdate() {
-        scope.launch { downloadAndInstallUpdate() }
+    fun startAppUpdate(target: PockdRelease? = null) {
+        scope.launch { downloadAndInstallUpdate(target) }
     }
 
-    suspend fun downloadAndInstallUpdate() {
+    suspend fun downloadAndInstallUpdate(target: PockdRelease? = null): Boolean {
         if (!updateMutex.tryLock()) {
-            return
+            return false
         }
-        try {
-            val release = stateFlow.value.update.latestRelease ?: return
+        return try {
+            downloadAndInstallUpdateLocked(target)
+        } finally {
+            updateMutex.unlock()
+        }
+    }
+
+    private suspend fun downloadAndInstallUpdateLocked(target: PockdRelease? = null): Boolean {
+        return try {
+            val release = target ?: stateFlow.value.update.latestRelease ?: return false
             AppUpdater.resetCancellation()
             stateFlow.update { current ->
                 current.copy(
                     update = current.update.copy(
                         downloading = true,
+                        activeReleaseTag = release.tag,
                         downloadBytes = 0L,
-                        downloadTotalBytes = -1L,
+                        downloadTotalBytes = release.apkSizeBytes,
                         message = null,
+                        isError = false,
                     ),
                 )
             }
@@ -925,7 +981,7 @@ class LinuxRepository(context: Context) {
                             current.copy(
                                 update = current.update.copy(
                                     downloadBytes = bytes,
-                                    downloadTotalBytes = total,
+                                    downloadTotalBytes = if (total > 0L) total else release.apkSizeBytes,
                                 ),
                             )
                         }
@@ -937,31 +993,45 @@ class LinuxRepository(context: Context) {
                     val outcome = withContext(Dispatchers.Main) {
                         AppUpdater.installApk(appContext, apkFile)
                     }
+                    val failedReason = (outcome as? AppInstallOutcome.Failed)?.reason
+                    val isLatest = release.tag == stateFlow.value.update.latestRelease?.tag
                     stateFlow.update { current ->
                         current.copy(
                             update = current.update.copy(
                                 downloading = false,
+                                activeReleaseTag = null,
                                 downloadBytes = 0L,
                                 downloadTotalBytes = -1L,
-                                message = (outcome as? AppInstallOutcome.Failed)?.reason,
+                                cachedApkReady = if (isLatest) failedReason == null else current.update.cachedApkReady,
+                                message = failedReason,
+                                isError = failedReason != null,
                             ),
                         )
                     }
                     if (outcome is AppInstallOutcome.PermissionRequested) {
                         publishFeedback(Feedback.UPDATE_PERMISSION_REQUIRED)
                     }
+                    failedReason == null
                 },
                 onFailure = { error ->
+                    val msg = if (error is UpdateCancelledException) {
+                        null
+                    } else {
+                        AppUpdater.friendlyError(error, "Download failed")
+                    }
                     stateFlow.update { current ->
                         current.copy(
                             update = current.update.copy(
                                 downloading = false,
+                                activeReleaseTag = null,
                                 downloadBytes = 0L,
                                 downloadTotalBytes = -1L,
-                                message = failureMessage(error, "Download failed"),
+                                message = msg,
+                                isError = msg != null,
                             ),
                         )
                     }
+                    false
                 },
             )
         } finally {
@@ -970,6 +1040,7 @@ class LinuxRepository(context: Context) {
                     current.copy(
                         update = current.update.copy(
                             downloading = false,
+                            activeReleaseTag = null,
                             downloadBytes = 0L,
                             downloadTotalBytes = -1L,
                         ),
@@ -978,43 +1049,97 @@ class LinuxRepository(context: Context) {
                     current
                 }
             }
-            updateMutex.unlock()
         }
     }
 
-    fun startDaemonUpdate() {
-        scope.launch { updateDaemon() }
+    fun startDaemonUpdate(target: PockdRelease? = null) {
+        scope.launch { updateDaemon(target) }
     }
 
-    suspend fun updateDaemon() {
+    fun startUpdateAll() {
+        scope.launch { updateAll() }
+    }
+
+    suspend fun updateAll() {
         if (!updateMutex.tryLock()) {
             return
-        }
-        val acquiredBusy = busyCounter.incrementAndGet() == 1
-        if (acquiredBusy) {
-            stateFlow.update { current -> current.copy(busy = true) }
         }
         try {
             val current = stateFlow.value
             val release = current.update.latestRelease ?: return
+            val canSelfUpdateDaemon = current.update.daemonUpdateAvailable &&
+                current.status.selfUpdateSupported &&
+                !current.daemonUpgradeRequired &&
+                release.daemonUrl != null &&
+                release.daemonSigUrl != null &&
+                release.sumsUrl != null
+            if (canSelfUpdateDaemon) {
+                stateFlow.update { st ->
+                    st.copy(update = st.update.copy(updateAllStage = UpdateAllStage.DAEMON))
+                }
+                val daemonOk = updateDaemonLocked(release)
+                if (!daemonOk || AppUpdater.isCancellationRequested()) {
+                    return
+                }
+            }
+            if (stateFlow.value.update.appUpdateAvailable) {
+                stateFlow.update { st ->
+                    st.copy(update = st.update.copy(updateAllStage = UpdateAllStage.APP))
+                }
+                downloadAndInstallUpdateLocked(release)
+            }
+        } finally {
+            stateFlow.update { st ->
+                if (st.update.updateAllStage != UpdateAllStage.NONE) {
+                    st.copy(update = st.update.copy(updateAllStage = UpdateAllStage.NONE))
+                } else {
+                    st
+                }
+            }
+            updateMutex.unlock()
+        }
+    }
+
+    suspend fun updateDaemon(target: PockdRelease? = null): Boolean {
+        if (!updateMutex.tryLock()) {
+            return false
+        }
+        return try {
+            updateDaemonLocked(target)
+        } finally {
+            updateMutex.unlock()
+        }
+    }
+
+    private suspend fun updateDaemonLocked(target: PockdRelease? = null): Boolean {
+        val acquiredBusy = busyCounter.incrementAndGet() == 1
+        if (acquiredBusy) {
+            stateFlow.update { current -> current.copy(busy = true) }
+        }
+        return try {
+            val current = stateFlow.value
+            val release = target ?: current.update.latestRelease ?: return false
             if (!current.status.selfUpdateSupported) {
                 stateFlow.update { st ->
                     st.copy(
                         update = st.update.copy(
                             message = "In-app daemon update is not supported on this installation",
+                            isError = true,
                         ),
                     )
                 }
-                return
+                return false
             }
             AppUpdater.resetCancellation()
             stateFlow.update { st ->
                 st.copy(
                     update = st.update.copy(
                         updatingDaemon = true,
+                        activeReleaseTag = release.tag,
                         downloadBytes = 0L,
-                        downloadTotalBytes = -1L,
+                        downloadTotalBytes = release.daemonSizeBytes,
                         message = null,
+                        isError = false,
                     ),
                 )
             }
@@ -1025,33 +1150,45 @@ class LinuxRepository(context: Context) {
                             st.copy(
                                 update = st.update.copy(
                                     downloadBytes = bytes,
-                                    downloadTotalBytes = total,
+                                    downloadTotalBytes = if (total > 0L) total else release.daemonSizeBytes,
                                 ),
                             )
                         }
                     }
                 }
             }.getOrElse { error ->
+                val msg = if (error is UpdateCancelledException) {
+                    null
+                } else {
+                    AppUpdater.friendlyError(error, "Daemon download failed")
+                }
                 stateFlow.update { st ->
                     st.copy(
                         update = st.update.copy(
                             updatingDaemon = false,
+                            activeReleaseTag = null,
                             downloadBytes = 0L,
                             downloadTotalBytes = -1L,
-                            message = failureMessage(error, "Daemon download failed"),
+                            message = msg,
+                            isError = msg != null,
                         ),
                     )
                 }
-                if (error !is UpdateCancelledException) {
-                    publishFeedback(Feedback.FAILED, error.message)
+                if (msg != null) {
+                    publishFeedback(Feedback.FAILED, msg)
                 }
-                return
+                return false
             }
             val result = withContext(Dispatchers.IO) { client().selfUpdate(bundle.binaryFile, bundle.sigBytes) }
             runCatching { bundle.binaryFile.delete() }
             result.fold(
                 onSuccess = { outcome ->
                     controller.detach()
+                    launchedKits.clear()
+                    pendingAskIds.clear()
+                    pendingAskSessions.clear()
+                    tabActivityFlow.value = emptyMap()
+                    kitsAutoProbed.set(false)
                     preferences.edit { remove(KEY_SYNCED_CONTEXT_HASH) }
                     LinuxContainerService.stopService(appContext)
                     var restored = false
@@ -1063,7 +1200,16 @@ class LinuxRepository(context: Context) {
                             break
                         }
                     }
-                    refresh()
+                    stateFlow.update { st ->
+                        st.copy(
+                            kits = null,
+                            kitsRefreshing = false,
+                            kitsMessage = null,
+                            kitInstall = null,
+                            usb = st.usb.copy(grants = emptyList(), listed = false),
+                        )
+                    }
+                    refresh(syncService = true)
                     val refreshed = stateFlow.value
                     val verifiedUp = restored || (refreshed.reachable && refreshed.status.version == outcome.version)
                     val latestVer = refreshed.update.latestRelease?.version
@@ -1075,8 +1221,12 @@ class LinuxRepository(context: Context) {
                             tabs = listOf(PtySessionController.DEFAULT_SESSION),
                             update = st.update.copy(
                                 updatingDaemon = false,
+                                activeReleaseTag = null,
+                                downloadBytes = 0L,
+                                downloadTotalBytes = -1L,
                                 daemonUpdateAvailable = if (verifiedUp) stillNeedsDaemon else st.update.daemonUpdateAvailable,
                                 message = if (verifiedUp) null else "Daemon restarted; waiting for reconnection",
+                                isError = !verifiedUp,
                             ),
                         )
                     }
@@ -1085,18 +1235,25 @@ class LinuxRepository(context: Context) {
                     } else {
                         publishFeedback(Feedback.FAILED, "daemon did not reconnect within 6s")
                     }
+                    verifiedUp
                 },
                 onFailure = { error ->
-                    refresh()
+                    refresh(syncService = true)
+                    val msg = AppUpdater.friendlyError(error, "Daemon update failed")
                     stateFlow.update { st ->
                         st.copy(
                             update = st.update.copy(
                                 updatingDaemon = false,
-                                message = error.message ?: "Daemon update failed",
+                                activeReleaseTag = null,
+                                downloadBytes = 0L,
+                                downloadTotalBytes = -1L,
+                                message = msg,
+                                isError = true,
                             ),
                         )
                     }
-                    publishFeedback(Feedback.FAILED, error.message)
+                    publishFeedback(Feedback.FAILED, msg)
+                    false
                 },
             )
         } finally {
@@ -1105,6 +1262,7 @@ class LinuxRepository(context: Context) {
                     current.copy(
                         update = current.update.copy(
                             updatingDaemon = false,
+                            activeReleaseTag = null,
                             downloadBytes = 0L,
                             downloadTotalBytes = -1L,
                         ),
@@ -1116,7 +1274,6 @@ class LinuxRepository(context: Context) {
             if (busyCounter.decrementAndGet() == 0) {
                 stateFlow.update { current -> current.copy(busy = false) }
             }
-            updateMutex.unlock()
         }
     }
 
@@ -1586,6 +1743,9 @@ class LinuxRepository(context: Context) {
     }
 
     fun importHandoffPayload(raw: String) {
+        if (stateFlow.value.handoff.busy) {
+            return
+        }
         val outcome = runCatching { HandoffReader.classify(raw, pairingStore.keys()) }
         outcome.fold(
             onSuccess = { scan ->
@@ -1635,22 +1795,28 @@ class LinuxRepository(context: Context) {
                     }
 
                     is HandoffScan.Pointer -> {
+                        val senderLabel = pairingStore.labelFor(scan.pointer.kidHex)
+                        val autoFetch = scan.pointer.verified && senderLabel != null
                         stateFlow.update { current ->
                             current.copy(
                                 handoff = current.handoff.copy(
                                     scanOpen = false,
                                     pasteOpen = false,
+                                    stage = if (autoFetch) HandoffStage.FETCHING else HandoffStage.IDLE,
                                     message = null,
                                     notice = null,
                                     preview = HandoffReader.pointerPreview(
                                         scan.pointer,
-                                        pairingStore.labelFor(scan.pointer.kidHex),
+                                        senderLabel,
                                     ),
                                 ),
                             )
                         }
                         if (stateFlow.value.status.isRunning && !stateFlow.value.kitsRefreshing) {
                             scope.launch { refreshKits() }
+                        }
+                        if (autoFetch) {
+                            scope.launch { fetchHandoffBundle(expectedPointer = scan.pointer) }
                         }
                     }
                 }
@@ -1681,18 +1847,45 @@ class LinuxRepository(context: Context) {
         )
     }
 
-    suspend fun fetchHandoffBundle(): Result<Unit> = handoffMutex.withLock {
+    suspend fun fetchHandoffBundle(expectedPointer: HandoffPointer? = null): Result<Unit> = handoffMutex.withLock {
         val preview = stateFlow.value.handoff.preview
             ?: return@withLock Result.failure(IllegalStateException("no handoff is pending"))
         val pointer = preview.pointer
             ?: return@withLock Result.failure(IllegalStateException("no handoff pointer is pending"))
+        if (expectedPointer != null && pointer != expectedPointer) {
+            return@withLock Result.success(Unit)
+        }
+        if (preview.fetched) {
+            stateFlow.update { current ->
+                current.copy(handoff = current.handoff.copy(stage = HandoffStage.IDLE))
+            }
+            return@withLock Result.success(Unit)
+        }
         if (pointer.expired(System.currentTimeMillis() / 1000L,
                 HandoffPointerCodec.CLOCK_SKEW_SECONDS)
         ) {
-            return@withLock Result.failure(IllegalStateException("this handoff pointer expired"))
+            val expiredMsg = "this handoff pointer expired"
+            stateFlow.update { current ->
+                if (current.handoff.preview?.pointer == pointer) {
+                    current.copy(
+                        handoff = current.handoff.copy(
+                            stage = HandoffStage.IDLE,
+                            message = expiredMsg,
+                        ),
+                    )
+                } else {
+                    current
+                }
+            }
+            return@withLock Result.failure(IllegalStateException(expiredMsg))
         }
         stateFlow.update { current ->
-            current.copy(handoff = current.handoff.copy(stage = HandoffStage.FETCHING))
+            current.copy(
+                handoff = current.handoff.copy(
+                    stage = HandoffStage.FETCHING,
+                    message = null,
+                ),
+            )
         }
         val outcome = withContext(Dispatchers.IO) {
             runCatching {
@@ -1702,32 +1895,45 @@ class LinuxRepository(context: Context) {
         }
         outcome.fold(
             onSuccess = { tar ->
+                var applied = false
                 stateFlow.update { current ->
-                    current.copy(
-                        handoff = current.handoff.copy(
-                            stage = HandoffStage.IDLE,
-                            preview = HandoffReader.bundlePreview(
-                                pointer,
-                                tar,
-                                pairingStore.labelFor(pointer.kidHex),
+                    if (current.handoff.preview?.pointer == pointer) {
+                        applied = true
+                        current.copy(
+                            handoff = current.handoff.copy(
+                                stage = HandoffStage.IDLE,
+                                message = null,
+                                preview = HandoffReader.bundlePreview(
+                                    pointer,
+                                    tar,
+                                    pairingStore.labelFor(pointer.kidHex),
+                                ),
                             ),
-                        ),
-                    )
+                        )
+                    } else {
+                        current
+                    }
                 }
-                pendingBundle = tar
-                if (stateFlow.value.status.isRunning && !stateFlow.value.kitsRefreshing) {
-                    scope.launch { refreshKits() }
+                if (applied) {
+                    pendingBundle = tar
+                    if (stateFlow.value.status.isRunning && !stateFlow.value.kitsRefreshing) {
+                        scope.launch { refreshKits() }
+                    }
                 }
                 Result.success(Unit)
             },
             onFailure = { error ->
                 stateFlow.update { current ->
-                    current.copy(
-                        handoff = current.handoff.copy(
-                            stage = HandoffStage.IDLE,
-                            message = error.message,
-                        ),
-                    )
+                    if (current.handoff.preview?.pointer == pointer) {
+                        current.copy(
+                            handoff = current.handoff.copy(
+                                stage = HandoffStage.IDLE,
+                                message = error.message,
+                            ),
+                        )
+                    } else {
+                        current
+                    }
                 }
                 Result.failure(error)
             },
@@ -1946,9 +2152,6 @@ class LinuxRepository(context: Context) {
             }
         }
     }
-
-    private fun failureMessage(error: Throwable, fallback: String): String? =
-        if (error is UpdateCancelledException) null else error.message ?: fallback
 
     private suspend fun <T> guarded(block: suspend () -> Result<T>): Result<T> {
         if (busyCounter.incrementAndGet() == 1) {

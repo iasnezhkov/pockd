@@ -1554,6 +1554,7 @@ private fun ControlsScreen(
                                 onOpenKits = onOpenKits,
                                 onOpenUsb = onOpenUsb,
                                 onOpenSenders = onOpenSenders,
+                                onOpenUpdates = { onSelectTab(ControlsTab.SYSTEM) },
                                 onClose = onClose,
                             )
                         }
@@ -1667,12 +1668,17 @@ private fun ContainerTabContent(
     onOpenKits: () -> Unit,
     onOpenUsb: () -> Unit,
     onOpenSenders: () -> Unit,
+    onOpenUpdates: () -> Unit,
     onClose: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val running = state.paired && state.reachable && state.status.isRunning
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        ControlsUpdateBanner(
+            state = state,
+            onOpenUpdates = onOpenUpdates,
+        )
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = CARD_SHAPE,
@@ -2453,186 +2459,10 @@ private fun SystemTabContent(
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        SectionCard(title = stringResource(R.string.label_updates)) {
-            val daemonVersion = state.status.version.ifBlank { "—" }
-            ReadoutRow(
-                stringResource(R.string.label_versions),
-                stringResource(R.string.value_versions, BuildConfig.VERSION_NAME, daemonVersion),
-            )
-            SwitchSettingRow(
-                title = stringResource(R.string.label_include_prereleases),
-                subtitle = null,
-                checked = state.update.includePrereleases,
-                enabled = !state.update.checking && !state.update.downloading && !state.update.updatingDaemon,
-                onCheckedChange = { viewModel.toggleIncludePrereleases() },
-            )
-            val latest = state.update.latestRelease
-            val canSelfUpdateDaemon = latest != null &&
-                state.update.daemonUpdateAvailable &&
-                state.status.selfUpdateSupported &&
-                !state.daemonUpgradeRequired &&
-                latest.daemonUrl != null &&
-                latest.daemonSigUrl != null &&
-                latest.sumsUrl != null
-            if (latest != null && state.update.appUpdateAvailable) {
-                Button(
-                    onClick = viewModel::downloadAndInstallUpdate,
-                    enabled = !state.update.downloading && !state.update.checking && !state.update.updatingDaemon,
-                    shape = INNER_CONTROL_SHAPE,
-                    modifier = Modifier.fillMaxWidth().height(CONTROLS_ACTION_HEIGHT),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                ) {
-                    Text(
-                        text = if (state.update.downloading) {
-                            stringResource(R.string.action_downloading_update)
-                        } else {
-                            stringResource(R.string.action_install_update, latest.tag)
-                        },
-                        style = MaterialTheme.typography.labelLarge,
-                        maxLines = 1,
-                    )
-                }
-            }
-            OutlinedButton(
-                onClick = viewModel::checkForUpdates,
-                enabled = !state.update.checking && !state.update.downloading && !state.update.updatingDaemon,
-                shape = INNER_CONTROL_SHAPE,
-                border = BorderStroke(1.dp, colors.outlineVariant),
-                colors = ButtonDefaults.outlinedButtonColors(
-                    containerColor = colors.surfaceContainerHigh,
-                    contentColor = colors.onSurface,
-                ),
-                modifier = Modifier.fillMaxWidth().height(CONTROLS_ACTION_HEIGHT),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-            ) {
-                Text(
-                    text = when {
-                        state.update.checking -> stringResource(R.string.action_checking_updates)
-                        latest != null && state.update.appUpdateAvailable ->
-                            stringResource(R.string.action_check_again)
-                        else -> stringResource(R.string.action_check_updates)
-                    },
-                    style = MaterialTheme.typography.labelLarge,
-                    maxLines = 1,
-                )
-            }
-            if (state.update.downloading || state.update.updatingDaemon) {
-                val dlBytes = state.update.downloadBytes
-                val dlTotal = state.update.downloadTotalBytes
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    if (dlTotal > 0L) {
-                        val fraction = (dlBytes.toFloat() / dlTotal.toFloat()).coerceIn(0f, 1f)
-                        val pct = (fraction * 100f).roundToInt()
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = "${formatBytes(dlBytes)} / ${formatBytes(dlTotal)}",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = colors.onSurfaceVariant,
-                                modifier = Modifier.weight(1f),
-                                maxLines = 1,
-                            )
-                            Text(
-                                text = "$pct%",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = colors.primary,
-                                maxLines = 1,
-                            )
-                        }
-                        LinearProgressIndicator(
-                            progress = { fraction },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(4.dp)
-                                .clip(CircleShape),
-                            color = colors.primary,
-                            trackColor = colors.surfaceContainerHighest,
-                            gapSize = 0.dp,
-                            drawStopIndicator = {},
-                        )
-                    } else {
-                        if (dlBytes > 0L) {
-                            Text(
-                                text = formatBytes(dlBytes),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = colors.onSurfaceVariant,
-                                maxLines = 1,
-                            )
-                        }
-                        LinearProgressIndicator(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(4.dp)
-                                .clip(CircleShape),
-                            color = colors.primary,
-                            trackColor = colors.surfaceContainerHighest,
-                        )
-                    }
-                    OutlinedButton(
-                        onClick = viewModel::cancelUpdateDownload,
-                        shape = INNER_CONTROL_SHAPE,
-                        border = BorderStroke(1.dp, colors.outlineVariant),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            containerColor = colors.surfaceContainerHigh,
-                            contentColor = colors.onSurface,
-                        ),
-                        modifier = Modifier.fillMaxWidth().height(COMPACT_ACTION_HEIGHT),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.action_cancel),
-                            style = MaterialTheme.typography.labelLarge,
-                            maxLines = 1,
-                        )
-                    }
-                }
-            }
-            if (canSelfUpdateDaemon) {
-                Button(
-                    onClick = viewModel::updateDaemon,
-                    enabled = !state.update.updatingDaemon && !state.update.downloading &&
-                        !state.update.checking && !state.busy,
-                    shape = INNER_CONTROL_SHAPE,
-                    modifier = Modifier.fillMaxWidth().height(CONTROLS_ACTION_HEIGHT),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                ) {
-                    Text(
-                        text = if (state.update.updatingDaemon) {
-                            stringResource(R.string.action_updating_daemon)
-                        } else {
-                            stringResource(R.string.action_update_daemon, latest.tag)
-                        },
-                        style = MaterialTheme.typography.labelLarge,
-                        maxLines = 1,
-                    )
-                }
-            } else if (state.daemonUpgradeRequired) {
-                Text(
-                    text = stringResource(R.string.subtitle_daemon_upgrade_required),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.error,
-                )
-            } else if (latest != null && state.update.daemonUpdateAvailable) {
-                Text(
-                    text = if (state.mode == DaemonMode.UNIX) {
-                        stringResource(R.string.subtitle_daemon_update_rom, latest.tag)
-                    } else {
-                        stringResource(R.string.subtitle_daemon_update_available, latest.tag)
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.primary,
-                )
-            }
-            state.update.message?.let { note ->
-                Text(
-                    text = note,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.onSurfaceVariant,
-                )
-            }
-        }
+        UpdatesCenterCard(
+            state = state,
+            viewModel = viewModel,
+        )
 
         SectionCard(title = stringResource(R.string.label_connection)) {
             val modeText = if (state.mode == DaemonMode.UNIX) {
@@ -3447,7 +3277,7 @@ private fun FsckChip(fsckStatus: String) {
 }
 
 @Composable
-private fun SectionCard(
+internal fun SectionCard(
     title: String,
     modifier: Modifier = Modifier,
     trailing: (@Composable () -> Unit)? = null,
@@ -4000,12 +3830,12 @@ private const val TAB_ACTIVITY_TICK_MS = 1000L
 private val ACTION_HEIGHT = 44.dp
 private const val FEEDBACK_MS = 2600L
 private val CONTROLS_TOP_BAR_HEIGHT = 42.dp
-private val CONTROLS_ACTION_HEIGHT = 36.dp
+internal val CONTROLS_ACTION_HEIGHT = 36.dp
 private val KIT_CARD_ACTION_HEIGHT = 34.dp
-private val COMPACT_ACTION_HEIGHT = 32.dp
+internal val COMPACT_ACTION_HEIGHT = 32.dp
 private val CONTROLS_MAX_WIDTH = 560.dp
-private val CARD_SHAPE = RoundedCornerShape(16.dp)
-private val INNER_CONTROL_SHAPE = RoundedCornerShape(11.dp)
+internal val CARD_SHAPE = RoundedCornerShape(16.dp)
+internal val INNER_CONTROL_SHAPE = RoundedCornerShape(11.dp)
 private const val CONTROLS_ENTER_MS = 150
 private const val CONTROLS_EXIT_MS = 120
 private const val CONTROLS_REFRESH_DELAY_MS = 180L

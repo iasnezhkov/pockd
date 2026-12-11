@@ -3,8 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -119,7 +121,72 @@ def write_private_file(destination, payload):
         os.close(descriptor)
 
 
-def render_qr(payload, max_version, level, invert, destination=None, scale=8):
+SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+
+
+def stdout_styled():
+    return bool(getattr(sys.stdout, "isatty", lambda: False)()) and not os.environ.get("NO_COLOR")
+
+
+def stderr_styled():
+    return bool(getattr(sys.stderr, "isatty", lambda: False)()) and not os.environ.get("NO_COLOR")
+
+
+def format_bytes_human(size):
+    if size < 1024:
+        return "%d B" % size
+    if size < 1024 * 1024:
+        return "%.1f KB" % (size / 1024.0)
+    return "%.1f MB" % (size / (1024.0 * 1024.0))
+
+
+def truncate_line(text, limit):
+    if limit <= 3 or len(text) <= limit:
+        return text
+    return text[:limit - 1] + "…"
+
+
+def emit_qr_header(meta, card_width, styled):
+    if not meta:
+        return
+    inner = max(12, card_width - 4)
+    mode_label = meta.get("mode_label") or "handoff"
+    badge = meta.get("badge") or ""
+    verified = bool(meta.get("verified", False))
+    left_plain = "pockd · %s" % mode_label
+    right_plain = ("● " + badge) if (badge and verified) else (("○ " + badge) if badge else "")
+    gap = inner - len(left_plain) - len(right_plain)
+    if styled:
+        left = "\x1b[1mpockd\x1b[0m \x1b[2m·\x1b[0m \x1b[1m%s\x1b[0m" % mode_label
+        if right_plain:
+            color = "\x1b[38;5;115m" if verified else "\x1b[38;5;214m"
+            right = "%s%s\x1b[0m" % (color, right_plain)
+        else:
+            right = ""
+    else:
+        left = left_plain
+        right = right_plain
+    emit()
+    if gap >= 2 and right:
+        emit("  %s%s%s" % (left, " " * gap, right))
+    elif right:
+        emit("  %s  %s" % (left, right))
+    else:
+        emit("  %s" % left)
+    rule = "─" * inner
+    emit("  \x1b[2m%s\x1b[0m" % rule if styled else "  %s" % rule)
+    primary = meta.get("primary") or ""
+    if primary:
+        trimmed = truncate_line(handoff.sanitize_for_display(primary), inner)
+        emit("  %s" % trimmed)
+    secondary = meta.get("secondary") or ""
+    if secondary:
+        trimmed = truncate_line(handoff.sanitize_for_display(secondary), inner)
+        emit("  \x1b[2m%s\x1b[0m" % trimmed if styled else "  %s" % trimmed)
+
+
+def render_qr(payload, max_version, level, invert, destination=None, scale=8, qr_style="auto",
+              meta=None):
     needed = pockd_qr.required_version(payload, level, pockd_qr.MAX_VERSION)
     if needed is None:
         raise handoff.HandoffError(
@@ -134,9 +201,41 @@ def render_qr(payload, max_version, level, invert, destination=None, scale=8):
         emit("wrote %s (QR v%d, %d modules, mask %d, mode %s)"
              % (destination, code.version, code.size, code.mask, code.mode))
         return code
-    columns = shutil.get_terminal_size((80, 24)).columns
-    if os.environ.get("COLUMNS", "").isdigit():
-        columns = int(os.environ["COLUMNS"])
+    term_size = shutil.get_terminal_size((80, 24))
+    columns = int(os.environ["COLUMNS"]) if os.environ.get("COLUMNS", "").isdigit() \
+        else term_size.columns
+    rows = int(os.environ["LINES"]) if os.environ.get("LINES", "").isdigit() \
+        else term_size.lines
+    styled = stdout_styled()
+    if qr_style == "auto":
+        if os.environ.get("NO_COLOR"):
+            style = "plain"
+        else:
+            style = pockd_qr.detect_inline_graphics(os.environ, is_tty=styled)
+    else:
+        style = qr_style
+    if style in ("iterm", "kitty"):
+        if needed > PNG_MAX_VERSION:
+            raise handoff.HandoffError("payload needs QR version %d, above the maximum" % needed)
+        code = pockd_qr.encode(payload, level, needed, PNG_MAX_VERSION)
+        img_rows = max(12, min(20, rows - 10))
+        approx_cols = img_rows * 2
+        card_width = min(columns, max(54, approx_cols + 8))
+        pad = " " * max(2, (card_width - approx_cols) // 2)
+        emit_qr_header(meta, card_width, styled)
+        emit()
+        if style == "iterm":
+            seq = pockd_qr.render_iterm_inline(code, scale=scale, rows=img_rows)
+        else:
+            seq = pockd_qr.render_kitty_inline(code, scale=scale, rows=img_rows)
+        sys.stdout.write(pad + seq + "\n")
+        sys.stdout.flush()
+        emit()
+        footer = "Scan in pockd · QR v%d (%dx%d, %s inline)" % (
+            code.version, code.size, code.size, style
+        )
+        emit("  \x1b[2m%s\x1b[0m" % footer if styled else "  %s" % footer)
+        return code
     if needed > max_version:
         code_size = needed * 4 + 17
         raise handoff.HandoffError(
@@ -145,18 +244,74 @@ def render_qr(payload, max_version, level, invert, destination=None, scale=8):
             % (needed, code_size, code_size + pockd_qr.QUIET_ZONE * 2, max_version, columns)
         )
     code = pockd_qr.encode(payload, level, needed, max_version)
-    art, width = pockd_qr.render_half_blocks(code, invert=invert)
+    if style == "plain":
+        art, width = pockd_qr.render_plain_blocks(code, invert=not invert)
+    else:
+        art, width = pockd_qr.render_half_blocks(code, invert=invert)
     if width > columns:
         raise handoff.HandoffError(
             "the QR needs %d terminal columns but this terminal has %d; widen the window, "
             "use --png, or use \"pockd-handoff send\"" % (width, columns)
         )
+    card_width = min(columns, max(width + 4, 56))
+    pad = " " * max(0, (card_width - width) // 2)
+    emit_qr_header(meta, card_width, styled and style != "plain")
     emit()
-    emit(art)
+    if pad:
+        emit("\n".join(pad + line for line in art.splitlines()))
+    else:
+        emit(art)
     emit()
-    emit("QR v%d, %d modules, EC %s, mask %d, mode %s, %d columns"
-         % (code.version, code.size, code.level, code.mask, code.mode, width))
+    footer = "Scan in pockd · QR v%d (%dx%d, %d columns)" % (
+        code.version, code.size, code.size, width
+    )
+    emit("  \x1b[2m%s\x1b[0m" % footer if (styled and style != "plain") else "  %s" % footer)
     return code
+
+
+class LiveWaitSpinner:
+    def __init__(self, label, endpoint):
+        self.label = label
+        self.endpoint = endpoint
+        self.active = stderr_styled()
+        self.tick_index = 0
+        self.started = False
+
+    def tick(self, remaining):
+        if not self.active:
+            return
+        if not self.started:
+            sys.stderr.write("\x1b[?25l")
+            self.started = True
+        glyph = SPINNER_FRAMES[self.tick_index % len(SPINNER_FRAMES)]
+        self.tick_index += 1
+        secs = max(0, int(remaining + 0.9))
+        term_cols = shutil.get_terminal_size((80, 24)).columns
+        if os.environ.get("COLUMNS", "").isdigit():
+            term_cols = int(os.environ["COLUMNS"])
+        max_body = max(12, term_cols - 5)
+        body = truncate_line(
+            "%s · %s · %ds left  (Ctrl+C to cancel)" % (self.label, self.endpoint, secs),
+            max_body,
+        )
+        sys.stderr.write("\r\x1b[2K  \x1b[38;5;115m%s\x1b[0m %s" % (glyph, body))
+        sys.stderr.flush()
+
+    def finish(self, ok, message):
+        if not self.active:
+            return
+        icon = "\x1b[38;5;115m✓\x1b[0m" if ok else "\x1b[38;5;203m✗\x1b[0m"
+        sys.stderr.write("\r\x1b[2K  %s %s\n" % (icon, message))
+        if self.started:
+            sys.stderr.write("\x1b[?25h")
+            self.started = False
+        sys.stderr.flush()
+
+    def close(self):
+        if self.active and self.started:
+            sys.stderr.write("\r\x1b[2K\x1b[?25h")
+            sys.stderr.flush()
+            self.started = False
 
 
 UNPINNED_DIGEST = b"\x00" * 32
@@ -168,8 +323,9 @@ def open_image_file(path):
         report("saved QR image to %s (%s)" % (path, detail))
 
 
-def present_qr(args, payload, max_version=PNG_MAX_VERSION, identifier=None):
+def present_qr(args, payload, max_version=PNG_MAX_VERSION, identifier=None, meta=None):
     opened_path = None
+    qr_style = getattr(args, "qr_style", "auto")
     if getattr(args, "open", False) and not args.png:
         if identifier:
             opened_path = handoff.handoff_path(identifier, ".png")
@@ -186,7 +342,7 @@ def present_qr(args, payload, max_version=PNG_MAX_VERSION, identifier=None):
             open_image_file(args.png)
         if not args.qr:
             return opened_path
-    render_qr(payload, max_version, args.ec, args.qr_invert)
+    render_qr(payload, max_version, args.ec, args.qr_invert, qr_style=qr_style, meta=meta)
     return opened_path
 
 
@@ -303,6 +459,14 @@ def command_brief(args):
     identifier = handoff.new_handoff_id()
     record_emit(identifier, "brief", payload, brief.get("title") or brief["repo"])
     handoff.prune_handoff_dir()
+    short_commit = ("@" + brief["commit"][:7]) if brief.get("commit") else ""
+    card_meta = {
+        "mode_label": "offline brief",
+        "badge": ("PKD1 · " + label) if label else "PKD1 · unverified",
+        "verified": bool(label),
+        "primary": "%s · %s%s · %s" % (brief["repo"], brief["branch"], short_commit, brief["agent"]),
+        "secondary": brief.get("title") or brief["prompt"].splitlines()[0],
+    }
     explicit_local = bool(args.qr or args.png or getattr(args, "open", False))
     if args.show:
         code, delivered = bridge_show_qr("brief", payload, brief.get("title") or brief["repo"],
@@ -313,12 +477,14 @@ def command_brief(args):
         if args.text:
             emit(payload)
         elif explicit_local or delivered == 0:
-            present_qr(args, payload, args.max_version, identifier=identifier)
+            present_qr(args, payload, args.max_version, identifier=identifier, meta=card_meta)
     elif args.text:
         emit(payload)
     else:
-        present_qr(args, payload, args.max_version, identifier=identifier)
-    emit("handoff %s signed by %s" % (identifier, label or "nobody (unverified sender)"))
+        present_qr(args, payload, args.max_version, identifier=identifier, meta=card_meta)
+    signed_line = "handoff %s signed by %s" % (identifier, label or "nobody (unverified sender)")
+    plain_styled = stdout_styled() and getattr(args, "qr_style", "auto") != "plain"
+    emit("  \x1b[2m%s\x1b[0m" % signed_line if plain_styled else signed_line)
     return handoff.EXIT_OK
 
 
@@ -353,6 +519,8 @@ def build_bundle_members(args, snapshot, allowed):
         commit=snapshot["commit"],
         url=snapshot["url"],
         title=args.title or "",
+        done=getattr(args, "done", None),
+        next_steps=getattr(args, "next", None),
     )
     brief, redactions = handoff.gate_brief(brief, allowed, args.redact)
     if redactions:
@@ -442,7 +610,7 @@ def command_send(args):
     label, key = active_pair_key(pair_key_path(), args.key_label)
     sealed = handoff.seal_bundle(tar_bytes, key, args.ttl)
     bind_ip = handoff.resolve_bind_address(args.bind)
-    state = {"opened_path": None}
+    state = {"opened_path": None, "spinner": None}
 
     def announce(port):
         pointer = handoff.build_pointer("get", bind_ip, port, sealed["key"], sealed["nonce"],
@@ -451,32 +619,71 @@ def command_send(args):
         state["pointer"] = pointer
         identifier = handoff.new_handoff_id()
         record_emit(identifier, "bundle", pointer, snapshot["repo"])
-        emit("serving %d bytes on %s:%d for %d seconds (signed by %s)"
-             % (sealed["size"], bind_ip, port, args.ttl, label or "nobody"))
+        parts = [format_bytes_human(sealed["size"])]
+        diff_info = manifest.get("diff")
+        if isinstance(diff_info, dict) and diff_info.get("files"):
+            parts.append("%d file(s) +%d/-%d" % (
+                diff_info["files"], diff_info.get("added", 0), diff_info.get("removed", 0)
+            ))
+        transcript_info = manifest.get("transcript")
+        if isinstance(transcript_info, dict) and transcript_info.get("records"):
+            parts.append("transcript %d rec" % transcript_info["records"])
+        short_commit = ("@" + snapshot["commit"][:7]) if snapshot.get("commit") else ""
+        card_meta = {
+            "mode_label": "wi-fi bundle",
+            "badge": ("AES-GCM · " + label) if label else "AES-GCM · unverified",
+            "verified": bool(label),
+            "primary": "%s · %s%s · %s" % (
+                snapshot["repo"], snapshot["branch"], short_commit, args.agent
+            ),
+            "secondary": " · ".join(parts),
+        }
+        if not stdout_styled():
+            emit("serving %d bytes on %s:%d for %d seconds (signed by %s)"
+                 % (sealed["size"], bind_ip, port, args.ttl, label or "nobody"))
         explicit_local = bool(args.qr or args.png or getattr(args, "open", False))
         if args.show:
             code, delivered = bridge_show_qr("bundle", pointer, snapshot["repo"], args.socket)
             if code == pockd_bridge.EXIT_OK:
                 emit("show_qr delivered to %d listener(s)" % delivered)
             if explicit_local or code != pockd_bridge.EXIT_OK or delivered == 0:
-                state["opened_path"] = present_qr(args, pointer)
+                state["opened_path"] = present_qr(args, pointer, meta=card_meta)
         else:
-            state["opened_path"] = present_qr(args, pointer)
+            state["opened_path"] = present_qr(args, pointer, meta=card_meta)
+        spinner = LiveWaitSpinner("Waiting over Wi-Fi", "%s:%d" % (bind_ip, port))
+        spinner.tick(args.ttl)
+        state["spinner"] = spinner
+
+    def on_tick(remaining):
+        spinner = state.get("spinner")
+        if spinner is not None:
+            spinner.tick(remaining)
 
     try:
         delivered = handoff.serve_bundle_once(sealed["blob"], sealed["path_token"], bind_ip,
-                                              args.port, args.ttl, announce)
+                                              args.port, args.ttl, announce, on_tick=on_tick)
     finally:
+        if state["spinner"] is not None:
+            state["spinner"].close()
         if state["opened_path"]:
             try:
                 os.unlink(state["opened_path"])
             except OSError:
                 pass
-    emit("diffstat %s" % json.dumps(manifest.get("diff", {}), separators=(",", ":")))
     if not delivered:
+        if state["spinner"] is not None:
+            state["spinner"].finish(False, "Timed out after %ds" % args.ttl)
+        emit("diffstat %s" % json.dumps(manifest.get("diff", {}), separators=(",", ":")))
         report("nobody fetched the bundle before the %d second deadline" % args.ttl)
         return handoff.EXIT_TIMEOUT
-    emit("bundle delivered once, the sender has burned the url")
+    if state["spinner"] is not None:
+        state["spinner"].finish(
+            True,
+            "Handed off %s over Wi-Fi — URL burned" % format_bytes_human(sealed["size"]),
+        )
+    if not stderr_styled():
+        emit("diffstat %s" % json.dumps(manifest.get("diff", {}), separators=(",", ":")))
+        emit("bundle delivered once, the sender has burned the url")
     return handoff.EXIT_OK
 
 
@@ -488,31 +695,54 @@ def command_recv(args):
     kid_hex = handoff.derive_kid(pair).hex() if pair else None
     expires_at = int(time.time()) + args.ttl
 
-    state = {"opened_path": None}
+    state = {"opened_path": None, "spinner": None}
 
     def announce(port):
         pointer = handoff.build_pointer("put", bind_ip, port, key, nonce, UNPINNED_DIGEST,
                                         handoff.BUNDLE_SERVED_MAX, expires_at, pair)
-        emit("listening on %s:%d for %d seconds (signed by %s)"
-             % (bind_ip, port, args.ttl, label or "nobody"))
-        state["opened_path"] = present_qr(args, pointer)
+        card_meta = {
+            "mode_label": "receive bundle",
+            "badge": ("AES-GCM · " + label) if label else "AES-GCM · unverified",
+            "verified": bool(label),
+            "primary": "%s:%d -> %s" % (bind_ip, port, os.path.abspath(args.into)),
+            "secondary": "Waiting for upload from phone",
+        }
+        if not stdout_styled():
+            emit("listening on %s:%d for %d seconds (signed by %s)"
+                 % (bind_ip, port, args.ttl, label or "nobody"))
+        state["opened_path"] = present_qr(args, pointer, meta=card_meta)
+        spinner = LiveWaitSpinner("Listening over Wi-Fi", "%s:%d" % (bind_ip, port))
+        spinner.tick(args.ttl)
+        state["spinner"] = spinner
+
+    def on_tick(remaining):
+        spinner = state.get("spinner")
+        if spinner is not None:
+            spinner.tick(remaining)
 
     try:
         tar_bytes = handoff.receive_bundle_once(key, nonce, expires_at, kid_hex, bind_ip, args.port,
-                                                args.ttl, announce)
+                                                args.ttl, announce, on_tick=on_tick)
     finally:
+        if state["spinner"] is not None:
+            state["spinner"].close()
         if state["opened_path"]:
             try:
                 os.unlink(state["opened_path"])
             except OSError:
                 pass
     if tar_bytes is None:
+        if state["spinner"] is not None:
+            state["spinner"].finish(False, "Timed out after %ds" % args.ttl)
         report("nobody uploaded a bundle before the %d second deadline" % args.ttl)
         return handoff.EXIT_TIMEOUT
     target = os.path.abspath(args.into)
     os.makedirs(target, mode=0o700, exist_ok=True)
     written = handoff.unpack_bundle(tar_bytes, target)
-    emit("received %d members into %s" % (len(written), target))
+    if state["spinner"] is not None:
+        state["spinner"].finish(True, "Received %d member(s) into %s" % (len(written), target))
+    if not stderr_styled():
+        emit("received %d members into %s" % (len(written), target))
     for name in written:
         emit("  %s" % name)
     return handoff.EXIT_OK
@@ -551,9 +781,11 @@ def command_apply(args):
         snapshot = handoff.repo_snapshot(repo_dir)
         base = manifest.get("commit") or ""
         if base:
+            if not handoff.COMMIT_PATTERN.match(base):
+                raise handoff.VerifyError("bundle manifest has an invalid base commit")
             code, _ = handoff.git_output(["cat-file", "-e", base + "^{commit}"], repo_dir,
                                          allow_failure=True)
-            if code != 0:
+            if code != 0 and not handoff.try_auto_fetch_commit(repo_dir, base):
                 raise handoff.VerifyError(
                     "the diff was taken at %s which is not present locally; run "
                     "\"git fetch --all\" in %s and apply again" % (base[:12], repo_dir)
@@ -745,8 +977,17 @@ def command_pair(args):
         save_pair_store(path, document)
         emit("stored a new pairing key for %s in %s" % (label, path))
     payload = encode_pair_payload(label, key)
-    emit("kid %s" % handoff.derive_kid(key).hex())
-    present_qr(args, payload, args.max_version)
+    kid_hex = handoff.derive_kid(key).hex()
+    card_meta = {
+        "mode_label": "device pairing",
+        "badge": "HMAC key · " + label,
+        "verified": True,
+        "primary": "label %s · kid %s" % (label, kid_hex),
+        "secondary": "Scan once in pockd on your phone, then close this screen",
+    }
+    if not stdout_styled():
+        emit("kid %s" % kid_hex)
+    present_qr(args, payload, args.max_version, meta=card_meta)
     report("scan this QR once on the phone, then never display it again")
     return handoff.EXIT_OK
 
@@ -926,6 +1167,218 @@ def command_gc(args):
     return handoff.EXIT_OK
 
 
+def command_auto(args):
+    snapshot = handoff.repo_snapshot(args.repo_dir, allow_non_git=True)
+    tracked_dirty = bool(snapshot["commit"] and handoff.has_tracked_changes(args.repo_dir))
+    if snapshot["dirty"] and not tracked_dirty and not args.diff and not args.staged:
+        report("untracked files are not included in Mode B diff; commit/push or add them to transfer")
+    use_bundle = bool(tracked_dirty or args.session or args.diff or args.staged)
+    if use_bundle:
+        if tracked_dirty and not args.staged:
+            args.diff = True
+        return command_send(args)
+    return command_brief(args)
+
+
+def resolve_self_update_target(override=None):
+    if override:
+        return os.path.abspath(override)
+    candidate = os.path.realpath(sys.argv[0])
+    if candidate.endswith(os.path.join("rootfs", "bin", "pockd-handoff")):
+        raise handoff.HandoffError(
+            "running from source checkout; pass --target <path> to update an installed binary",
+            handoff.EXIT_USAGE,
+        )
+    if not os.path.isfile(candidate):
+        raise handoff.HandoffError("cannot resolve installed pockd-handoff path", handoff.EXIT_REJECTED)
+    return candidate
+
+
+def save_update_check_cache(tag, version, include_pre, home=None):
+    try:
+        path = handoff.update_check_cache_path(home)
+        payload = json.dumps(
+            {
+                "checked_at": int(time.time()),
+                "tag": tag,
+                "version": version,
+                "prerelease": bool(include_pre),
+            },
+            separators=(",", ":"),
+        )
+        temp_path = path + ".tmp.%d" % os.getpid()
+        write_private_file(temp_path, payload.encode("utf-8"))
+        os.replace(temp_path, path)
+    except (OSError, handoff.HandoffError):
+        pass
+
+
+def load_update_check_cache(home=None):
+    try:
+        path = handoff.update_check_cache_path(home)
+        with open(path, "r", encoding="utf-8") as handle:
+            doc = json.load(handle)
+        if isinstance(doc, dict):
+            return doc
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def fetch_latest_handoff_release(repo, include_pre, exact_tag=None, timeout=15.0):
+    parts = (repo or "").split("/")
+    if len(parts) != 2 or any(
+        part in ("", ".", "..") or not re.match(r"^[A-Za-z0-9_.-]+$", part)
+        for part in parts
+    ):
+        raise handoff.HandoffError("invalid repository %s" % repo, handoff.EXIT_USAGE)
+    if exact_tag:
+        if not re.match(r"^v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(-[0-9A-Za-z._-]+)?$", exact_tag):
+            raise handoff.HandoffError("invalid release tag %s" % exact_tag, handoff.EXIT_USAGE)
+        base = "https://github.com/%s/releases/download/%s" % (repo, exact_tag)
+        return {
+            "tag": exact_tag,
+            "version": handoff.normalize_version(exact_tag),
+            "prerelease": "-" in exact_tag,
+            "pyz_name": "pockd-handoff.pyz",
+            "pyz_url": base + "/pockd-handoff.pyz",
+            "sums_url": base + "/SHA256SUMS",
+        }
+    api_url = "https://api.github.com/repos/%s/releases?per_page=30" % repo
+    raw = handoff.https_fetch_bytes(
+        api_url,
+        handoff.UPDATE_MAX_RELEASES_BYTES,
+        timeout=timeout,
+        accept="application/vnd.github+json",
+    )
+    releases = handoff.parse_github_releases(raw.decode("utf-8", "replace"), include_pre)
+    for item in releases:
+        if item["pyz_url"] and item["sums_url"]:
+            return item
+    return None
+
+
+def sync_existing_skills(binary_path):
+    code, stdout, error = handoff.run_self_subcommand(binary_path, "install-skill", timeout=15)
+    if code is None:
+        report("skill refresh skipped: %s" % error)
+        return
+    if code == 0:
+        for line in stdout.splitlines():
+            if line.strip():
+                emit(line)
+    else:
+        report("skill refresh returned exit %d" % code)
+
+
+def command_self_update(args):
+    running_pre = "-" in handoff.HANDOFF_VERSION
+    include_pre = bool(args.pre or (running_pre and not args.stable))
+    release = fetch_latest_handoff_release(args.repo, include_pre, exact_tag=args.tag)
+    if release is None:
+        raise handoff.HandoffError("no matching release with pockd-handoff.pyz was found")
+    if not args.tag:
+        save_update_check_cache(release["tag"], release["version"], include_pre)
+    cmp_val = handoff.compare_versions(release["version"], handoff.HANDOFF_VERSION)
+    if args.check:
+        if cmp_val > 0:
+            emit("update available: v%s -> %s" % (handoff.HANDOFF_VERSION, release["tag"]))
+        else:
+            emit("pockd-handoff v%s is up to date" % handoff.HANDOFF_VERSION)
+        return handoff.EXIT_OK
+    if cmp_val <= 0 and not args.force and not args.tag:
+        emit("pockd-handoff v%s is already up to date" % handoff.HANDOFF_VERSION)
+        return handoff.EXIT_OK
+    target = resolve_self_update_target(args.target)
+    sums_raw = handoff.https_fetch_bytes(release["sums_url"], handoff.UPDATE_MAX_SUMS_BYTES)
+    sums = handoff.parse_sha256sums(sums_raw.decode("utf-8", "replace"))
+    expected_sha = sums.get(release["pyz_name"] or "pockd-handoff.pyz")
+    if not expected_sha:
+        raise handoff.VerifyError("SHA256SUMS has no entry for pockd-handoff.pyz")
+    pyz_bytes = handoff.https_fetch_bytes(release["pyz_url"], handoff.UPDATE_MAX_PYZ_BYTES)
+    if not pyz_bytes.startswith(b"#!/usr/bin/env python3\n"):
+        raise handoff.VerifyError("downloaded pockd-handoff.pyz is missing the python3 shebang")
+    actual_sha = hashlib.sha256(pyz_bytes).hexdigest()
+    if actual_sha != expected_sha:
+        raise handoff.VerifyError("SHA-256 mismatch for pockd-handoff.pyz")
+    parent = os.path.dirname(target) or "."
+    os.makedirs(parent, mode=0o755, exist_ok=True)
+    fd, staged = tempfile.mkstemp(prefix=".pockd-handoff.update.", dir=parent)
+    try:
+        try:
+            view = memoryview(pyz_bytes)
+            written = 0
+            while written < len(view):
+                written += os.write(fd, view[written:])
+            os.fsync(fd)
+            os.fchmod(fd, 0o755)
+        finally:
+            os.close(fd)
+        smoke_code, _, _ = handoff.run_self_subcommand(staged, "--version", timeout=10)
+        if smoke_code != 0:
+            raise handoff.VerifyError("staged pockd-handoff failed --version check")
+        os.replace(staged, target)
+    finally:
+        if os.path.exists(staged):
+            try:
+                os.unlink(staged)
+            except OSError:
+                pass
+    emit("updated pockd-handoff v%s -> %s (%s)" % (handoff.HANDOFF_VERSION, release["tag"], target))
+    if not args.no_skill:
+        sync_existing_skills(target)
+    return handoff.EXIT_OK
+
+
+def maybe_print_update_notice(args):
+    if os.environ.get("POCKD_NO_UPDATE_CHECK") == "1":
+        return
+    if os.path.exists(pockd_bridge.DEFAULT_SOCKET):
+        return
+    if getattr(args, "text", False):
+        return
+    if args.command in ("self-update", "install-skill", "apply", "resume", "gc"):
+        return
+    running_pre = "-" in handoff.HANDOFF_VERSION
+    cached = load_update_check_cache()
+    now = int(time.time())
+    try:
+        checked_at = int(cached.get("checked_at", 0)) if cached else 0
+    except (TypeError, ValueError):
+        checked_at = 0
+    channel_matches = cached is not None and bool(cached.get("prerelease", False)) == running_pre
+    stale = cached is None or not channel_matches or (now - checked_at) >= handoff.UPDATE_CHECK_TTL_SECONDS
+    if stale:
+        if not getattr(sys.stderr, "isatty", lambda: False)():
+            return
+        try:
+            release = fetch_latest_handoff_release(
+                handoff.UPDATE_REPO_DEFAULT, running_pre, timeout=1.5
+            )
+            if release is not None:
+                save_update_check_cache(release["tag"], release["version"], running_pre)
+                cached = {
+                    "tag": release["tag"],
+                    "version": release["version"],
+                    "prerelease": running_pre,
+                }
+            else:
+                save_update_check_cache("", "", running_pre)
+                return
+        except Exception:
+            save_update_check_cache("", "", running_pre)
+            return
+    if not cached or bool(cached.get("prerelease", False)) != running_pre:
+        return
+    latest_version = str(cached.get("version") or "")
+    latest_tag = str(cached.get("tag") or latest_version)
+    if latest_version and handoff.compare_versions(latest_version, handoff.HANDOFF_VERSION) > 0:
+        report(
+            'update available v%s -> %s (run "pockd-handoff self-update")'
+            % (handoff.HANDOFF_VERSION, latest_tag)
+        )
+
+
 def add_qr_options(parser):
     parser.add_argument("--qr", action="store_true")
     parser.add_argument("--png")
@@ -934,6 +1387,7 @@ def add_qr_options(parser):
     parser.add_argument("--max-version", type=int, default=DEFAULT_MAX_VERSION)
     parser.add_argument("--ec", choices=("L", "M"), default="M")
     parser.add_argument("--qr-invert", action="store_true")
+    parser.add_argument("--qr-style", choices=pockd_qr.QR_STYLES, default="auto")
 
 
 def add_secret_options(parser):
@@ -948,7 +1402,36 @@ def build_parser():
         epilog=USAGE_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version="pockd-handoff %s" % handoff.HANDOFF_VERSION,
+    )
     commands = parser.add_subparsers(dest="command", required=True)
+
+    auto_parser = commands.add_parser("auto", help="auto-select brief or Wi-Fi bundle by git state")
+    auto_parser.add_argument("--repo-dir", default=".")
+    auto_parser.add_argument("--agent", choices=handoff.AGENTS, default="claude")
+    auto_parser.add_argument("--prompt")
+    auto_parser.add_argument("--prompt-file")
+    auto_parser.add_argument("--title")
+    auto_parser.add_argument("--done", action="append", default=[])
+    auto_parser.add_argument("--next", action="append", default=[])
+    auto_parser.add_argument("--session")
+    auto_parser.add_argument("--diff", action="store_true")
+    auto_parser.add_argument("--staged", action="store_true")
+    auto_parser.add_argument("--tail", type=int, default=TAIL_DEFAULT)
+    auto_parser.add_argument("--bind", default="auto")
+    auto_parser.add_argument("--port", type=int, default=0)
+    auto_parser.add_argument("--ttl", type=int, default=handoff.DEFAULT_TTL_SECONDS)
+    auto_parser.add_argument("--text", action="store_true")
+    auto_parser.add_argument("--show", action="store_true")
+    auto_parser.add_argument("--key-label")
+    auto_parser.add_argument("--socket")
+    add_qr_options(auto_parser)
+    add_secret_options(auto_parser)
+    auto_parser.set_defaults(handler=command_auto)
 
     brief = commands.add_parser("brief", help="render a self-contained Mode A brief")
     brief.add_argument("--repo-dir", default=".")
@@ -972,6 +1455,8 @@ def build_parser():
     send.add_argument("--prompt")
     send.add_argument("--prompt-file")
     send.add_argument("--title")
+    send.add_argument("--done", action="append", default=[])
+    send.add_argument("--next", action="append", default=[])
     send.add_argument("--session")
     send.add_argument("--diff", action="store_true")
     send.add_argument("--staged", action="store_true")
@@ -1063,6 +1548,19 @@ def build_parser():
     skill.add_argument("--print", dest="print_only", action="store_true")
     skill.set_defaults(handler=command_install_skill)
 
+    update_parser = commands.add_parser(
+        "self-update", help="update pockd-handoff and refresh installed desktop agent skills"
+    )
+    update_parser.add_argument("--repo", default=handoff.UPDATE_REPO_DEFAULT)
+    update_parser.add_argument("--tag")
+    update_parser.add_argument("--pre", action="store_true")
+    update_parser.add_argument("--stable", action="store_true")
+    update_parser.add_argument("--check", action="store_true")
+    update_parser.add_argument("--force", action="store_true")
+    update_parser.add_argument("--no-skill", action="store_true")
+    update_parser.add_argument("--target")
+    update_parser.set_defaults(handler=command_self_update)
+
     gc_parser = commands.add_parser("gc", help="prune stale handoff files")
     gc_parser.set_defaults(handler=command_gc)
     return parser
@@ -1072,7 +1570,10 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
         handoff.refuse_root()
-        return args.handler(args)
+        rc = args.handler(args)
+        if rc == handoff.EXIT_OK:
+            maybe_print_update_notice(args)
+        return rc
     except handoff.HandoffError as problem:
         report(str(problem))
         return problem.code

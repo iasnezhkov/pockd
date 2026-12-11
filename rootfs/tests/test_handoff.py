@@ -2259,3 +2259,146 @@ class PackagingTests(unittest.TestCase):
                 allowed = stripped.startswith("#!") or "SPDX-" in stripped
                 self.assertTrue(allowed, "%s:%d carries a comment: %s"
                                 % (os.path.basename(path), number, stripped))
+
+
+class SelfUpdateAndAutoTests(unittest.TestCase):
+    def test_compare_versions_and_release_url_allowlist(self):
+        self.assertGreater(handoff.compare_versions("v0.3.0-rc3", "0.3.0-rc2"), 0)
+        self.assertGreater(handoff.compare_versions("0.3.0", "0.3.0-rc3"), 0)
+        self.assertEqual(handoff.compare_versions("v0.3.0-rc2", "0.3.0-rc2"), 0)
+        self.assertTrue(handoff.is_allowed_release_url(
+            "https://github.com/iasnezhkov/pockd/releases/download/v0.3.0/pockd-handoff.pyz"
+        ))
+        self.assertFalse(handoff.is_allowed_release_url("http://github.com/iasnezhkov/pockd"))
+        self.assertFalse(handoff.is_allowed_release_url("https://evil.example/pockd-handoff.pyz"))
+        self.assertFalse(handoff.is_allowed_release_url("https://github.com:8443/x"))
+
+    def test_parse_github_releases_and_sha256sums(self):
+        digest = "b" * 64
+        sums = handoff.parse_sha256sums("%s  pockd-handoff.pyz\nbad ignored\n" % digest)
+        self.assertEqual(sums, {"pockd-handoff.pyz": digest})
+        doc = json.dumps([
+            {"tag_name": "v0.4.0-draft", "draft": True, "prerelease": False, "assets": []},
+            {
+                "tag_name": "v0.3.0-rc3",
+                "draft": False,
+                "prerelease": True,
+                "assets": [
+                    {
+                        "name": "pockd-handoff.pyz",
+                        "browser_download_url": "https://github.com/iasnezhkov/pockd/releases/download/v0.3.0-rc3/pockd-handoff.pyz",
+                    },
+                    {
+                        "name": "SHA256SUMS",
+                        "browser_download_url": "https://github.com/iasnezhkov/pockd/releases/download/v0.3.0-rc3/SHA256SUMS",
+                    },
+                ],
+            },
+            {
+                "tag_name": "v0.2.0",
+                "draft": False,
+                "prerelease": False,
+                "assets": [
+                    {
+                        "name": "pockd-handoff.pyz",
+                        "browser_download_url": "https://github.com/iasnezhkov/pockd/releases/download/v0.2.0/pockd-handoff.pyz",
+                    },
+                    {
+                        "name": "SHA256SUMS",
+                        "browser_download_url": "https://github.com/iasnezhkov/pockd/releases/download/v0.2.0/SHA256SUMS",
+                    },
+                ],
+            },
+        ])
+        stable = handoff.parse_github_releases(doc, include_prereleases=False)
+        self.assertEqual([item["tag"] for item in stable], ["v0.2.0"])
+        with_pre = handoff.parse_github_releases(doc, include_prereleases=True)
+        self.assertEqual([item["tag"] for item in with_pre], ["v0.3.0-rc3", "v0.2.0"])
+
+    def test_cli_version_flag_and_auto_clean_brief(self):
+        version_run = subprocess.run(
+            [sys.executable, CLI_PATH, "--version"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        self.assertEqual(version_run.returncode, 0, version_run.stderr)
+        self.assertIn(handoff.HANDOFF_VERSION, version_run.stdout)
+        with tempfile.TemporaryDirectory() as home:
+            repo = os.path.join(home, "cleanrepo")
+            os.makedirs(repo)
+            env = dict(os.environ, HOME=home, POCKD_NO_UPDATE_CHECK="1")
+            auto_run = subprocess.run(
+                [sys.executable, CLI_PATH, "auto", "--repo-dir", repo,
+                 "--prompt", "Check clean auto brief", "--text"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+            self.assertEqual(auto_run.returncode, 0, auto_run.stderr)
+            self.assertIn("PKD1B:", auto_run.stdout)
+
+    def test_inline_graphics_detection_and_renderers(self):
+        self.assertEqual(
+            pockd_qr.detect_inline_graphics({"TERM_PROGRAM": "iTerm.app"}, is_tty=True),
+            "iterm",
+        )
+        self.assertEqual(
+            pockd_qr.detect_inline_graphics({"TERM_PROGRAM": "ghostty"}, is_tty=True),
+            "kitty",
+        )
+        self.assertEqual(
+            pockd_qr.detect_inline_graphics({"KITTY_WINDOW_ID": "1"}, is_tty=True),
+            "kitty",
+        )
+        self.assertEqual(
+            pockd_qr.detect_inline_graphics(
+                {"TERM_PROGRAM": "iTerm.app", "TMUX": "/tmp/tmux"}, is_tty=True
+            ),
+            "blocks",
+        )
+        self.assertEqual(
+            pockd_qr.detect_inline_graphics({"TERM_PROGRAM": "iTerm.app"}, is_tty=False),
+            "blocks",
+        )
+        code = pockd_qr.encode("PKD1B:DEMO", "M", 1, 10)
+        iterm_seq = pockd_qr.render_iterm_inline(code, scale=4, rows=14)
+        self.assertTrue(iterm_seq.startswith("\x1b]1337;File="))
+        self.assertIn("inline=1;height=14;preserveAspectRatio=1:", iterm_seq)
+        self.assertTrue(iterm_seq.endswith("\x07"))
+        kitty_seq = pockd_qr.render_kitty_inline(code, scale=4, rows=14)
+        self.assertTrue(kitty_seq.startswith("\x1b_Ga=T,f=100,r=14,q=2,m="))
+        self.assertTrue(kitty_seq.endswith("\x1b\\"))
+        plain_art, width = pockd_qr.render_plain_blocks(code)
+        self.assertNotIn("\x1b[", plain_art)
+        self.assertEqual(width, code.size + pockd_qr.QUIET_ZONE * 2)
+        self.assertTrue(plain_art.splitlines()[0].startswith("█" * width))
+
+    def test_cli_qr_styles_iterm_kitty_and_plain(self):
+        with tempfile.TemporaryDirectory() as home:
+            repo = os.path.join(home, "stylerepo")
+            os.makedirs(repo)
+            env = dict(os.environ, HOME=home, POCKD_NO_UPDATE_CHECK="1", COLUMNS="100")
+            for style, expected in (
+                ("iterm", "\x1b]1337;File="),
+                ("kitty", "\x1b_Ga=T,f=100"),
+                ("plain", "████"),
+            ):
+                proc = subprocess.run(
+                    [sys.executable, CLI_PATH, "brief", "--repo-dir", repo,
+                     "--prompt", "Render console card", "--title", "Console test",
+                     "--qr-style", style],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=15,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("pockd · offline brief", proc.stdout)
+                self.assertIn(expected, proc.stdout)
+                if style == "plain":
+                    self.assertNotIn("\x1b[", proc.stdout)

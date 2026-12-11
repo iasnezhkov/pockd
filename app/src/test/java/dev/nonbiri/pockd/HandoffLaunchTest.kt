@@ -173,6 +173,11 @@ class HandoffLaunchTest {
         val brief = scan as HandoffScan.Brief
         val preview = HandoffReader.briefPreview(brief, "studio", HandoffVectors.CREATED)
         assertTrue(preview.verified)
+        assertTrue(preview.reviewed)
+        val untrusted = HandoffReader.classify(HandoffVectors.BRIEF_QR, emptyMap()) as HandoffScan.Brief
+        val untrustedPreview = HandoffReader.briefPreview(untrusted, null, HandoffVectors.CREATED)
+        assertFalse(untrustedPreview.verified)
+        assertFalse(untrustedPreview.reviewed)
         val json = HandoffReader.confirmedBriefJson(preview.copy(selectedTarget = "pockd"))
         assertEquals(
             HandoffSchema.parse(HandoffVectors.BRIEF_JSON),

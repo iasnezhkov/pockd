@@ -7,22 +7,33 @@ description: Hand off the active coding session from a laptop to the pockd Andro
 
 Use the standalone `pockd-handoff` CLI (`~/.local/bin/pockd-handoff` or `pockd-handoff.pyz` on `PATH`) to move the current task between this computer and the user's phone running **pockd**.
 
-## 1. Check that `pockd-handoff` is installed
+## 1. Check installation and version
 
-Run `command -v pockd-handoff` first. If it is missing, tell the user the exact one-line verified installer from GitHub Releases and stop — do not clone repos or install packages silently:
+Run `pockd-handoff --version` first.
+- If `pockd-handoff` is missing, give the user the one-line verified installer from GitHub Releases and stop (do not clone repos or install silently):
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/iasnezhkov/pockd/main/install-handoff.sh | bash
+  ```
+- If `pockd-handoff` prints an `update available` notice or does not support a needed subcommand/flag, suggest running `pockd-handoff self-update` (which verifies SHA-256 and refreshes this skill file automatically).
+
+## 2. Pre-flight check for code changes (BEFORE generating the QR)
+
+Always run a 1-second check on the workspace before creating a QR:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/iasnezhkov/pockd/main/install-handoff.sh | bash
+git status --short
+git rev-list --count @{u}..HEAD 2>/dev/null || echo "no-upstream"
 ```
 
-## 2. Choose the right handoff mode
+Then pick the fastest clean path:
 
-Pick the mode that matches the current workspace state:
-
-- **Mode A — Offline QR brief (`pockd-handoff brief`):**
-  Use when the working tree is clean (or changes are already pushed), or when the user is leaving Wi-Fi immediately. The entire signed brief fits inside one offline QR code (`PKD1:...`), zero network required.
-- **Mode B — One-shot Wi-Fi bundle (`pockd-handoff send`):**
-  Use when the user has **uncommitted local changes** (`--diff` or `--staged`) or wants the recent **Claude Code transcript** (`--session latest`) moved along with the brief over local Wi-Fi. One-shot AES-256-GCM over ephemeral local HTTP; URL burns after a single fetch or TTL expiry.
+- **Clean working tree and all commits already pushed:**
+  Run **Mode A (`pockd-handoff brief`)** immediately. Zero Wi-Fi dependency; the phone fetches/resumes from Git.
+- **Uncommitted diff, untracked files, or unpushed local commits:**
+  If the user has NOT already stated how to transfer the code, ask ONE concise question before pushing or serving:
+  - **Option 1 — Direct Wi-Fi / Phone 5G Hotspot (Mode B, no Git push):** keeps both devices online on the internet while sharing a local subnet (`pockd-handoff send --diff --session latest`). Best for uncommitted tracked changes and Claude Code transcripts.
+  - **Option 2 — Push a WIP / feature branch to Git (Mode A):** best when there are unpushed commits, untracked files, or the devices are on separate / isolated networks. Push ONLY after explicit user permission, then send an offline QR brief pointing to that exact branch and commit.
+- **One-command auto mode:** when the repo is clean or has tracked uncommitted edits on the same Wi-Fi, `pockd-handoff auto ...` picks Mode A (clean) or Mode B (`--diff` / `--session`) automatically.
 
 ## 3. Craft a crisp, secret-free brief
 
@@ -35,38 +46,51 @@ Before running `pockd-handoff`:
 2. **Never include secrets, API keys, tokens, cookies, or private credentials.** `pockd-handoff` scans and refuses secrets automatically (exit 6); if it refuses, remove the secret or ask the user before passing `--redact`.
 3. Match `--agent` to what the user wants on the phone (`claude`, `codex`, `agy`, `gemini`, or `shell`; default `claude`).
 
-## 4. Render the QR cleanly (`--open` on macOS/desktop)
+## 4. Render the QR cleanly inside the console
 
-Agent terminal panes often wrap or strip ANSI half-block QR codes. Prefer **`--open`**, which writes a private `0600` PNG and opens it directly in Preview / the system image viewer so the user can scan it immediately:
+`pockd-handoff` renders a compact centered console card directly inside the terminal — automatically using pixel-perfect inline PNG graphics in **iTerm2 / WezTerm** (OSC 1337) and **Ghostty / Kitty** (Kitty Graphics Protocol), or centered half-blocks everywhere else.
 
-- **Offline brief:**
-  ```sh
-  pockd-handoff brief \
-    --repo-dir . \
-    --agent claude \
-    --title "Short task title" \
-    --done "Finished step A" \
-    --next "Verify step B and run check.sh" \
-    --prompt "Continue from commit abc123..." \
-    --open
-  ```
-- **Wi-Fi bundle with diff + Claude transcript:**
-  ```sh
-  pockd-handoff send \
-    --repo-dir . \
-    --agent claude \
-    --diff \
-    --session latest \
-    --title "Short task title" \
-    --prompt "Apply the diff and finish the remaining test." \
-    --ttl 90 \
-    --open
-  ```
-  Note: `send` serves once and waits up to `--ttl` seconds for the phone to fetch the bundle, then exits automatically.
+- **In a direct terminal (preferred — stays right inside the console, no popup window):**
+  - **Auto mode (clean -> Mode A, dirty/session -> Mode B):**
+    ```sh
+    pockd-handoff auto \
+      --repo-dir . \
+      --agent claude \
+      --title "Short task title" \
+      --done "Finished step A" \
+      --next "Verify step B and run check.sh" \
+      --prompt "Continue from current state..."
+    ```
+  - **Offline brief (Mode A):**
+    ```sh
+    pockd-handoff brief \
+      --repo-dir . \
+      --agent claude \
+      --title "Short task title" \
+      --done "Finished step A" \
+      --next "Verify step B and run check.sh" \
+      --prompt "Continue from commit abc123..."
+    ```
+  - **Wi-Fi bundle with diff + Claude transcript (Mode B):**
+    ```sh
+    pockd-handoff send \
+      --repo-dir . \
+      --agent claude \
+      --diff \
+      --session latest \
+      --title "Short task title" \
+      --prompt "Apply the diff and finish the remaining test." \
+      --ttl 90
+    ```
+    Note: `send` prints the inline QR card plus a single-line live countdown underneath, waits up to `--ttl` seconds for the phone to fetch once, and exits automatically.
 
-- **First-time laptop pairing** (optional — gives a green *Verified sender* banner on the phone):
+- **Inside an AI coding agent chat (piped tool output):**
+  1. **Default (inline console QR in your reply):** run `pockd-handoff brief ... --qr-style plain` (zero ANSI escapes; emits pure UTF-8 half-blocks with a bright white quiet zone on dark terminals) and display the QR inside a fenced ` ```text ` block directly in your reply so the user can scan straight off the console without a Preview window popping up.
+  2. **Fallback (`--open`):** use `--open` (opens a private `0600` PNG in Preview) only when running Mode B `send` (which blocks until scanned), when the terminal pane is too narrow for the QR columns, or when the user asks for an external image window.
+
+- **First-time laptop pairing** (recommended — gives a green *Verified sender* banner and 1-tap apply on the phone):
   ```sh
-  pockd-handoff pair --label "$(hostname -s)" --open
+  pockd-handoff pair --label "$(hostname -s)"
   ```
 
 ## 5. Bringing work back from the phone

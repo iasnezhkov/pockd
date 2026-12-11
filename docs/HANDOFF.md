@@ -4,7 +4,7 @@
 
 Move an agent session between a laptop and the phone by pointing the camera at a QR code. Mode A is fully offline. Mode B adds one second of shared Wi-Fi so a `git diff` and a transcript can come along.
 
-Nothing a QR carries ever runs by itself. Every scan ends in a full human-readable preview and a deliberate two-step confirmation; see [`SECURITY.md`](../SECURITY.md) item 12 for the complete threat model.
+Nothing a QR carries ever runs by itself. Every scan ends in a full human-readable preview: cryptographically verified paired laptops unlock a pinned 1-tap **Apply** (provided there are no secret redactions), while unverified senders and redacted payloads require an explicit two-step **Continue** → **Apply** confirmation; see [`SECURITY.md`](../SECURITY.md) item 12 for the complete threat model.
 
 ## 1. The camera asymmetry
 
@@ -12,7 +12,7 @@ The laptop always renders the QR and the phone always scans it, because only the
 
 | Direction | Mode A (zero network) | Mode B (one second of LAN) |
 |---|---|---|
-| Mac → Phone | laptop prints `PKD1:…` (or opens PNG with `--open`), phone scans | `pockd-handoff send` (`r=get`), the phone downloads |
+| Mac → Phone | laptop prints inline `PKD1:…` QR card (`--open` optional), phone scans | `pockd-handoff send` (`r=get`), the phone downloads |
 | Phone → Mac | `pockd-handoff brief --show` opens the QR + Copy/Share sheet on the phone; Mac runs `pockd-handoff import --clipboard` | CLI-to-CLI: Mac runs `pockd-handoff recv` (`r=put`) and sender runs `pockd-handoff push <pointer>` (the Android app refuses `r=put` directly) |
 
 Phone → Mac over Wi-Fi through the Android app is deliberately **not wired up.** `pockd-handoff recv` mints an `r=put` pointer and `pockd-handoff push <pointer>` uploads from any Linux/macOS CLI (including inside a container on the same Wi-Fi), while the Android app itself has no `HANDOFF_READ` daemon verb ([`PROTOCOL.md`](PROTOCOL.md) §`HANDOFF_WRITE`) and refuses an `r=put` QR at `HandoffReader.classify`, before any preview. To move work from the phone back to the Mac with zero network, run `pockd-handoff brief --show`, tap **Copy** (or **Share**) on the phone's QR sheet, and run `pockd-handoff.pyz import --clipboard` on the Mac.
@@ -44,42 +44,51 @@ Pass `--tag v0.3.0`, `--dir <path>`, `--no-skill`, or `--dry-run` via `bash -s -
 Running `pockd-handoff install-skill` with no flags auto-detects and installs only into agent directories that already exist on your machine.
 
 Once installed, you do not need to memorize CLI flags — just ask your desktop agent:
-- *"Hand off this session to my phone"* (clean tree → runs `pockd-handoff brief --open`)
-- *"Send my uncommitted diff and Claude session to pockd"* (dirty tree → runs `pockd-handoff send --diff --session latest --open`)
+- *"Hand off this session to my phone"* (clean tree → runs `pockd-handoff brief` or `pockd-handoff auto`)
+- *"Send my uncommitted diff and Claude session to pockd"* (dirty tree → runs `pockd-handoff send --diff --session latest`)
+
+Keep both the CLI and installed desktop agent skills current at any time with `pockd-handoff self-update` (verifies `SHA256SUMS` over HTTPS, smoke-tests `--version`, swaps atomically, and refreshes `SKILL.md`).
 
 ### Pair your laptop once (optional, recommended)
 
-Pair the laptop once so briefs from Claude Code, Antigravity, Codex, Cursor, or any other agent show a green *Verified sender* banner on the phone:
+Pair the laptop once so briefs from Claude Code, Antigravity, Codex, Cursor, or any other agent show a green *Verified sender* banner and unlock 1-tap **Apply** on the phone:
 
 ```console
-$ pockd-handoff pair --label "$(hostname -s)" --open
+$ pockd-handoff pair --label "$(hostname -s)"
 stored a new pairing key for studio in ~/.config/pockd/handoff.key
 kid 9eef609e7ae9248c
 ```
 
-Scan that pairing QR once on the phone and tap **Trust**. From then on briefs from this laptop show a green *Verified sender* banner instead of the red *UNVERIFIED SENDER* one. Pairing never skips a confirmation; it only tells you who is asking.
+Scan that pairing QR once on the phone and tap **Trust**. From then on briefs from this laptop show a green *Verified sender* banner instead of the red *UNVERIFIED SENDER* one, auto-fetch verified Mode B bundles on scan, and pre-enable the pinned **Apply** button (unless redactions are present). Unverified payloads always require explicit **Fetch** and **Continue** → **Apply**.
 
-Hand a task over, offline (works in non-git folders too; add `--open` to render a crisp PNG and open it in Preview/system viewer):
-
-```console
-$ pockd-handoff brief --prompt "Finish track 2 and run check.sh" --title "Finish track 2" --open
-QR v14, 73 modules, EC M, mask 3, mode alnum, 81 columns
-handoff 7f3a9c1e04b25d68 signed by studio
-```
-
-Tap the QR icon in the pockd top bar, scan, read the preview, pick the target directory and agent (`claude`, `codex`, `agy`, or `shell`), tap **Continue**, then **Apply to ~/work/pockd**. pockd opens a fresh `ho<4hex>` tab and runs `pockd-handoff resume 7f3a9c1e04b25d68`.
-
-Hand over uncommitted work and the latest Claude Code transcript over LAN:
+Hand a task over, offline (works in non-git folders too; renders directly inside iTerm2 / WezTerm / Ghostty / Kitty as inline PNG or centered blocks elsewhere, or pass `--open` to open in Preview):
 
 ```console
-$ pockd-handoff send --diff --session latest --ttl 60 --open
-serving 18422 bytes on 192.168.1.42:49173 for 60 seconds (signed by studio)
-<a QR pointer>
-diffstat {"files":7,"added":214,"removed":31}
-bundle delivered once, the sender has burned the url
+$ pockd-handoff brief --prompt "Finish track 2 and run check.sh" --title "Finish track 2"
+  pockd · offline brief                        ● PKD1 · studio
+  ────────────────────────────────────────────────────────────
+  pockd · main@8a4f21c · claude
+  Finish track 2
+  <inline QR card>
+  Scan in pockd · QR v11 (61x61, iterm inline)
+  handoff 7f3a9c1e04b25d68 signed by studio
 ```
 
-The phone scans, taps **Fetch over Wi-Fi**, verifies length, SHA-256 and the AEAD tag, then shows every bundle member, the diffstat, the changed file list, the first 200 patch lines and the transcript size before anything is written. Pick target + agent, tap **Continue**, then **Apply** — pockd runs `pockd-handoff apply <id> --repo-dir ~/work/<target> --agent <agent>`.
+Tap the QR icon in the pockd top bar, scan, inspect the preview, and tap the pinned **Apply** button (for unverified senders, tap **Continue** first). pockd opens a fresh `ho<4hex>` tab and runs `pockd-handoff resume 7f3a9c1e04b25d68`.
+
+Hand over uncommitted work and the latest Claude Code transcript over LAN (or let `pockd-handoff auto` pick Mode A vs Mode B automatically):
+
+```console
+$ pockd-handoff send --diff --session latest --ttl 60
+  pockd · wi-fi bundle                      ● AES-GCM · studio
+  ────────────────────────────────────────────────────────────
+  pockd · main@8a4f21c · claude
+  18.0 KB · 7 file(s) +214/-31 · transcript 48 rec
+  <inline QR card>
+  ✓ Handed off 18.0 KB over Wi-Fi — URL burned
+```
+
+For a verified paired laptop, scanning automatically fetches over Wi-Fi, verifies length, SHA-256 and the AEAD tag, and shows every bundle member, diffstat, changed files, patch head, and transcript summary with a pinned 1-tap **Apply** (unverified senders must tap **Fetch over Wi-Fi** and **Continue** first). pockd runs `pockd-handoff apply <id> --repo-dir ~/work/<target> --agent <agent>` (automatically running `git fetch --no-tags origin` if the base commit is not yet local).
 
 ## 3. Wire format
 
@@ -154,12 +163,18 @@ At most 64 members, 8 MiB each, regular files only, and the USTAR 155-byte `pref
 ## 5. CLI reference
 
 ```text
+pockd-handoff auto          [--repo-dir .] [--agent claude] [--prompt TEXT | --prompt-file -|PATH]
+                            [--title T] [--done ITEM] [--next ITEM] [--session latest|UUID]
+                            [--diff] [--staged] [--bind auto|IP] [--ttl 60]
+                            [--qr-style auto|iterm|kitty|blocks|plain] [--open]
 pockd-handoff brief         [--repo-dir .] [--agent claude] [--prompt TEXT | --prompt-file -|PATH]
                             [--title T] [--done ITEM] [--next ITEM] [--text] [--show]
-                            [--qr | --png OUT] [--open] [--scale 8] [--max-version 20] [--ec M]
-                            [--qr-invert] [--redact] [--allow-secret KIND] [--key-label NAME]
+                            [--qr | --png OUT] [--open] [--qr-style auto|iterm|kitty|blocks|plain]
+                            [--scale 8] [--max-version 20] [--ec M] [--qr-invert]
+                            [--redact] [--allow-secret KIND] [--key-label NAME]
 pockd-handoff send          [--repo-dir .] [--session latest|UUID] [--diff] [--staged] [--tail 400]
-                            [--bind auto|IP] [--port 0] [--ttl 60] [--show] [--png OUT] [--open]
+                            [--title T] [--done ITEM] [--next ITEM] [--bind auto|IP] [--port 0]
+                            [--ttl 60] [--show] [--png OUT] [--open] [--qr-style ...]
 pockd-handoff recv          [--into DIR] [--bind auto|IP] [--port 0] [--ttl 60] [--png OUT] [--open]
                             (CLI-to-CLI with push; the pockd app refuses an r=put pointer directly)
 pockd-handoff push          <r=put-pointer> [--repo-dir .] [--session latest|UUID] [--diff] [--staged]
@@ -169,8 +184,9 @@ pockd-handoff apply         <id> [--repo-dir PATH] [--project-dir SLUG] [--agent
                             [--stash] [--no-transcript] [--no-launch]
 pockd-handoff resume        <id> [--agent NAME] [--prompt-mode file|argv] [--resume-session UUID]
 pockd-handoff show          <id> | --last
-pockd-handoff pair          [--show] [--reset] [--label NAME] [--png OUT] [--open]
+pockd-handoff pair          [--show] [--reset] [--label NAME] [--png OUT] [--open] [--qr-style ...]
 pockd-handoff install-skill [--all] [--agents] [--claude] [--antigravity] [--gemini] [--codex] [--cursor] [--print]
+pockd-handoff self-update   [--check] [--pre | --stable] [--tag vX.Y.Z] [--force] [--no-skill]
 pockd-handoff gc
 ```
 
@@ -186,14 +202,16 @@ pockd-handoff gc
 
 ## 6. Terminal rendering
 
-Mode A prints a half-block QR: two modules per character cell vertically, one horizontally, so the symbol needs **`modules + 8` columns**. A v20 symbol needs 105; `pockd-handoff` measures `COLUMNS` / `shutil.get_terminal_size()` first and refuses with the exact numbers rather than printing a symbol tmux will wrap into garbage that still looks like a QR:
+By default (`--qr-style auto`), `pockd-handoff` detects inline terminal graphics when attached to a TTY (outside `tmux`/`screen`) and emits a pixel-perfect inline PNG directly inside the console card: **OSC 1337** in **iTerm2** and **WezTerm**, or the **Kitty Graphics Protocol** in **Ghostty** and **Kitty**.
+
+Everywhere else (`--qr-style blocks`, SSH, `tmux`, macOS Terminal), Mode A prints a centered half-block QR: two modules per character cell vertically, one horizontally, so the symbol needs **`modules + 8` columns**. A v20 symbol needs 105; `pockd-handoff` measures `COLUMNS` / `shutil.get_terminal_size()` first and refuses with the exact numbers rather than printing a symbol tmux will wrap into garbage that still looks like a QR:
 
 ```text
 brief needs QR v27 (125 modules, 133 columns) but --max-version is 20 and the terminal
 has 98; trim the prompt, use --png, or use "pockd-handoff send"
 ```
 
-Every line is wrapped in an explicit `ESC[30;107m` … `ESC[0m`, so the symbol is true black on true white with a 4-module white quiet zone whatever the terminal theme is. For a translucent terminal, a ligature font, or a themed background, use `--qr-invert` or `--png OUT` and open the file.
+Half-block lines are wrapped in explicit `ESC[30;107m` … `ESC[0m` for true black-on-white contrast with a 4-module white quiet zone. For piped/AI-agent chat panes where ANSI escape sequences are stripped (or when `NO_COLOR=1`), `--qr-style plain` emits pure UTF-8 inverted half-blocks (`█` light quiet zone on dark terminals, zero ANSI). Pass `--png OUT` or `--open` to write and display a standalone `0600` PNG file instead.
 
 On the phone the display sheet snaps one module to a whole number of device pixels, pads the symbol with a true 4-module quiet zone of its own, and fills every cell through a `Paint` with `isAntiAlias = false` — no bitmap scaling, no antialiasing, no fractional cell edges — then forces maximum screen brightness while it is visible.
 

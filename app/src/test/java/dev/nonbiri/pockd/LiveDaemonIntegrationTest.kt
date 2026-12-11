@@ -29,6 +29,10 @@ import dev.nonbiri.pockd.protocol.ProtocolFrames
 import dev.nonbiri.pockd.protocol.TcpStreamFactory
 import dev.nonbiri.pockd.protocol.UsbInventory
 import dev.nonbiri.pockd.service.AgentContext
+import dev.nonbiri.pockd.service.KitCatalog
+import dev.nonbiri.pockd.service.KitInstallPhase
+import dev.nonbiri.pockd.service.KitInstallReducer
+import dev.nonbiri.pockd.service.KitProgressParser
 import dev.nonbiri.pockd.terminal.AnsiParser
 import dev.nonbiri.pockd.terminal.TerminalBuffer
 
@@ -164,6 +168,31 @@ class LiveDaemonIntegrationTest {
                 assertEquals("line1\nline2", notify.body)
                 assertEquals("http://127.0.0.1:52341/board", notify.url)
                 assertEquals("pockd.demo.web", notify.tag)
+
+                val progressJson = """{"v":1,"s":2,"n":4,"p":"download","l":"Downloading Claude Code","d":160000000,"t":320000000,"r":2500000,"pct":50,"st":"running","m":"v2.1.345"}"""
+                val progressRun = bridgeCli(
+                    bridgeSocket,
+                    "notify-android",
+                    "Claude Code",
+                    "--body=$progressJson",
+                    "--tag",
+                    "pockd-kit:progress:claude-code",
+                    "--quiet",
+                )
+                assertEquals("kit progress notify must be accepted: ${progressRun.second}", 0, progressRun.first)
+                val progressNotify = awaitEvent(subscription) {
+                    it is DaemonEvent.Notify && it.tag == "pockd-kit:progress:claude-code"
+                } as DaemonEvent.Notify
+                val parsedProgress = KitProgressParser.parse(progressNotify.tag, progressNotify.body)
+                assertNotNull(parsedProgress)
+                val kitState = KitInstallReducer.applyProgress(
+                    KitInstallReducer.initial(KitCatalog.byId("claude-code")!!, needsNode22 = false),
+                    parsedProgress!!,
+                )
+                assertEquals(KitInstallPhase.RUNNING, kitState.phase)
+                assertEquals(2, kitState.activeStep)
+                assertEquals(50, kitState.percent)
+                assertEquals("2.1.345", kitState.version)
 
                 val keepAwakeRun = bridgeCli(bridgeSocket, "keep-awake", "on")
                 assertEquals("keep-awake must be accepted: ${keepAwakeRun.second}", 0, keepAwakeRun.first)

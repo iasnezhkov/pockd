@@ -4,10 +4,13 @@ package dev.nonbiri.pockd
 
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.security.MessageDigest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import dev.nonbiri.pockd.protocol.DaemonStatus
@@ -16,9 +19,13 @@ import dev.nonbiri.pockd.service.UpdateCancelledException
 import dev.nonbiri.pockd.terminal.AnsiParser
 import dev.nonbiri.pockd.terminal.CellAttr
 import dev.nonbiri.pockd.terminal.TerminalBuffer
+import dev.nonbiri.pockd.ui.ChangelogBlock
 import dev.nonbiri.pockd.ui.computeExpandOptions
+import dev.nonbiri.pockd.ui.extractChangelogUrl
 import dev.nonbiri.pockd.ui.formatBytes
+import dev.nonbiri.pockd.ui.formatCheckedAgo
 import dev.nonbiri.pockd.ui.isRootfsLowSpace
+import dev.nonbiri.pockd.ui.parseChangelogBlocks
 
 class AppUpdaterTest {
     @Test
@@ -426,6 +433,66 @@ class AppUpdaterTest {
             assertNotNull(thrown)
             assertFalse(target.exists())
         }
+    }
+
+    @Test
+    fun parsesReleaseMetadataNotesSizesAndFriendlyErrors() {
+        val json = """
+            [
+              {
+                "tag_name": "v0.3.0-rc2",
+                "name": "pockd v0.3.0-rc2",
+                "published_at": "2026-12-11T02:55:13Z",
+                "body": "## Highlights\n- Auto-sync helper\n  - Nested bullet\n> Note line\n---\nFull Changelog: https://github.com/iasnezhkov/pockd/compare/v0.3.0-rc1...v0.3.0-rc2",
+                "draft": false,
+                "prerelease": true,
+                "html_url": "https://github.com/iasnezhkov/pockd/releases/tag/v0.3.0-rc2",
+                "assets": [
+                  {"name": "pockd-v0.3.0-rc2.apk", "size": 6008484, "browser_download_url": "https://github.com/iasnezhkov/pockd/releases/download/v0.3.0-rc2/pockd-v0.3.0-rc2.apk"},
+                  {"name": "pockd-arm64", "size": 1328512, "browser_download_url": "https://github.com/iasnezhkov/pockd/releases/download/v0.3.0-rc2/pockd-arm64"},
+                  {"name": "pockd-arm64.sig", "size": 270, "browser_download_url": "https://github.com/iasnezhkov/pockd/releases/download/v0.3.0-rc2/pockd-arm64.sig"},
+                  {"name": "SHA256SUMS", "size": 519, "browser_download_url": "https://github.com/iasnezhkov/pockd/releases/download/v0.3.0-rc2/SHA256SUMS"}
+                ]
+              }
+            ]
+        """.trimIndent()
+        val releases = AppUpdater.parseGitHubReleases(json, includePrereleases = true)
+        assertEquals(1, releases.size)
+        val release = releases.first()
+        assertEquals("pockd v0.3.0-rc2", release.title)
+        assertEquals("2026-12-11T02:55:13Z", release.publishedAt)
+        assertEquals(6008484L, release.apkSizeBytes)
+        assertEquals(1328512L, release.daemonSizeBytes)
+
+        val blocks = parseChangelogBlocks(release.notes)
+        assertEquals(5, blocks.size)
+        assertEquals(ChangelogBlock.Heading("Highlights", 2), blocks[0])
+        assertEquals(ChangelogBlock.Bullet("Auto-sync helper", 0), blocks[1])
+        assertEquals(ChangelogBlock.Bullet("Nested bullet", 1), blocks[2])
+        assertEquals(ChangelogBlock.Quote("Note line"), blocks[3])
+        assertEquals(ChangelogBlock.Divider, blocks[4])
+
+        assertEquals(
+            "https://github.com/iasnezhkov/pockd/releases/tag/v0.3.0-rc2",
+            extractChangelogUrl(release.notes, release.htmlUrl),
+        )
+        assertEquals(
+            "https://github.com/iasnezhkov/pockd/compare/v0.3.0-rc1...v0.3.0-rc2",
+            extractChangelogUrl(release.notes, "https://evil.example/nope"),
+        )
+        assertNull(extractChangelogUrl("plain notes", "http://github.com/insecure"))
+
+        assertEquals("No internet connection", AppUpdater.friendlyError(UnknownHostException("api.github.com"), "fallback"))
+        assertEquals("Connection timed out", AppUpdater.friendlyError(SocketTimeoutException("timeout"), "fallback"))
+        assertEquals(
+            "GitHub API rate limit reached; try again shortly",
+            AppUpdater.friendlyError(IllegalStateException("HTTP 403 from api.github.com"), "fallback"),
+        )
+
+        assertNull(formatCheckedAgo(0L, NOW))
+        assertEquals("just now", formatCheckedAgo(NOW - 10_000L, NOW))
+        assertEquals("5m ago", formatCheckedAgo(NOW - 5L * 60_000L, NOW))
+        assertEquals("2h ago", formatCheckedAgo(NOW - 2L * 3600_000L, NOW))
     }
 
     private fun withUpdatesDir(block: (File) -> Unit) {

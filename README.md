@@ -104,15 +104,15 @@ Install the standalone `pockd-handoff` CLI and bundled agent skill on macOS or L
 curl -fsSL https://raw.githubusercontent.com/iasnezhkov/pockd/main/install-handoff.sh | bash
 ```
 
-Pair your laptop once so briefs show a green **Verified sender** banner on the phone:
+Pair your laptop once so briefs show a green **Verified sender** banner and unlock 1-tap **Apply** on the phone:
 
 ```bash
-pockd-handoff pair --label "$(hostname -s)" --open
+pockd-handoff pair --label "$(hostname -s)"
 ```
 
 The bundled skill is installed for **Claude Code** (`~/.claude/skills/`), **Antigravity / Gemini CLI** (`~/.gemini/config/skills/` and `~/.gemini/skills/`), **Codex CLI** (`~/.codex/skills/`), **Cursor** (`~/.cursor/skills/`), and the cross-agent standard directory (`~/.agents/skills/` for OpenCode, Amp, Windsurf, Copilot, Goose, and other Agent Skills clients). For any custom agent, run `pockd-handoff install-skill --print`.
 
-Once installed, just ask your laptop agent *"Hand off this session to my phone"* (or run `pockd-handoff brief --open` / `pockd-handoff send --diff --session latest --open`) and scan the QR from the pockd top bar. See [docs/HANDOFF.md](docs/HANDOFF.md) for the full wire format and CLI reference.
+Once installed, just ask your laptop agent *"Hand off this session to my phone"* (or run `pockd-handoff auto` / `pockd-handoff brief` / `pockd-handoff send --diff --session latest`) — the QR card renders cleanly right inside your terminal (pixel-perfect inline PNG in iTerm2, WezTerm, Ghostty, and Kitty; centered half-blocks everywhere else; `--open` for an external PNG window) — and scan from the pockd top bar. Keep the desktop CLI and skills up to date with `pockd-handoff self-update`. See [docs/HANDOFF.md](docs/HANDOFF.md) for the full wire format and CLI reference.
 
 ## How it works
 

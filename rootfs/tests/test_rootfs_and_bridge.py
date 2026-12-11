@@ -1656,7 +1656,7 @@ class KitCatalogTests(unittest.TestCase):
 
     def test_catalog_matches_the_app_golden_list(self):
         self.assertEqual(sorted(entry["id"] for entry in self.kit.KITS), KIT_CATALOG_IDS)
-        self.assertEqual(self.kit.HELPER_VERSION, 5)
+        self.assertEqual(self.kit.HELPER_VERSION, 6)
         self.assertEqual(self.kit.CATALOG_VERSION, 3)
         self.assertEqual(self.kit.PROBE_SCHEMA, 1)
         self.assertIsNone(self.kit.catalog_entry("gemini-cli"))
@@ -2651,6 +2651,21 @@ class KitInstallTests(unittest.TestCase):
             parsed = json.loads(body)
             self.assertEqual(parsed["v"], 1)
             self.assertEqual(parsed["s"], 2)
+
+            os.environ["COLUMNS"] = "42"
+            try:
+                reporter.is_tty = True
+                reporter.begin_step(2, "download", "Downloading Claude Code binary very long label",
+                                    detail="v2.1.345", expected_bytes=326 * 1024 * 1024, download=True)
+                reporter.update_download(130 * 1024 * 1024, 326 * 1024 * 1024, 2 * 1024 * 1024)
+                reporter.note_output("Installing very long path /home/mindone/.local/share/claude/versions/2.1.345")
+                lines = reporter._build_live_lines()
+                self.assertGreaterEqual(len(lines), 6)
+                for line in lines:
+                    plain = self.kit.ANSI_ESCAPE_RE.sub("", line)
+                    self.assertLessEqual(len(plain), 41, plain)
+            finally:
+                os.environ.pop("COLUMNS", None)
         finally:
             self.kit.send_bridge_notify = original_send
 
