@@ -70,7 +70,7 @@ struct MountPlanConfig {
 
 class MountPlan {
  public:
-  static std::string joinPath(std::string_view base, std::string_view relative) {
+  [[nodiscard]] static std::string joinPath(std::string_view base, std::string_view relative) {
     std::string out(base);
     while (out.size() > 1 && out.back() == '/') {
       out.pop_back();
@@ -89,7 +89,7 @@ class MountPlan {
     return out;
   }
 
-  static bool isSafeAbsolutePath(std::string_view path) {
+  [[nodiscard]] static bool isSafeAbsolutePath(std::string_view path) {
     if (path.empty() || path.front() != '/') {
       return false;
     }
@@ -108,7 +108,7 @@ class MountPlan {
     return true;
   }
 
-  static bool validate(const MountPlanConfig& config, std::string& error) {
+  [[nodiscard]] static bool validate(const MountPlanConfig& config, std::string& error) {
     if (!isSafeAbsolutePath(config.mountPoint)) {
       error = "mount point must be an absolute path without parent references";
       return false;
@@ -142,7 +142,7 @@ class MountPlan {
     return true;
   }
 
-  static std::vector<MountEntry> build(const MountPlanConfig& config) {
+  [[nodiscard]] static std::vector<MountEntry> build(const MountPlanConfig& config) {
     std::vector<MountEntry> entries;
 
     MountEntry rootfs;
@@ -241,8 +241,8 @@ class MountPlan {
     return entries;
   }
 
-  static std::vector<MountEntry> filterByScope(const std::vector<MountEntry>& entries,
-                                               MountScope scope) {
+  [[nodiscard]] static std::vector<MountEntry> filterByScope(const std::vector<MountEntry>& entries,
+                                                             MountScope scope) {
     std::vector<MountEntry> filtered;
     for (const MountEntry& entry : entries) {
       if (entry.scope == scope) {
@@ -252,7 +252,8 @@ class MountPlan {
     return filtered;
   }
 
-  static std::vector<std::string> unmountOrder(const std::vector<MountEntry>& entries) {
+  [[nodiscard]] static std::vector<std::string> unmountOrder(
+      const std::vector<MountEntry>& entries) {
     std::vector<std::string> targets;
     targets.reserve(entries.size());
     for (std::size_t index = entries.size(); index > 0; --index) {
@@ -261,12 +262,12 @@ class MountPlan {
     return targets;
   }
 
-  static std::vector<std::string> unmountOrder(const std::vector<MountEntry>& entries,
-                                               MountScope scope) {
+  [[nodiscard]] static std::vector<std::string> unmountOrder(const std::vector<MountEntry>& entries,
+                                                             MountScope scope) {
     return unmountOrder(filterByScope(entries, scope));
   }
 
-  static const char* fsTypeName(MountType type) {
+  [[nodiscard]] static const char* fsTypeName(MountType type) {
     switch (type) {
       case MountType::kExt4Image:
         return "ext4";
@@ -286,11 +287,12 @@ class MountPlan {
     return "none";
   }
 
-  static bool isBindType(MountType type) {
+  [[nodiscard]] static bool isBindType(MountType type) {
     return type == MountType::kBindDirectory || type == MountType::kRecursiveBind;
   }
 
-  static bool requiresLoopDevice(MountType type) { return type == MountType::kExt4Image; }
+  [[nodiscard]] static bool requiresLoopDevice(
+      MountType type) { return type == MountType::kExt4Image; }
 };
 
 }

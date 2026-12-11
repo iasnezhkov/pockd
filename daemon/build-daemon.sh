@@ -8,6 +8,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUILD_DIR="$SCRIPT_DIR/build"
 SOURCE="$SCRIPT_DIR/pockd.cpp"
 TEST_SOURCE="$SCRIPT_DIR/tests/daemon_test.cpp"
+MODULE_SOURCES=(
+  "$SCRIPT_DIR/ContainerRuntime.cpp"
+  "$SCRIPT_DIR/ContainerRuntimeFs.cpp"
+  "$SCRIPT_DIR/ContainerRuntimeUsb.cpp"
+  "$SCRIPT_DIR/Server.cpp"
+  "$SCRIPT_DIR/ServerBridge.cpp"
+  "$SCRIPT_DIR/ServerUsb.cpp"
+)
 HOST_BINARY="$BUILD_DIR/pockd-host"
 TEST_BINARY="$BUILD_DIR/daemon_test"
 ARM64_BINARY="$BUILD_DIR/pockd-arm64"
@@ -44,9 +52,9 @@ detect_ndk_root() {
 NDK_ROOT="$(detect_ndk_root)"
 HOST_CXX="${CXX:-clang++}"
 
-COMMON_FLAGS=(-std=c++20 -O2 -Wall -Wextra -Werror -pthread "-I$SCRIPT_DIR")
+COMMON_FLAGS=(-std=c++20 -O2 -Wall -Wextra -Werror -Wunused-result -pthread "-I$SCRIPT_DIR")
 SANITIZER_FLAGS=(-fsanitize=address,undefined -fno-omit-frame-pointer)
-ARM64_FLAGS=(-std=c++20 -O2 -Wall -Wextra -Werror -pthread -static-libstdc++
+ARM64_FLAGS=(-std=c++20 -O2 -Wall -Wextra -Werror -Wunused-result -pthread -static-libstdc++
   -Wl,-z,max-page-size=16384)
 
 usage() {
@@ -61,8 +69,9 @@ Stages:
   3. Compile build/pockd-update-candidate at version 9.9.9 and run the sanitized unit and
      live loopback integration suite, including the signed SELF_UPDATE restart test.
   4. Cross-compile build/pockd-arm64 with the Android NDK (API 31+) and verify that every
-     PT_LOAD segment uses 16 KB (0x4000) alignment, that libc++_shared.so is absent, and
-     that the pinned release update key cannot be replaced at run time.
+     PT_LOAD segment uses 16 KB (0x4000) alignment, that libc++_shared.so is absent, that
+     the pinned release update key cannot be replaced at run time, and that the USB sysfs
+     and dev roots cannot be redirected.
 
 Options:
   --host-only     Only compile build/pockd-host, skip tests and the NDK stage.
@@ -170,22 +179,32 @@ detect_toolchain() {
 
 mkdir -p "$BUILD_DIR"
 
+log "regenerating KitHelperScript.h from rootfs/bin/pockd-kit"
+python3 "$SCRIPT_DIR/tools/embed-kit-helper.py" || fail "daemon/tools/embed-kit-helper.py"
+
+log "regenerating HandoffHelperBundle.h from pockd-handoff sources"
+python3 "$SCRIPT_DIR/tools/embed-handoff-helper.py" || fail "daemon/tools/embed-handoff-helper.py"
+
+log "regenerating BridgeHelperBundle.h from rootfs/bin bridge helpers"
+python3 "$SCRIPT_DIR/tools/embed-bridge-helpers.py" || fail "daemon/tools/embed-bridge-helpers.py"
+
 if [ "$HOST_ONLY" -eq 0 ]; then
   log "compiling sanitized test binary"
   "$HOST_CXX" "${COMMON_FLAGS[@]}" "${SANITIZER_FLAGS[@]}" -DPOCKD_ALLOW_TEST_PUBKEY \
-    -o "$TEST_BINARY" "$TEST_SOURCE"
+    -DPOCKD_ALLOW_TEST_USB_ROOT -o "$TEST_BINARY" "$TEST_SOURCE" "${MODULE_SOURCES[@]}"
   log "compiled $TEST_BINARY"
 fi
 
 log "compiling host daemon binary"
-"$HOST_CXX" "${COMMON_FLAGS[@]}" -DPOCKD_ALLOW_TEST_PUBKEY -o "$HOST_BINARY" "$SOURCE"
+"$HOST_CXX" "${COMMON_FLAGS[@]}" -DPOCKD_ALLOW_TEST_PUBKEY -DPOCKD_ALLOW_TEST_USB_ROOT \
+  -o "$HOST_BINARY" "$SOURCE" "${MODULE_SOURCES[@]}"
 log "compiled $HOST_BINARY"
 
 if [ "$SKIP_TESTS" -eq 0 ]; then
   log "compiling the self-update candidate binary at version $CANDIDATE_VERSION"
-  "$HOST_CXX" "${COMMON_FLAGS[@]}" -DPOCKD_ALLOW_TEST_PUBKEY \
+  "$HOST_CXX" "${COMMON_FLAGS[@]}" -DPOCKD_ALLOW_TEST_PUBKEY -DPOCKD_ALLOW_TEST_USB_ROOT \
     -UPOCKD_DAEMON_VERSION "-DPOCKD_DAEMON_VERSION=\"$CANDIDATE_VERSION\"" \
-    -o "$CANDIDATE_BINARY" "$SOURCE"
+    -o "$CANDIDATE_BINARY" "$SOURCE" "${MODULE_SOURCES[@]}"
   log "compiled $CANDIDATE_BINARY"
 
   log "running sanitized unit and live integration suite"
@@ -194,6 +213,8 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
     POCKD_TEST_DAEMON_BINARY="$HOST_BINARY" \
     POCKD_TEST_UPDATE_BINARY="$CANDIDATE_BINARY" \
     POCKD_TEST_SIGN_TOOL="$SIGN_TOOL" \
+    POCKD_TEST_KIT_HELPER="$(cd "$SCRIPT_DIR/.." && pwd)/rootfs/bin/pockd-kit" \
+    POCKD_TEST_ROOTFS_BIN="$(cd "$SCRIPT_DIR/.." && pwd)/rootfs/bin" \
     "$TEST_BINARY"
   log "tests passed"
 fi
@@ -206,7 +227,7 @@ if [ "$SKIP_NDK" -eq 0 ]; then
   [ -x "$READELF" ] || fail "missing NDK llvm-readelf $READELF"
 
   log "cross-compiling arm64 daemon binary"
-  "$ARM64_CXX" "${ARM64_FLAGS[@]}" -o "$ARM64_BINARY" "$SOURCE"
+  "$ARM64_CXX" "${ARM64_FLAGS[@]}" -o "$ARM64_BINARY" "$SOURCE" "${MODULE_SOURCES[@]}"
   log "compiled $ARM64_BINARY"
 
   machine="$("$READELF" -hW "$ARM64_BINARY" | awk -F: '/Machine/ { print $2 }' | tr -d ' ')"
@@ -237,6 +258,13 @@ if [ "$SKIP_NDK" -eq 0 ]; then
   if grep -a -q -- '--update-pubkey-file' "$ARM64_BINARY"; then
     fail "arm64 binary accepts --update-pubkey-file, the pinned release key must not be replaceable"
   fi
+
+  for usb_test_flag in '--usb-sysfs-root' '--usb-dev-root'; do
+    if grep -a -q -- "$usb_test_flag" "$ARM64_BINARY"; then
+      fail "arm64 binary accepts $usb_test_flag, USB roots must not be redirectable in a release"
+    fi
+  done
+  log "verified that the arm64 binary rejects the USB test root options"
 
   active_pubkey="${POCKD_UPDATE_PUBKEY_HEX:-}"
   if [ -z "$active_pubkey" ]; then

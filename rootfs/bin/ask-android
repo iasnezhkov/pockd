@@ -21,6 +21,7 @@ from pockd_bridge import (
     MAX_REPLY_LENGTH,
     MAX_TITLE_LENGTH,
     MIN_ASK_TIMEOUT_SECONDS,
+    current_session,
     report,
     run_command,
     validate_choices,
@@ -159,6 +160,9 @@ def main(argv):
             report(problem)
             return EXIT_USAGE
         payload["tag"] = arguments.tag
+    session = current_session()
+    if session:
+        payload["session"] = session
 
     try:
         code, document = run_command(

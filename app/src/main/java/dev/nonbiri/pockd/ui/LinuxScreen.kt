@@ -14,6 +14,11 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -29,6 +34,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.FlowRowScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -43,12 +49,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -68,28 +74,44 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -101,14 +123,36 @@ import kotlinx.coroutines.flow.StateFlow
 import dev.nonbiri.pockd.BuildConfig
 import dev.nonbiri.pockd.R
 import dev.nonbiri.pockd.protocol.DaemonStatus
+import dev.nonbiri.pockd.protocol.HandoffSchema
 import dev.nonbiri.pockd.protocol.ProtocolFrames
+import dev.nonbiri.pockd.protocol.UsbDeviceSummary
+import dev.nonbiri.pockd.protocol.UsbInventory
 import dev.nonbiri.pockd.service.AgentContext
+import dev.nonbiri.pockd.service.BatteryFloor
+import dev.nonbiri.pockd.service.Kit
+import dev.nonbiri.pockd.service.KitCatalog
+import dev.nonbiri.pockd.service.KitEligibility
+import dev.nonbiri.pockd.service.KitMethod
+import dev.nonbiri.pockd.service.KitInstallPhase
+import dev.nonbiri.pockd.service.KitRules
+import dev.nonbiri.pockd.service.KitStatus
 import dev.nonbiri.pockd.service.BrowserLauncher
 import dev.nonbiri.pockd.service.DaemonMode
 import dev.nonbiri.pockd.service.Feedback
+import dev.nonbiri.pockd.service.GuardTrip
+import dev.nonbiri.pockd.service.HandoffNotice
+import dev.nonbiri.pockd.service.HandoffReadiness
+import dev.nonbiri.pockd.service.KeepAwakeLabels
+import dev.nonbiri.pockd.service.KeepAwakeMode
+import dev.nonbiri.pockd.service.KeepAwakeTimeout
 import dev.nonbiri.pockd.service.LinuxState
 import dev.nonbiri.pockd.service.PtySessionController
 import dev.nonbiri.pockd.service.PtyState
+import dev.nonbiri.pockd.service.TabActivity
+import dev.nonbiri.pockd.service.TabActivitySignals
+import dev.nonbiri.pockd.service.TabActivityState
+import dev.nonbiri.pockd.service.UsbStateRules
+import dev.nonbiri.pockd.service.WakeLockPolicy
 import dev.nonbiri.pockd.terminal.QuickKeyStrip
 import dev.nonbiri.pockd.terminal.TerminalCanvas
 import dev.nonbiri.pockd.terminal.renderTerminal
@@ -184,6 +228,39 @@ internal enum class ControlsTab {
     SYSTEM,
 }
 
+internal fun formatUsbDeviceTitle(device: UsbDeviceSummary): String = when {
+    device.product.isNotBlank() -> device.product
+    device.vendor.isNotBlank() -> device.vendor
+    else -> "${device.vendorId}:${device.productId}"
+}
+
+internal fun formatUsbSubtitle(device: UsbDeviceSummary): String {
+    val firstTty = device.ttys.firstOrNull()?.name
+    return if (firstTty != null) {
+        "$firstTty \u00b7 ${device.vendorId}:${device.productId}"
+    } else {
+        "${device.vendorId}:${device.productId} \u00b7 bus\u00A0${device.bus}:${device.device}"
+    }
+}
+
+internal fun containerTabFixedHeightDp(state: LinuxState): Int {
+    var total = CONTROLS_TOP_BAR_HEIGHT_DP + CONTROLS_TABS_BLOCK_HEIGHT_DP +
+        CONTAINER_CARD_HEIGHT_DP + KITS_CARD_HEIGHT_DP + HANDOFF_CARD_HEIGHT_DP +
+        SUDO_CARD_HEIGHT_DP + CONTAINER_TAB_PADDING_DP
+    if (state.status.rootfsTotalBytes > 0L || state.status.rootfsImageBytes > 0L ||
+        state.status.dataFreeBytes >= 0L
+    ) {
+        total += STORAGE_CARD_HEIGHT_DP
+    }
+    if (state.usb.supported) {
+        total += USB_CARD_HEIGHT_DP
+        if (state.usb.grants.isNotEmpty()) {
+            total += USB_CHIP_ROW_HEIGHT_DP
+        }
+    }
+    return total
+}
+
 internal fun defaultControlsTab(state: LinuxState, openPairing: Boolean): ControlsTab =
     if (openPairing || !state.paired || state.daemonUpgradeRequired) {
         ControlsTab.SYSTEM
@@ -196,13 +273,18 @@ fun LinuxScreen(viewModel: LinuxViewModel) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val ptyState by viewModel.ptyState.collectAsStateWithLifecycle()
     val session by viewModel.session.collectAsStateWithLifecycle()
+    val tabActivity by viewModel.tabActivity.collectAsStateWithLifecycle()
+    val foreground by viewModel.foreground.collectAsStateWithLifecycle()
 
     var controlsOpen by remember { mutableStateOf(false) }
+    var kitsOpen by remember { mutableStateOf(false) }
     var selectedTab by rememberSaveable { mutableStateOf(ControlsTab.CONTAINER) }
     var expandPairingOnOpen by remember { mutableStateOf(false) }
     var sessionDialogOpen by remember { mutableStateOf(false) }
     var contextDialogOpen by remember { mutableStateOf(false) }
     var resizeDialogOpen by remember { mutableStateOf(false) }
+    var usbDialogOpen by remember { mutableStateOf(false) }
+    var sendersDialogOpen by remember { mutableStateOf(false) }
     var terminalMenuOpen by remember { mutableStateOf(false) }
     var terminalMenuAnchorX by remember { mutableIntStateOf(0) }
     var terminalMenuAnchorY by remember { mutableIntStateOf(0) }
@@ -287,6 +369,14 @@ fun LinuxScreen(viewModel: LinuxViewModel) {
         }
     }
 
+    val keepScreenOn = WakeLockPolicy.screenAwakeDesired(state)
+    DisposableEffect(hostView, keepScreenOn) {
+        hostView.keepScreenOn = keepScreenOn
+        onDispose {
+            hostView.keepScreenOn = false
+        }
+    }
+
     LaunchedEffect(state.paired, state.reachable, state.status.state) {
         val ready = state.paired && state.reachable && state.status.isRunning
         val idle = ptyState is PtyState.Detached || ptyState is PtyState.Failed ||
@@ -306,8 +396,30 @@ fun LinuxScreen(viewModel: LinuxViewModel) {
         }
     }
 
-    LaunchedEffect(controlsOpen, sessionDialogOpen, contextDialogOpen, resizeDialogOpen, terminalMenuOpen) {
-        if (!controlsOpen && !sessionDialogOpen && !contextDialogOpen && !resizeDialogOpen && !terminalMenuOpen) {
+    LaunchedEffect(
+        controlsOpen,
+        kitsOpen,
+        sessionDialogOpen,
+        contextDialogOpen,
+        resizeDialogOpen,
+        usbDialogOpen,
+        sendersDialogOpen,
+        terminalMenuOpen,
+        state.handoff.scanOpen,
+        state.handoff.pasteOpen,
+        state.handoff.preview,
+        state.handoff.qr,
+        state.handoff.pairing,
+        state.kitInstall?.minimized,
+        state.kitInstall != null,
+    ) {
+        if (!controlsOpen && !kitsOpen && !sessionDialogOpen && !contextDialogOpen &&
+            !resizeDialogOpen && !usbDialogOpen && !sendersDialogOpen && !terminalMenuOpen &&
+            !state.handoff.scanOpen && !state.handoff.pasteOpen &&
+            state.handoff.preview == null && state.handoff.qr == null &&
+            state.handoff.pairing == null &&
+            state.kitInstall?.minimized != false
+        ) {
             focusTicket += 1
         }
     }
@@ -321,6 +433,8 @@ fun LinuxScreen(viewModel: LinuxViewModel) {
             TopStatusBar(
                 state = state,
                 activeSession = session,
+                activity = tabActivity,
+                foreground = foreground,
                 onSelectTab = { name ->
                     if (name != session || ptyState !is PtyState.Attached) {
                         viewModel.attach(name)
@@ -335,11 +449,33 @@ fun LinuxScreen(viewModel: LinuxViewModel) {
                     viewModel.closeTab(name)
                     focusTicket += 1
                 },
-                onToggleKeepAwake = viewModel::toggleKeepAwake,
+                onCycleKeepAwake = viewModel::cycleKeepAwakeMode,
                 onToggleSoftKeys = viewModel::toggleSoftKeys,
+                onScanHandoff = viewModel::openHandoffScan,
                 onOpenControls = { openControls(false) },
             )
             HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
+            val minimizedInstall = state.kitInstall?.takeIf { it.minimized }
+            LaunchedEffect(
+                minimizedInstall?.kitId,
+                minimizedInstall?.phase,
+                minimizedInstall?.pendingHandoff,
+            ) {
+                if (minimizedInstall != null &&
+                    minimizedInstall.phase == KitInstallPhase.DONE &&
+                    minimizedInstall.pendingHandoff == null
+                ) {
+                    delay(4_000L)
+                    viewModel.dismissKitInstall()
+                }
+            }
+            minimizedInstall?.let { barInstall ->
+                KitInstallMiniBar(
+                    install = barInstall,
+                    onRestore = viewModel::restoreKitInstallDialog,
+                    onDismiss = viewModel::dismissKitInstall,
+                )
+            }
             Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
                 TerminalPane(
                     state = state,
@@ -465,7 +601,47 @@ fun LinuxScreen(viewModel: LinuxViewModel) {
                     onNewSession = { sessionDialogOpen = true },
                     onEditContext = { contextDialogOpen = true },
                     onOpenResize = { resizeDialogOpen = true },
+                    onOpenKits = { kitsOpen = true },
+                    onOpenUsb = {
+                        usbDialogOpen = true
+                        viewModel.openUsbDialog()
+                    },
+                    onOpenSenders = {
+                        sendersDialogOpen = true
+                        viewModel.refreshHandoffSenders()
+                    },
                     onClose = { controlsOpen = false },
+                )
+            }
+        }
+
+        BackHandler(enabled = kitsOpen) {
+            kitsOpen = false
+        }
+        AnimatedVisibility(
+            visible = kitsOpen,
+            enter = fadeIn(animationSpec = tween(CONTROLS_ENTER_MS)) +
+                slideInVertically(animationSpec = tween(CONTROLS_ENTER_MS)) { it / 16 },
+            exit = fadeOut(animationSpec = tween(CONTROLS_EXIT_MS)) +
+                slideOutVertically(animationSpec = tween(CONTROLS_EXIT_MS)) { it / 16 },
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                contentColor = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                KitsScreen(
+                    state = state,
+                    viewModel = viewModel,
+                    onEditContext = { contextDialogOpen = true },
+                    onClose = { kitsOpen = false },
+                    onLaunch = { id ->
+                        kitsOpen = false
+                        controlsOpen = false
+                        viewModel.launchKit(id)
+                        focusTicket += 1
+                    },
                 )
             }
         }
@@ -503,6 +679,123 @@ fun LinuxScreen(viewModel: LinuxViewModel) {
         )
     }
 
+    if (usbDialogOpen) {
+        UsbDevicesDialog(
+            state = state,
+            onDismiss = {
+                usbDialogOpen = false
+                viewModel.closeUsbDialog()
+            },
+            onRefresh = viewModel::refreshUsb,
+            onGrant = viewModel::grantUsb,
+            onRevoke = viewModel::revokeUsb,
+        )
+    }
+
+    if (state.handoff.scanOpen) {
+        HandoffScanDialog(
+            onDismiss = viewModel::closeHandoffScan,
+            onPayload = viewModel::importHandoffPayload,
+            onPasteInstead = viewModel::openHandoffPaste,
+            onCameraDenied = viewModel::noteHandoffCameraDenied,
+        )
+    }
+
+    if (state.handoff.pasteOpen) {
+        HandoffPasteDialog(
+            errorMessage = state.handoff.message,
+            onDismiss = viewModel::closeHandoffScan,
+            onImport = viewModel::importHandoffPayload,
+        )
+    }
+
+    LaunchedEffect(state.handoff.preview != null, state.status.isRunning) {
+        if (state.handoff.preview != null &&
+            state.status.isRunning &&
+            state.kits == null &&
+            !state.kitsRefreshing &&
+            state.kitsMessage == null
+        ) {
+            viewModel.refreshKits()
+        }
+    }
+
+    state.handoff.preview?.let { preview ->
+        val envStatus = HandoffReadiness.evaluate(
+            status = state.status,
+            probe = state.kits,
+            kitsRefreshing = state.kitsRefreshing,
+            kitsMessage = state.kitsMessage,
+            agent = preview.agent,
+        )
+        HandoffPreviewDialog(
+            preview = preview,
+            stage = state.handoff.stage,
+            envStatus = envStatus,
+            probe = state.kits,
+            errorMessage = state.handoff.message,
+            onDismiss = viewModel::dismissHandoffPreview,
+            onReview = viewModel::markHandoffReviewed,
+            onSelectTarget = viewModel::selectHandoffTarget,
+            onSelectAgent = viewModel::selectHandoffAgent,
+            onFetch = viewModel::fetchHandoffBundle,
+            onOpenUpdates = {
+                viewModel.dismissHandoffPreview()
+                selectedTab = ControlsTab.SYSTEM
+                controlsOpen = true
+            },
+            onRetryProbe = viewModel::refreshKits,
+            onApply = {
+                controlsOpen = false
+                viewModel.applyHandoff()
+            },
+        )
+    }
+
+    state.kitInstall?.takeIf { !it.minimized }?.let { install ->
+        KitInstallDialog(
+            install = install,
+            onMinimizeToTerminal = {
+                viewModel.minimizeKitInstallToTerminal()
+                focusTicket += 1
+            },
+            onCancel = viewModel::cancelKitInstall,
+            onRetry = viewModel::retryKitInstall,
+            onFallbackToShell = {
+                viewModel.fallbackPendingHandoffToShell()
+                focusTicket += 1
+            },
+            onDismiss = {
+                viewModel.dismissKitInstall()
+                focusTicket += 1
+            },
+        )
+    }
+
+    state.handoff.qr?.let { request ->
+        HandoffQrDialog(request = request, onDismiss = viewModel::dismissHandoffQr)
+    }
+
+    state.handoff.pairing?.let { offer ->
+        HandoffPairingDialog(
+            offer = offer,
+            onDismiss = viewModel::dismissHandoffPairing,
+            onTrust = viewModel::trustHandoffSender,
+        )
+    }
+
+    if (sendersDialogOpen) {
+        HandoffSendersDialog(
+            senders = state.handoff.senders,
+            onDismiss = { sendersDialogOpen = false },
+            onForget = viewModel::forgetHandoffSender,
+            onScanPair = {
+                sendersDialogOpen = false
+                viewModel.openHandoffScan()
+            },
+        )
+    }
+
     if (resizeDialogOpen) {
         ResizeRootfsDialog(
             state = state,
@@ -523,29 +816,86 @@ fun LinuxScreen(viewModel: LinuxViewModel) {
 private fun TopStatusBar(
     state: LinuxState,
     activeSession: String,
+    activity: Map<String, TabActivitySignals>,
+    foreground: Boolean,
     onSelectTab: (String) -> Unit,
     onNewTab: () -> Unit,
     onCloseTab: (String) -> Unit,
-    onToggleKeepAwake: () -> Unit,
+    onCycleKeepAwake: () -> Unit,
     onToggleSoftKeys: () -> Unit,
+    onScanHandoff: () -> Unit,
     onOpenControls: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val running = state.paired && state.reachable && state.status.isRunning
+    var nowMs by remember { mutableLongStateOf(System.nanoTime() / 1_000_000L) }
+    LaunchedEffect(foreground, running) {
+        while (foreground && running) {
+            nowMs = System.nanoTime() / 1_000_000L
+            delay(TAB_ACTIVITY_TICK_MS)
+        }
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .height(TOP_BAR_HEIGHT)
-            .padding(start = 8.dp, end = 4.dp),
+            .padding(start = 6.dp, end = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (running) {
+            val stripScroll = rememberScrollState()
+            val pillWidths = remember { mutableStateMapOf<String, Int>() }
+            val pillGapPx = with(LocalDensity.current) { TAB_PILL_GAP.roundToPx() }
+            LaunchedEffect(activeSession, state.tabs, stripScroll.maxValue, pillWidths.toMap()) {
+                val target = tabStripScrollTarget(
+                    widths = state.tabs.map { pillWidths[it] ?: 0 },
+                    gapPx = pillGapPx,
+                    index = state.tabs.indexOf(activeSession),
+                    maxValue = stripScroll.maxValue,
+                )
+                if (target >= 0 && target != stripScroll.value) {
+                    stripScroll.animateScrollTo(target)
+                }
+            }
             Row(
                 modifier = Modifier
                     .weight(1f)
-                    .horizontalScroll(rememberScrollState()),
+                    .clipToBounds()
+                    .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                    .drawWithContent {
+                        drawContent()
+                        if (size.width > 0f) {
+                            val fadeWidth = TAB_STRIP_FADE_WIDTH.toPx().coerceAtMost(size.width * 0.22f)
+                            if (stripScroll.canScrollBackward) {
+                                drawRect(
+                                    brush = Brush.horizontalGradient(
+                                        colors = listOf(Color.Transparent, Color.Black),
+                                        startX = 0f,
+                                        endX = fadeWidth,
+                                    ),
+                                    topLeft = Offset.Zero,
+                                    size = Size(fadeWidth, size.height),
+                                    blendMode = BlendMode.DstIn,
+                                )
+                            }
+                            if (stripScroll.canScrollForward) {
+                                drawRect(
+                                    brush = Brush.horizontalGradient(
+                                        colors = listOf(Color.Black, Color.Transparent),
+                                        startX = size.width - fadeWidth,
+                                        endX = size.width,
+                                    ),
+                                    topLeft = Offset(size.width - fadeWidth, 0f),
+                                    size = Size(fadeWidth, size.height),
+                                    blendMode = BlendMode.DstIn,
+                                )
+                            }
+                        }
+                    }
+                    .horizontalScroll(stripScroll)
+                    .padding(end = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                horizontalArrangement = Arrangement.spacedBy(TAB_PILL_GAP),
             ) {
                 state.tabs.forEach { tabName ->
                     val selected = tabName == activeSession
@@ -553,39 +903,57 @@ private fun TopStatusBar(
                         name = tabName,
                         selected = selected,
                         showClose = selected && state.tabs.size > 1,
+                        activity = TabActivityState.classify(
+                            activity[tabName] ?: TabActivitySignals(),
+                            nowMs,
+                        ),
+                        pulsing = foreground,
                         onSelect = { onSelectTab(tabName) },
                         onClose = { onCloseTab(tabName) },
+                        modifier = Modifier.onSizeChanged { size ->
+                            pillWidths[tabName] = size.width
+                        },
                     )
                 }
-                Surface(
-                    onClick = onNewTab,
-                    shape = CircleShape,
-                    color = colors.surfaceContainerHigh,
-                    contentColor = colors.onSurfaceVariant,
-                    border = BorderStroke(1.dp, colors.outlineVariant),
-                    modifier = Modifier.size(TAB_ADD_SIZE),
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_plus),
-                            contentDescription = stringResource(R.string.cd_new_tab),
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                }
             }
-            Spacer(modifier = Modifier.width(4.dp))
-            TopBarIconToggle(
-                iconRes = R.drawable.ic_keep_awake,
-                contentDescription = stringResource(R.string.cd_keep_awake),
-                active = state.keepAwake,
-                onClick = onToggleKeepAwake,
+            Box(
+                modifier = Modifier
+                    .size(TAB_ADD_SIZE)
+                    .clip(CircleShape)
+                    .clickable(onClick = onNewTab),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_plus),
+                    contentDescription = stringResource(R.string.cd_new_tab),
+                    tint = colors.onSurfaceVariant,
+                    modifier = Modifier.size(14.dp),
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .padding(horizontal = 2.dp)
+                    .width(1.dp)
+                    .height(16.dp)
+                    .background(colors.outlineVariant.copy(alpha = 0.7f)),
+            )
+            KeepAwakeTopBarToggle(
+                mode = WakeLockPolicy.mode(state),
+                enabled = !state.busy,
+                onClick = onCycleKeepAwake,
             )
             TopBarIconToggle(
                 iconRes = R.drawable.ic_keyboard,
                 contentDescription = stringResource(R.string.cd_quick_keys),
                 active = state.softKeys,
                 onClick = onToggleSoftKeys,
+            )
+            TopBarIconToggle(
+                iconRes = R.drawable.ic_qr,
+                contentDescription = stringResource(R.string.cd_scan_handoff),
+                active = state.handoff.busy,
+                enabled = !state.busy && !state.handoff.busy,
+                onClick = onScanHandoff,
             )
         } else {
             StatusPill(state = state, onClick = onOpenControls)
@@ -594,7 +962,8 @@ private fun TopStatusBar(
         val alertDotColor = when {
             !state.paired || state.daemonUpgradeRequired ||
                 state.status.fsckStatus == "failed" || isRootfsLowSpace(state.status) -> colors.error
-            state.update.appUpdateAvailable || state.update.daemonUpdateAvailable -> colors.primary
+            state.usb.grants.isNotEmpty() || state.update.appUpdateAvailable ||
+                state.update.daemonUpdateAvailable || KitRules.updateAvailable(state.kits) -> colors.primary
             state.status.fsckStatus == "repaired" -> colors.tertiary
             else -> null
         }
@@ -611,7 +980,7 @@ private fun TopStatusBar(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
                             .offset(x = 3.dp, y = (-2).dp)
-                            .size(6.dp)
+                            .size(5.dp)
                             .clip(CircleShape)
                             .background(alertDotColor),
                     )
@@ -621,54 +990,81 @@ private fun TopStatusBar(
     }
 }
 
+internal fun tabStripScrollTarget(
+    widths: List<Int>,
+    gapPx: Int,
+    index: Int,
+    maxValue: Int,
+): Int {
+    if (index < 0 || index >= widths.size || maxValue <= 0) {
+        return -1
+    }
+    if (widths.any { it <= 0 }) {
+        return -1
+    }
+    var offset = 0
+    for (position in 0 until index) {
+        offset += widths[position] + gapPx
+    }
+    return offset.coerceIn(0, maxValue)
+}
+
 @Composable
 private fun TabChip(
     name: String,
     selected: Boolean,
     showClose: Boolean,
+    activity: TabActivity,
+    pulsing: Boolean,
     onSelect: () -> Unit,
     onClose: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
-    Surface(
-        onClick = onSelect,
-        shape = CircleShape,
-        color = if (selected) colors.primaryContainer else colors.surfaceContainerHigh,
-        contentColor = if (selected) colors.onPrimaryContainer else colors.onSurfaceVariant,
-        border = BorderStroke(
-            1.dp,
-            if (selected) colors.primary.copy(alpha = 0.45f) else colors.outlineVariant,
-        ),
+    val pillColor = if (selected) {
+        lerp(TAB_PILL_BASE, colors.primary, TAB_PILL_TINT)
+    } else {
+        TAB_PILL_BASE.copy(alpha = TAB_PILL_IDLE_ALPHA)
+    }
+    Row(
+        modifier = modifier
+            .height(TAB_PILL_HEIGHT)
+            .clip(TAB_SHAPE)
+            .background(pillColor)
+            .clickable(onClick = onSelect)
+            .padding(start = 8.dp, end = if (showClose) 2.dp else 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Row(
-            modifier = Modifier.padding(
-                start = 11.dp,
-                end = if (showClose) 6.dp else 11.dp,
-                top = 5.dp,
-                bottom = 5.dp,
-            ),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-        ) {
-            Text(
-                text = name,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (showClose) {
+        TabActivityDot(activity = activity, pulsing = pulsing)
+        Text(
+            text = name,
+            style = MaterialTheme.typography.labelMedium,
+            color = if (selected) colors.onSurface else colors.onSurfaceVariant,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.widthIn(max = TAB_LABEL_MAX_WIDTH),
+        )
+        if (showClose) {
+            Box(
+                modifier = Modifier
+                    .size(TAB_CLOSE_TOUCH_SIZE)
+                    .clip(CircleShape)
+                    .clickable(onClick = onClose),
+                contentAlignment = Alignment.Center,
+            ) {
                 Box(
                     modifier = Modifier
-                        .size(22.dp)
-                        .clip(CircleShape)
-                        .clickable(onClick = onClose),
+                        .size(TAB_CLOSE_SIZE)
+                        .clip(CircleShape),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
                         painter = painterResource(R.drawable.ic_close),
                         contentDescription = stringResource(R.string.cd_close_tab),
-                        modifier = Modifier.size(13.dp),
+                        tint = colors.onSurfaceVariant,
+                        modifier = Modifier.size(11.dp),
                     )
                 }
             }
@@ -677,18 +1073,69 @@ private fun TabChip(
 }
 
 @Composable
+private fun TabActivityDot(activity: TabActivity, pulsing: Boolean) {
+    val colors = MaterialTheme.colorScheme
+    val base = when (activity) {
+        TabActivity.WORKING -> ACTIVE_WORKING_MINT
+        TabActivity.WAITING -> ATTENTION_AMBER
+        TabActivity.IDLE -> colors.onSurfaceVariant.copy(alpha = 0.32f)
+    }
+    val label = stringResource(
+        when (activity) {
+            TabActivity.WORKING -> R.string.cd_tab_working
+            TabActivity.WAITING -> R.string.cd_tab_waiting
+            TabActivity.IDLE -> R.string.cd_tab_idle
+        },
+    )
+    val pulseAlpha = if (activity == TabActivity.WORKING && pulsing) {
+        val transition = rememberInfiniteTransition(label = "tab-dot")
+        transition.animateFloat(
+            initialValue = TAB_PULSE_MIN_ALPHA,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(TAB_PULSE_MS, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "tab-dot-alpha",
+        )
+    } else {
+        null
+    }
+    Box(
+        modifier = Modifier
+            .size(TAB_DOT_SIZE)
+            .graphicsLayer { alpha = pulseAlpha?.value ?: 1f }
+            .clip(CircleShape)
+            .background(base)
+            .semantics { contentDescription = label },
+    )
+}
+
+@Composable
+private fun handoffNoticeText(notice: HandoffNotice): String = when (notice) {
+    HandoffNotice.PUT_UNSUPPORTED -> stringResource(R.string.warning_handoff_put_unsupported)
+}
+
+@Composable
 private fun TopBarIconToggle(
     iconRes: Int,
     contentDescription: String,
     active: Boolean,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    val idleContent = if (enabled) {
+        colors.onSurfaceVariant
+    } else {
+        colors.onSurfaceVariant.copy(alpha = 0.38f)
+    }
     Surface(
         onClick = onClick,
+        enabled = enabled,
         shape = CircleShape,
         color = if (active) colors.secondaryContainer else Color.Transparent,
-        contentColor = if (active) colors.onSecondaryContainer else colors.onSurfaceVariant,
+        contentColor = if (active) colors.onSecondaryContainer else idleContent,
         border = if (active) BorderStroke(1.dp, colors.secondary.copy(alpha = 0.42f)) else null,
         modifier = Modifier
             .padding(horizontal = 2.dp)
@@ -698,6 +1145,59 @@ private fun TopBarIconToggle(
             Icon(
                 painter = painterResource(iconRes),
                 contentDescription = contentDescription,
+                modifier = Modifier.size(ICON_SIZE),
+            )
+        }
+    }
+}
+
+@Composable
+private fun KeepAwakeTopBarToggle(
+    mode: KeepAwakeMode,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val idleContent = if (enabled) {
+        colors.onSurfaceVariant
+    } else {
+        colors.onSurfaceVariant.copy(alpha = 0.38f)
+    }
+    val iconRes = when (mode) {
+        KeepAwakeMode.OFF -> R.drawable.ic_keep_awake
+        KeepAwakeMode.CPU -> R.drawable.ic_keep_awake_cpu
+        KeepAwakeMode.SCREEN -> R.drawable.ic_keep_awake_screen
+    }
+    val containerColor = when (mode) {
+        KeepAwakeMode.OFF -> Color.Transparent
+        KeepAwakeMode.CPU -> colors.secondaryContainer
+        KeepAwakeMode.SCREEN -> colors.tertiaryContainer
+    }
+    val contentColor = when (mode) {
+        KeepAwakeMode.OFF -> idleContent
+        KeepAwakeMode.CPU -> colors.onSecondaryContainer
+        KeepAwakeMode.SCREEN -> colors.onTertiaryContainer
+    }
+    val border = when (mode) {
+        KeepAwakeMode.OFF -> null
+        KeepAwakeMode.CPU -> BorderStroke(1.dp, colors.secondary.copy(alpha = 0.42f))
+        KeepAwakeMode.SCREEN -> BorderStroke(1.dp, colors.tertiary.copy(alpha = 0.55f))
+    }
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        shape = CircleShape,
+        color = containerColor,
+        contentColor = contentColor,
+        border = border,
+        modifier = Modifier
+            .padding(horizontal = 2.dp)
+            .size(TOGGLE_CHIP_SIZE),
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                painter = painterResource(iconRes),
+                contentDescription = stringResource(KeepAwakeLabels.modeCdRes(mode)),
                 modifier = Modifier.size(ICON_SIZE),
             )
         }
@@ -992,6 +1492,31 @@ private fun FeedbackOverlay(
         Feedback.UPDATE_PERMISSION_REQUIRED -> stringResource(R.string.feedback_update_permission_required)
         Feedback.DAEMON_UPDATED -> stringResource(R.string.feedback_daemon_updated, detail.orEmpty())
         Feedback.ROOTFS_RESIZED -> stringResource(R.string.feedback_rootfs_resized, detail.orEmpty())
+        Feedback.KIT_LAUNCHED -> stringResource(R.string.feedback_kit_launched, detail.orEmpty())
+        Feedback.KIT_RELAUNCHED ->
+            stringResource(R.string.feedback_kit_relaunched, detail.orEmpty())
+
+        Feedback.KIT_ATTACHED -> stringResource(R.string.feedback_kit_attached, detail.orEmpty())
+        Feedback.KIT_INSTALLED -> stringResource(R.string.feedback_kit_installed, detail.orEmpty())
+        Feedback.USB_GRANTED -> stringResource(R.string.feedback_usb_granted, detail.orEmpty())
+        Feedback.USB_REVOKED -> stringResource(R.string.feedback_usb_revoked)
+        Feedback.USB_REVOKED_HOLDERS -> stringResource(
+            R.string.feedback_usb_revoked_holders,
+            detail?.toIntOrNull() ?: 0,
+        )
+        Feedback.USB_UNPLUGGED -> stringResource(R.string.feedback_usb_unplugged, detail.orEmpty())
+        Feedback.USB_LOCKDOWN_REFUSED -> stringResource(R.string.feedback_usb_lockdown_refused)
+        Feedback.HANDOFF_IMPORTED -> stringResource(R.string.feedback_handoff_imported)
+        Feedback.HANDOFF_LAUNCHED ->
+            stringResource(R.string.feedback_handoff_launched, detail.orEmpty())
+        Feedback.HANDOFF_PAIRED ->
+            stringResource(R.string.feedback_handoff_paired, detail.orEmpty())
+        Feedback.HANDOFF_FORGOTTEN -> stringResource(R.string.feedback_handoff_forgotten)
+        Feedback.HANDOFF_PUT_UNSUPPORTED ->
+            stringResource(R.string.warning_handoff_put_unsupported)
+        Feedback.KEEP_AWAKE_OFF -> stringResource(R.string.feedback_keep_awake_off)
+        Feedback.KEEP_AWAKE_CPU -> stringResource(R.string.feedback_keep_awake_cpu)
+        Feedback.KEEP_AWAKE_SCREEN -> stringResource(R.string.feedback_keep_awake_screen)
         Feedback.FAILED -> stringResource(R.string.feedback_failed, detail.orEmpty())
     }
     Surface(
@@ -1020,6 +1545,9 @@ private fun ControlsScreen(
     onNewSession: () -> Unit,
     onEditContext: () -> Unit,
     onOpenResize: () -> Unit,
+    onOpenKits: () -> Unit,
+    onOpenUsb: () -> Unit,
+    onOpenSenders: () -> Unit,
     onClose: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -1027,12 +1555,20 @@ private fun ControlsScreen(
         state.paired && state.reachable &&
             (state.status.fsckStatus == "failed" || isRootfsLowSpace(state.status)) -> colors.error
         state.paired && state.reachable && state.status.fsckStatus == "repaired" -> colors.tertiary
+        state.paired && state.reachable && state.usb.grants.isNotEmpty() -> colors.primary
+        state.paired && state.reachable && KitRules.updateAvailable(state.kits) -> colors.primary
         else -> null
     }
     val systemAlert = when {
         !state.paired || state.daemonUpgradeRequired -> colors.error
         state.update.appUpdateAvailable || state.update.daemonUpdateAvailable -> colors.primary
         else -> null
+    }
+
+    LaunchedEffect(state.paired, state.reachable, state.status.usbSupported, state.status.usbRevision) {
+        if (state.paired && state.reachable && state.status.usbSupported) {
+            viewModel.refreshUsb()
+        }
     }
 
     Box(
@@ -1097,6 +1633,10 @@ private fun ControlsScreen(
                                 viewModel = viewModel,
                                 onNewSession = onNewSession,
                                 onOpenResize = onOpenResize,
+                                onOpenKits = onOpenKits,
+                                onOpenUsb = onOpenUsb,
+                                onOpenSenders = onOpenSenders,
+                                onOpenUpdates = { onSelectTab(ControlsTab.SYSTEM) },
                                 onClose = onClose,
                             )
                         }
@@ -1175,7 +1715,7 @@ private fun CompactControlsTabs(
                         .clickable { onSelectTab(tab) },
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 8.dp),
+                        modifier = Modifier.padding(horizontal = 4.dp),
                         horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -1207,12 +1747,20 @@ private fun ContainerTabContent(
     viewModel: LinuxViewModel,
     onNewSession: () -> Unit,
     onOpenResize: () -> Unit,
+    onOpenKits: () -> Unit,
+    onOpenUsb: () -> Unit,
+    onOpenSenders: () -> Unit,
+    onOpenUpdates: () -> Unit,
     onClose: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val running = state.paired && state.reachable && state.status.isRunning
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        ControlsUpdateBanner(
+            state = state,
+            onOpenUpdates = onOpenUpdates,
+        )
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = CARD_SHAPE,
@@ -1272,6 +1820,10 @@ private fun ContainerTabContent(
                 }
 
                 if (running) {
+                    ReadoutRow(
+                        label = stringResource(R.string.readout_keep_awake_guard),
+                        value = keepAwakeStatusText(state),
+                    )
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxWidth(),
@@ -1378,6 +1930,272 @@ private fun ContainerTabContent(
                         )
                     }
                 }
+            }
+        }
+
+        SectionCard(title = stringResource(R.string.label_kits)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Text(
+                        text = stringResource(R.string.card_kits_title),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = if (running) {
+                            kitsSummary(state)
+                        } else {
+                            stringResource(R.string.empty_kits_stopped_body)
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (KitRules.updateAvailable(state.kits)) {
+                    Box(
+                        modifier = Modifier
+                            .size(5.dp)
+                            .clip(CircleShape)
+                            .background(colors.primary),
+                    )
+                }
+                OutlinedButton(
+                    onClick = onOpenKits,
+                    enabled = running && !state.busy,
+                    shape = INNER_CONTROL_SHAPE,
+                    border = BorderStroke(1.dp, colors.outlineVariant),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = colors.surfaceContainerHigh,
+                        contentColor = colors.onSurface,
+                    ),
+                    modifier = Modifier.height(COMPACT_ACTION_HEIGHT),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.action_open),
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+
+        if (state.usb.supported) {
+            SectionCard(title = stringResource(R.string.label_usb)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = if (state.usb.devices.isEmpty() && state.usb.grants.isEmpty()) {
+                            stringResource(R.string.subtitle_usb_none)
+                        } else {
+                            stringResource(
+                                R.string.usb_summary,
+                                state.usb.grantedCount,
+                                state.usb.availableCount,
+                            )
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    OutlinedButton(
+                        onClick = onOpenUsb,
+                        enabled = state.paired && state.reachable && !state.busy,
+                        shape = INNER_CONTROL_SHAPE,
+                        border = BorderStroke(1.dp, colors.outlineVariant),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = colors.surfaceContainerHigh,
+                            contentColor = colors.onSurface,
+                        ),
+                        modifier = Modifier.height(COMPACT_ACTION_HEIGHT),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.action_usb_manage),
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                if (state.usb.grants.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        state.usb.grants.take(3).forEach { grant ->
+                            Surface(
+                                shape = CircleShape,
+                                color = colors.primaryContainer,
+                                contentColor = colors.onPrimaryContainer,
+                            ) {
+                                Text(
+                                    text = UsbStateRules.grantChipLabel(grant),
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                    ),
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+                        if (state.usb.grants.size > 3) {
+                            Surface(
+                                shape = CircleShape,
+                                color = colors.surfaceContainerHigh,
+                                contentColor = colors.onSurfaceVariant,
+                            ) {
+                                Text(
+                                    text = "+${state.usb.grants.size - 3}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+                if (state.usb.lockdown) {
+                    Text(
+                        text = stringResource(R.string.warning_usb_lockdown),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+
+        SectionCard(title = stringResource(R.string.label_handoff)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Text(
+                        text = stringResource(R.string.card_handoff_title),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = if (state.handoff.senders.isEmpty()) {
+                            stringResource(R.string.subtitle_handoff_unpaired)
+                        } else {
+                            stringResource(
+                                R.string.subtitle_handoff_paired,
+                                state.handoff.senders.size,
+                            )
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                OutlinedButton(
+                    onClick = { viewModel.openHandoffScan() },
+                    enabled = !state.busy && !state.handoff.busy,
+                    shape = INNER_CONTROL_SHAPE,
+                    border = BorderStroke(1.dp, colors.outlineVariant),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = colors.surfaceContainerHigh,
+                        contentColor = colors.onSurface,
+                    ),
+                    modifier = Modifier.height(COMPACT_ACTION_HEIGHT),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.action_handoff_scan),
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = { viewModel.openHandoffPaste() },
+                    enabled = !state.busy && !state.handoff.busy,
+                    shape = INNER_CONTROL_SHAPE,
+                    border = BorderStroke(1.dp, colors.outlineVariant),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = colors.surfaceContainerHigh,
+                        contentColor = colors.onSurface,
+                    ),
+                    modifier = Modifier.weight(1f).height(COMPACT_ACTION_HEIGHT),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.action_handoff_paste_card),
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                    )
+                }
+                OutlinedButton(
+                    onClick = onOpenSenders,
+                    enabled = !state.busy,
+                    shape = INNER_CONTROL_SHAPE,
+                    border = BorderStroke(1.dp, colors.outlineVariant),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = colors.surfaceContainerHigh,
+                        contentColor = colors.onSurface,
+                    ),
+                    modifier = Modifier.weight(1f).height(COMPACT_ACTION_HEIGHT),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.action_handoff_senders),
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                    )
+                }
+            }
+            if (state.handoff.cameraDenied) {
+                Text(
+                    text = stringResource(R.string.warning_handoff_camera),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            state.handoff.notice?.let { notice ->
+                Text(
+                    text = handoffNoticeText(notice),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.error,
+                    maxLines = 4,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            state.handoff.message?.let { detail ->
+                Text(
+                    text = HandoffSchema.sanitizeForDisplay(detail),
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        textDirection = TextDirection.Ltr,
+                    ),
+                    color = colors.error,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
 
@@ -1512,6 +2330,7 @@ private fun ContainerTabContent(
                 )
             }
         }
+
     }
 }
 
@@ -1596,13 +2415,59 @@ private fun TerminalTabContent(
 
                 HorizontalDivider(thickness = 1.dp, color = dividerColor)
 
-                SwitchSettingRow(
+                val awakeMode = WakeLockPolicy.mode(state)
+                ChipSettingRow(
                     title = stringResource(R.string.label_keep_awake),
                     subtitle = stringResource(R.string.subtitle_keep_awake),
-                    checked = state.keepAwake,
                     enabled = running && !state.busy,
-                    onCheckedChange = { viewModel.toggleKeepAwake() },
-                )
+                ) {
+                    KeepAwakeMode.entries.forEach { option ->
+                        CompactFilterChip(
+                            selected = awakeMode == option,
+                            enabled = running && !state.busy,
+                            label = stringResource(KeepAwakeLabels.modeRes(option)),
+                            onClick = { viewModel.setKeepAwakeMode(option) },
+                        )
+                    }
+                }
+
+                HorizontalDivider(thickness = 1.dp, color = dividerColor)
+
+                ChipSettingRow(
+                    title = stringResource(R.string.label_keep_awake_timeout),
+                    subtitle = stringResource(R.string.subtitle_keep_awake_timeout),
+                    enabled = !state.busy,
+                ) {
+                    KeepAwakeTimeout.entries.forEach { option ->
+                        CompactFilterChip(
+                            selected = state.keepAwakeTimeout == option,
+                            enabled = !state.busy,
+                            label = stringResource(KeepAwakeLabels.timeoutRes(option)),
+                            onClick = { viewModel.setKeepAwakeTimeout(option) },
+                        )
+                    }
+                }
+
+                HorizontalDivider(thickness = 1.dp, color = dividerColor)
+
+                ChipSettingRow(
+                    title = stringResource(R.string.label_keep_awake_floor),
+                    subtitle = stringResource(R.string.subtitle_keep_awake_floor),
+                    enabled = !state.busy,
+                ) {
+                    BatteryFloor.entries.forEach { option ->
+                        CompactFilterChip(
+                            selected = state.keepAwakeFloor == option,
+                            enabled = !state.busy,
+                            label = if (option == BatteryFloor.OFF) {
+                                stringResource(R.string.value_floor_off)
+                            } else {
+                                stringResource(R.string.value_floor_percent, option.percent)
+                            },
+                            onClick = { viewModel.setKeepAwakeFloor(option) },
+                        )
+                    }
+                }
 
                 HorizontalDivider(thickness = 1.dp, color = dividerColor)
 
@@ -1678,174 +2543,16 @@ private fun SystemTabContent(
 ) {
     val colors = MaterialTheme.colorScheme
     var tokenInput by remember { mutableStateOf("") }
+    var confirmForgetToken by remember { mutableStateOf(false) }
     var pairingExpanded by rememberSaveable(initiallyExpandPairing) {
         mutableStateOf(initiallyExpandPairing || !state.paired)
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        SectionCard(title = stringResource(R.string.label_updates)) {
-            val daemonVersion = state.status.version.ifBlank { "—" }
-            ReadoutRow(
-                stringResource(R.string.label_versions),
-                stringResource(R.string.value_versions, BuildConfig.VERSION_NAME, daemonVersion),
-            )
-            SwitchSettingRow(
-                title = stringResource(R.string.label_include_prereleases),
-                subtitle = null,
-                checked = state.update.includePrereleases,
-                enabled = !state.update.checking && !state.update.downloading && !state.update.updatingDaemon,
-                onCheckedChange = { viewModel.toggleIncludePrereleases() },
-            )
-            val latest = state.update.latestRelease
-            val canSelfUpdateDaemon = latest != null &&
-                state.update.daemonUpdateAvailable &&
-                state.status.selfUpdateSupported &&
-                !state.daemonUpgradeRequired &&
-                latest.daemonUrl != null &&
-                latest.daemonSigUrl != null &&
-                latest.sumsUrl != null
-            if (latest != null && state.update.appUpdateAvailable) {
-                Button(
-                    onClick = viewModel::downloadAndInstallUpdate,
-                    enabled = !state.update.downloading && !state.update.checking && !state.update.updatingDaemon,
-                    shape = INNER_CONTROL_SHAPE,
-                    modifier = Modifier.fillMaxWidth().height(CONTROLS_ACTION_HEIGHT),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                ) {
-                    Text(
-                        text = if (state.update.downloading) {
-                            stringResource(R.string.action_downloading_update)
-                        } else {
-                            stringResource(R.string.action_install_update, latest.tag)
-                        },
-                        style = MaterialTheme.typography.labelLarge,
-                        maxLines = 1,
-                    )
-                }
-            } else {
-                OutlinedButton(
-                    onClick = viewModel::checkForUpdates,
-                    enabled = !state.update.checking && !state.update.downloading && !state.update.updatingDaemon,
-                    shape = INNER_CONTROL_SHAPE,
-                    border = BorderStroke(1.dp, colors.outlineVariant),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = colors.surfaceContainerHigh,
-                        contentColor = colors.onSurface,
-                    ),
-                    modifier = Modifier.fillMaxWidth().height(CONTROLS_ACTION_HEIGHT),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                ) {
-                    Text(
-                        text = if (state.update.checking) {
-                            stringResource(R.string.action_checking_updates)
-                        } else {
-                            stringResource(R.string.action_check_updates)
-                        },
-                        style = MaterialTheme.typography.labelLarge,
-                        maxLines = 1,
-                    )
-                }
-            }
-            if (state.update.downloading || state.update.updatingDaemon) {
-                val dlBytes = state.update.downloadBytes
-                val dlTotal = state.update.downloadTotalBytes
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    if (dlTotal > 0L) {
-                        val fraction = (dlBytes.toFloat() / dlTotal.toFloat()).coerceIn(0f, 1f)
-                        val pct = (fraction * 100f).roundToInt()
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = "${formatBytes(dlBytes)} / ${formatBytes(dlTotal)}",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = colors.onSurfaceVariant,
-                                modifier = Modifier.weight(1f),
-                                maxLines = 1,
-                            )
-                            Text(
-                                text = "$pct%",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = colors.primary,
-                                maxLines = 1,
-                            )
-                        }
-                        LinearProgressIndicator(
-                            progress = { fraction },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(4.dp)
-                                .clip(CircleShape),
-                            color = colors.primary,
-                            trackColor = colors.surfaceContainerHighest,
-                            gapSize = 0.dp,
-                            drawStopIndicator = {},
-                        )
-                    } else {
-                        if (dlBytes > 0L) {
-                            Text(
-                                text = formatBytes(dlBytes),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = colors.onSurfaceVariant,
-                                maxLines = 1,
-                            )
-                        }
-                        LinearProgressIndicator(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(4.dp)
-                                .clip(CircleShape),
-                            color = colors.primary,
-                            trackColor = colors.surfaceContainerHighest,
-                        )
-                    }
-                }
-            }
-            if (canSelfUpdateDaemon) {
-                Button(
-                    onClick = viewModel::updateDaemon,
-                    enabled = !state.update.updatingDaemon && !state.update.downloading &&
-                        !state.update.checking && !state.busy,
-                    shape = INNER_CONTROL_SHAPE,
-                    modifier = Modifier.fillMaxWidth().height(CONTROLS_ACTION_HEIGHT),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                ) {
-                    Text(
-                        text = if (state.update.updatingDaemon) {
-                            stringResource(R.string.action_updating_daemon)
-                        } else {
-                            stringResource(R.string.action_update_daemon, latest.tag)
-                        },
-                        style = MaterialTheme.typography.labelLarge,
-                        maxLines = 1,
-                    )
-                }
-            } else if (state.daemonUpgradeRequired) {
-                Text(
-                    text = stringResource(R.string.subtitle_daemon_upgrade_required),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.error,
-                )
-            } else if (latest != null && state.update.daemonUpdateAvailable) {
-                Text(
-                    text = if (state.mode == DaemonMode.UNIX) {
-                        stringResource(R.string.subtitle_daemon_update_rom, latest.tag)
-                    } else {
-                        stringResource(R.string.subtitle_daemon_update_available, latest.tag)
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.primary,
-                )
-            }
-            state.update.message?.let { note ->
-                Text(
-                    text = note,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.onSurfaceVariant,
-                )
-            }
-        }
+        UpdatesCenterCard(
+            state = state,
+            viewModel = viewModel,
+        )
 
         SectionCard(title = stringResource(R.string.label_connection)) {
             val modeText = if (state.mode == DaemonMode.UNIX) {
@@ -1858,7 +2565,13 @@ private fun SystemTabContent(
                 if (state.status.pid > 0) "$modeText · #${state.status.pid}" else modeText,
             )
             if (state.status.fsckStatus.isNotBlank() && state.status.fsckStatus != "none") {
-                ReadoutRow(stringResource(R.string.label_fsck), state.status.fsckStatus)
+                val fsckLabel = when (state.status.fsckStatus) {
+                    "clean" -> stringResource(R.string.fsck_clean)
+                    "repaired" -> stringResource(R.string.fsck_repaired)
+                    "failed" -> stringResource(R.string.fsck_failed)
+                    else -> state.status.fsckStatus
+                }
+                ReadoutRow(stringResource(R.string.label_fsck), fsckLabel)
                 if (state.status.fsckMessage.isNotBlank()) {
                     Text(
                         text = state.status.fsckMessage,
@@ -1925,7 +2638,7 @@ private fun SystemTabContent(
                             )
                         }
                         OutlinedButton(
-                            onClick = viewModel::forgetToken,
+                            onClick = { confirmForgetToken = true },
                             enabled = state.paired,
                             shape = INNER_CONTROL_SHAPE,
                             border = BorderStroke(1.dp, colors.outlineVariant),
@@ -1940,6 +2653,524 @@ private fun SystemTabContent(
                         }
                     }
                 }
+            }
+        }
+    }
+
+    if (confirmForgetToken) {
+        PockdDialog(
+            title = stringResource(R.string.dialog_forget_token_title),
+            onDismissRequest = { confirmForgetToken = false },
+            dismissButton = {
+                PockdDialogAction(
+                    text = stringResource(R.string.action_cancel),
+                    onClick = { confirmForgetToken = false },
+                )
+            },
+            confirmButton = {
+                PockdDialogAction(
+                    text = stringResource(R.string.action_forget),
+                    color = colors.error,
+                    onClick = {
+                        confirmForgetToken = false
+                        viewModel.forgetToken()
+                    },
+                )
+            },
+        ) {
+            Text(
+                text = stringResource(R.string.dialog_forget_token_body),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun kitsSummary(state: LinuxState): String {
+    if (state.kits == null) {
+        return stringResource(R.string.kit_summary_unknown)
+    }
+    val installed = KitRules.installedIds(state.kits)
+    if (installed.isEmpty()) {
+        return stringResource(R.string.kit_summary_none)
+    }
+    val names = installed.mapNotNull { id -> KitCatalog.byId(id)?.titleRes }
+        .map { stringResource(it) }
+    return stringResource(R.string.kit_summary_installed, names.joinToString(" · "))
+}
+
+@Composable
+private fun KitsScreen(
+    state: LinuxState,
+    viewModel: LinuxViewModel,
+    onEditContext: () -> Unit,
+    onClose: () -> Unit,
+    onLaunch: (String) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val probe = state.kits
+    var planKitId by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(Unit) {
+        viewModel.refreshKits()
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.surface)
+            .navigationBarsPadding(),
+        contentAlignment = Alignment.TopCenter,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = CONTROLS_MAX_WIDTH),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(CONTROLS_TOP_BAR_HEIGHT)
+                    .padding(start = 4.dp, end = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                IconButton(onClick = onClose, modifier = Modifier.size(40.dp)) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_back),
+                        contentDescription = stringResource(R.string.cd_back),
+                        tint = colors.onSurface,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                Text(
+                    text = stringResource(R.string.title_kits),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colors.onSurface,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                StatusPill(state = state)
+            }
+
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                item(key = "kits_header") {
+                    SectionCard(title = stringResource(R.string.label_kits)) {
+                        ReadoutRow(
+                            stringResource(R.string.kit_readout_image),
+                            stringResource(
+                                R.string.kit_value_image,
+                                formatDistroLabel(KitRules.resolveDistro(state.status, probe)),
+                                probe?.libc?.takeIf { it.isNotEmpty() } ?: "—",
+                            ),
+                        )
+                        if (probe != null && probe.nodeMajor > 0) {
+                            ReadoutRow(
+                                stringResource(R.string.kit_readout_node),
+                                if (KitCatalog.ALL.any { KitRules.canBootstrapNode22(it, probe) }) {
+                                    stringResource(R.string.kit_value_node_upgrade, probe.nodeMajor)
+                                } else {
+                                    stringResource(R.string.kit_value_node, probe.nodeMajor)
+                                },
+                            )
+                        }
+                        ReadoutRow(
+                            stringResource(R.string.kit_readout_free),
+                            if (probe != null && probe.measured) {
+                                stringResource(
+                                    R.string.kit_value_free,
+                                    formatBytes(probe.freeBytes),
+                                    probe.freeInodes.toString(),
+                                )
+                            } else {
+                                formatBytes(state.status.rootfsFreeBytes)
+                            },
+                        )
+                        ReadoutRow(
+                            stringResource(R.string.kit_readout_sudo),
+                            stringResource(
+                                if (probe?.sudoUsable == true) {
+                                    R.string.kit_value_sudo_on
+                                } else {
+                                    R.string.kit_value_sudo_off
+                                },
+                            ),
+                        )
+                        if (probe != null && probe.helperOutdated) {
+                            Text(
+                                text = stringResource(R.string.kit_helper_outdated),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.tertiary,
+                            )
+                        }
+                        state.kitsMessage?.let { note ->
+                            Text(
+                                text = note,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.error,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = viewModel::refreshKits,
+                            enabled = !state.kitsRefreshing && state.status.isRunning,
+                            shape = INNER_CONTROL_SHAPE,
+                            border = BorderStroke(1.dp, colors.outlineVariant),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = colors.surfaceContainerHigh,
+                                contentColor = colors.onSurface,
+                            ),
+                            modifier = Modifier.fillMaxWidth().height(COMPACT_ACTION_HEIGHT),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                        ) {
+                            Text(
+                                text = stringResource(
+                                    if (state.kitsRefreshing) {
+                                        R.string.kit_status_checking
+                                    } else {
+                                        R.string.action_kit_refresh
+                                    },
+                                ),
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+                item(key = "kits_agent_context") {
+                    val hasCustom = state.userContext.isNotBlank()
+                    val contextSummary = when {
+                        state.includeSystemContext && hasCustom -> stringResource(R.string.context_summary_both)
+                        state.includeSystemContext -> stringResource(R.string.context_summary_app)
+                        hasCustom -> stringResource(R.string.context_summary_user)
+                        else -> stringResource(R.string.context_summary_off)
+                    }
+                    Card(
+                        onClick = onEditContext,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = CARD_SHAPE,
+                        border = BorderStroke(1.dp, colors.outlineVariant),
+                        colors = CardDefaults.cardColors(containerColor = colors.surfaceContainerLow),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                Text(
+                                    text = stringResource(R.string.label_agent_context),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = colors.onSurface,
+                                )
+                                Text(
+                                    text = contextSummary,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Text(
+                                text = stringResource(R.string.action_edit),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = colors.primary,
+                            )
+                        }
+                    }
+                }
+                items(items = KitCatalog.ALL, key = { it.id }) { kit ->
+                    KitCard(
+                        kit = kit,
+                        state = state,
+                        onRun = { planKitId = kit.id },
+                    )
+                }
+            }
+        }
+    }
+
+    planKitId?.let { id ->
+        val kit = KitCatalog.byId(id)
+        if (kit == null) {
+            planKitId = null
+        } else {
+            KitPlanDialog(
+                kit = kit,
+                state = state,
+                onDismiss = { planKitId = null },
+                onConfirm = {
+                    planKitId = null
+                    onLaunch(kit.id)
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun KitCard(kit: Kit, state: LinuxState, onRun: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val probe = state.kits
+    val loadingProbe = state.kitsRefreshing && probe == null
+    val status = KitRules.status(kit, probe)
+    val eligibility = KitRules.eligibility(kit, state.status, probe)
+    val statusLabel = when {
+        !kit.enabled -> stringResource(R.string.kit_block_unavailable)
+        loadingProbe -> stringResource(R.string.kit_status_checking)
+        status is KitStatus.Unknown -> stringResource(R.string.kit_status_unknown)
+        status is KitStatus.NotInstalled -> stringResource(R.string.kit_status_not_installed)
+        status is KitStatus.Installed -> {
+            if (kit.method == KitMethod.DISTRO_PACKAGES || status.version == null) {
+                stringResource(R.string.kit_status_installed_unknown)
+            } else {
+                stringResource(R.string.kit_status_installed, status.version)
+            }
+        }
+
+        status is KitStatus.UpdateAvailable -> stringResource(R.string.kit_status_update, status.target)
+        else -> stringResource(R.string.kit_status_unknown)
+    }
+    val actionLabel = when (status) {
+        is KitStatus.UpdateAvailable -> stringResource(R.string.kit_action_update)
+        is KitStatus.Installed -> if (kit.method == KitMethod.VENDOR_RELEASE) {
+            stringResource(R.string.kit_action_update)
+        } else {
+            stringResource(R.string.kit_action_reinstall)
+        }
+        else -> stringResource(R.string.kit_action_install)
+    }
+    val blocked = eligibility as? KitEligibility.Blocked
+    val enabled = kit.enabled && !loadingProbe && blocked == null && status !is KitStatus.Unknown &&
+        !state.busy && state.status.isRunning
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = CARD_SHAPE,
+        border = BorderStroke(1.dp, colors.outlineVariant),
+        colors = CardDefaults.cardColors(containerColor = colors.surfaceContainerLow),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = stringResource(kit.titleRes),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = colors.onSurface,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = statusLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = when {
+                        !kit.enabled -> colors.onSurfaceVariant
+                        status is KitStatus.UpdateAvailable -> colors.primary
+                        status is KitStatus.Installed -> colors.secondary
+                        else -> colors.onSurfaceVariant
+                    },
+                    maxLines = 1,
+                )
+            }
+            Text(
+                text = stringResource(kit.subtitleRes),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (kit.enabled && probe != null && KitRules.canBootstrapNode22(kit, probe)) {
+                Text(
+                    text = stringResource(R.string.body_kit_plan_node22),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.primary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            val footerText = when {
+                kit.enabled && !loadingProbe && blocked != null -> when {
+                    blocked.reasonRes == R.string.kit_block_space -> stringResource(
+                        R.string.kit_block_space,
+                        formatBytes(KitRules.requiredBytes(kit, probe)),
+                    )
+
+                    blocked.arg != null -> stringResource(blocked.reasonRes, blocked.arg)
+                    else -> stringResource(blocked.reasonRes)
+                }
+
+                kit.enabled && kit.caveatRes != null -> stringResource(kit.caveatRes)
+                else -> null
+            }
+            val footerColor = if (kit.enabled && !loadingProbe && blocked != null) {
+                colors.error
+            } else {
+                colors.onSurfaceVariant
+            }
+            if (kit.enabled || footerText != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (footerText != null) {
+                        Text(
+                            text = footerText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = footerColor,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    } else {
+                        Spacer(modifier = Modifier.weight(1f))
+                    }
+                    if (kit.enabled) {
+                        OutlinedButton(
+                            onClick = onRun,
+                            enabled = enabled,
+                            shape = INNER_CONTROL_SHAPE,
+                            border = BorderStroke(1.dp, colors.outlineVariant),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = colors.surfaceContainerHigh,
+                                contentColor = colors.onSurface,
+                            ),
+                            modifier = Modifier.height(KIT_CARD_ACTION_HEIGHT),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                        ) {
+                            Text(
+                                text = actionLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun KitPlanDialog(
+    kit: Kit,
+    state: LinuxState,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val probe = state.kits
+    val status = KitRules.status(kit, probe)
+    val titleRes = when (status) {
+        is KitStatus.UpdateAvailable -> R.string.dialog_kit_plan_update
+        is KitStatus.Installed -> if (kit.method == KitMethod.VENDOR_RELEASE) {
+            R.string.dialog_kit_plan_update
+        } else {
+            R.string.dialog_kit_plan_reinstall
+        }
+        else -> R.string.dialog_kit_plan
+    }
+    val freeBytes = if (probe != null && probe.measured) {
+        probe.freeBytes
+    } else {
+        state.status.rootfsFreeBytes
+    }
+    val needsSudo = KitRules.requiresSudo(kit, state.status, probe)
+    val needsNode22 = probe != null && KitRules.canBootstrapNode22(kit, probe)
+    PockdDialog(
+        title = stringResource(titleRes, stringResource(kit.titleRes)),
+        onDismissRequest = onDismiss,
+        dismissButton = {
+            PockdDialogAction(
+                text = stringResource(R.string.action_cancel),
+                onClick = onDismiss,
+            )
+        },
+        confirmButton = {
+            PockdDialogAction(
+                text = stringResource(R.string.action_kit_run),
+                onClick = onConfirm,
+            )
+        },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.label_kit_commands),
+                style = MaterialTheme.typography.labelMedium,
+                color = colors.onSurfaceVariant,
+            )
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = colors.surfaceContainer,
+                border = BorderStroke(1.dp, colors.outlineVariant),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = "pockd-kit install ${kit.id} --confirmed",
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                    ),
+                    color = colors.onSurfaceVariant,
+                    modifier = Modifier.fillMaxWidth().padding(8.dp),
+                )
+            }
+            ReadoutRow(
+                label = stringResource(R.string.label_kit_source),
+                value = stringResource(kit.sourceRes),
+            )
+            Text(
+                text = stringResource(
+                    R.string.label_kit_space,
+                    formatBytes(KitRules.requiredBytes(kit, probe)),
+                    formatBytes(freeBytes),
+                ),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant,
+            )
+            Text(
+                text = stringResource(R.string.body_kit_plan_user, kit.id),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant,
+            )
+            if (needsNode22) {
+                Text(
+                    text = stringResource(R.string.body_kit_plan_node22),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.primary,
+                )
+            }
+            if (needsSudo) {
+                Text(
+                    text = stringResource(R.string.body_kit_plan_sudo),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.error,
+                )
             }
         }
     }
@@ -2000,6 +3231,126 @@ private fun SwitchSettingRow(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ChipSettingRow(
+    title: String,
+    subtitle: String,
+    enabled: Boolean,
+    content: @Composable FlowRowScope.() -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 5.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (enabled) colors.onSurface else colors.onSurface.copy(alpha = 0.45f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = subtitle,
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.onSurfaceVariant,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+            content = content,
+        )
+    }
+}
+
+@Composable
+private fun CompactFilterChip(
+    selected: Boolean,
+    enabled: Boolean,
+    label: String,
+    onClick: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    FilterChip(
+        selected = selected,
+        enabled = enabled,
+        onClick = onClick,
+        shape = CircleShape,
+        modifier = Modifier.height(CHIP_HEIGHT),
+        label = {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                maxLines = 1,
+            )
+        },
+        colors = FilterChipDefaults.filterChipColors(
+            selectedContainerColor = colors.primaryContainer,
+            selectedLabelColor = colors.onPrimaryContainer,
+        ),
+        border = BorderStroke(
+            1.dp,
+            if (selected) colors.primary.copy(alpha = 0.42f) else colors.outlineVariant,
+        ),
+    )
+}
+
+@Composable
+private fun keepAwakeStatusText(state: LinuxState): String = when {
+    state.keepAwakeTrip == GuardTrip.TIMEOUT -> stringResource(
+        R.string.notification_keep_awake_guard_timeout,
+        stringResource(KeepAwakeLabels.timeoutRes(state.keepAwakeTimeout)),
+    )
+
+    state.keepAwakeTrip == GuardTrip.LOW_BATTERY -> stringResource(
+        R.string.notification_keep_awake_guard_battery,
+        state.keepAwakeTripPercent.coerceAtLeast(0),
+    )
+
+    !state.keepAwake -> stringResource(R.string.notification_keep_awake_off)
+
+    state.keepAwakeRemainingMinutes >= 0 -> stringResource(
+        if (state.keepScreenOn) {
+            R.string.notification_keep_awake_screen_on_remaining
+        } else {
+            R.string.notification_keep_awake_on_remaining
+        },
+        formatRemainingMinutes(state.keepAwakeRemainingMinutes),
+    )
+
+    state.keepAwakeFloor != BatteryFloor.OFF -> stringResource(
+        if (state.keepScreenOn) {
+            R.string.notification_keep_awake_screen_on_floor
+        } else {
+            R.string.notification_keep_awake_on_floor
+        },
+        state.keepAwakeFloor.percent,
+    )
+
+    else -> stringResource(
+        if (state.keepScreenOn) {
+            R.string.notification_keep_awake_screen_on
+        } else {
+            R.string.notification_keep_awake_on
+        },
+    )
+}
+
+@Composable
+private fun formatRemainingMinutes(totalMinutes: Int): String {
+    val safe = totalMinutes.coerceAtLeast(0)
+    return if (safe >= 60) {
+        stringResource(R.string.value_duration_hm, safe / 60, safe % 60)
+    } else {
+        stringResource(R.string.value_duration_m, safe)
+    }
+}
+
 @Composable
 private fun FsckChip(fsckStatus: String) {
     val colors = MaterialTheme.colorScheme
@@ -2030,7 +3381,7 @@ private fun FsckChip(fsckStatus: String) {
 }
 
 @Composable
-private fun SectionCard(
+internal fun SectionCard(
     title: String,
     modifier: Modifier = Modifier,
     trailing: (@Composable () -> Unit)? = null,
@@ -2068,12 +3419,18 @@ private fun SectionCard(
 
 @Composable
 private fun ReadoutRow(label: String, value: String) {
-    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
         Text(
             text = label,
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.weight(1f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
         Text(
             text = value,
@@ -2087,33 +3444,32 @@ private fun ReadoutRow(label: String, value: String) {
 @Composable
 private fun NewSessionDialog(onDismiss: () -> Unit, onConfirm: (String) -> Unit) {
     var name by remember { mutableStateOf("") }
-    AlertDialog(
+    PockdDialog(
+        title = stringResource(R.string.dialog_new_session),
         onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        title = { Text(text = stringResource(R.string.dialog_new_session)) },
-        text = {
-            OutlinedTextField(
-                value = name,
-                onValueChange = { name = it.trim() },
-                singleLine = true,
-                label = { Text(text = stringResource(R.string.hint_session)) },
-                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+        dismissButton = {
+            PockdDialogAction(
+                text = stringResource(R.string.action_cancel),
+                onClick = onDismiss,
             )
         },
         confirmButton = {
-            TextButton(
-                onClick = { onConfirm(name) },
+            PockdDialogAction(
+                text = stringResource(R.string.action_create),
                 enabled = ProtocolFrames.isValidSessionName(name),
-            ) {
-                Text(text = stringResource(R.string.action_create))
-            }
+                onClick = { onConfirm(name) },
+            )
         },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(text = stringResource(R.string.action_cancel))
-            }
-        },
-    )
+    ) {
+        OutlinedTextField(
+            value = name,
+            onValueChange = { name = it.trim() },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            label = { Text(text = stringResource(R.string.hint_session)) },
+            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+        )
+    }
 }
 
 @Composable
@@ -2128,101 +3484,322 @@ private fun AgentContextDialog(
     var userPrompt by remember { mutableStateOf(initialUserPrompt) }
     var previewOpen by remember { mutableStateOf(false) }
 
-    AlertDialog(
+    val composedBytes = remember(includeSystem, userPrompt) {
+        AgentContext.compose(includeSystem, userPrompt).toByteArray(Charsets.UTF_8).size
+    }
+    val maxKb = ProtocolFrames.MAX_CONTEXT_BYTES / 1024
+    val usedKb = (composedBytes + 1023) / 1024
+
+    PockdDialog(
+        title = stringResource(R.string.dialog_agent_context),
         onDismissRequest = onDismiss,
-        containerColor = colors.surfaceContainerHigh,
-        title = { Text(text = stringResource(R.string.dialog_agent_context)) },
-        text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = CONTEXT_DIALOG_MAX_HEIGHT)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = stringResource(R.string.label_system_context),
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
-                        Text(
-                            text = stringResource(R.string.subtitle_system_context),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.onSurfaceVariant,
-                        )
-                    }
-                    Switch(
-                        checked = includeSystem,
-                        onCheckedChange = { includeSystem = it },
-                    )
-                }
-                if (includeSystem) {
-                    Text(
-                        text = if (previewOpen) {
-                            stringResource(R.string.action_hide_app_prompt)
-                        } else {
-                            stringResource(R.string.action_show_app_prompt)
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                        color = colors.primary,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .clickable { previewOpen = !previewOpen }
-                            .padding(vertical = 2.dp),
-                    )
-                    if (previewOpen) {
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = colors.surfaceContainer,
-                            border = BorderStroke(1.dp, colors.outlineVariant),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(
-                                text = AgentContext.DEFAULT_SYSTEM_PROMPT,
-                                style = MaterialTheme.typography.bodySmall.copy(
-                                    fontFamily = FontFamily.Monospace,
-                                ),
-                                color = colors.onSurfaceVariant,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(max = 120.dp)
-                                    .verticalScroll(rememberScrollState())
-                                    .padding(8.dp),
-                            )
-                        }
-                    }
-                }
-                OutlinedTextField(
-                    value = userPrompt,
-                    onValueChange = { userPrompt = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    label = { Text(text = stringResource(R.string.label_user_context)) },
-                    placeholder = { Text(text = stringResource(R.string.hint_user_context)) },
-                    minLines = 3,
-                    maxLines = 6,
-                    textStyle = MaterialTheme.typography.bodySmall,
-                )
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = { onSave(includeSystem, userPrompt) }) {
-                Text(text = stringResource(R.string.action_save))
-            }
+        footerLeading = {
+            Text(
+                text = stringResource(R.string.value_context_bytes, usedKb, maxKb),
+                style = MaterialTheme.typography.labelSmall,
+                color = if (composedBytes >= ProtocolFrames.MAX_CONTEXT_BYTES) {
+                    colors.error
+                } else {
+                    colors.onSurfaceVariant
+                },
+                maxLines = 1,
+            )
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(text = stringResource(R.string.action_cancel))
-            }
+            PockdDialogAction(
+                text = stringResource(R.string.action_cancel),
+                onClick = onDismiss,
+            )
         },
-    )
+        confirmButton = {
+            PockdDialogAction(
+                text = stringResource(R.string.action_save),
+                onClick = { onSave(includeSystem, userPrompt) },
+            )
+        },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            SwitchSettingRow(
+                title = stringResource(R.string.label_system_context),
+                subtitle = stringResource(R.string.subtitle_system_context),
+                checked = includeSystem,
+                enabled = true,
+                onCheckedChange = { includeSystem = it },
+            )
+            Text(
+                text = stringResource(R.string.subtitle_agent_context_files),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant,
+            )
+            if (includeSystem) {
+                Text(
+                    text = if (previewOpen) {
+                        stringResource(R.string.action_hide_app_prompt)
+                    } else {
+                        stringResource(R.string.action_show_app_prompt)
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.primary,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { previewOpen = !previewOpen }
+                        .padding(vertical = 2.dp),
+                )
+                if (previewOpen) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = colors.surfaceContainer,
+                        border = BorderStroke(1.dp, colors.outlineVariant),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = AgentContext.DEFAULT_SYSTEM_PROMPT,
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                            ),
+                            color = colors.onSurfaceVariant,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(8.dp),
+                        )
+                    }
+                }
+            }
+            OutlinedTextField(
+                value = userPrompt,
+                onValueChange = { userPrompt = it },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text(text = stringResource(R.string.label_user_context)) },
+                placeholder = { Text(text = stringResource(R.string.hint_user_context)) },
+                minLines = 3,
+                maxLines = 5,
+                textStyle = MaterialTheme.typography.bodySmall,
+            )
+        }
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun UsbDevicesDialog(
+    state: LinuxState,
+    onDismiss: () -> Unit,
+    onRefresh: () -> Unit,
+    onGrant: (UsbDeviceSummary) -> Unit,
+    onRevoke: (String) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val usb = state.usb
+    val containerRunning = state.status.isRunning
+    LaunchedEffect(usb.revision) {
+        if (!usb.listed && !usb.listing && state.paired && state.reachable && usb.supported) {
+            onRefresh()
+        }
+    }
+    PockdDialog(
+        title = stringResource(R.string.title_usb_devices),
+        onDismissRequest = onDismiss,
+        dismissButton = {
+            PockdDialogAction(
+                text = stringResource(R.string.action_close),
+                onClick = onDismiss,
+            )
+        },
+        confirmButton = {
+            PockdDialogAction(
+                text = stringResource(R.string.action_usb_refresh),
+                enabled = !usb.listing,
+                onClick = onRefresh,
+            )
+        },
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (!containerRunning) {
+                Text(
+                    text = stringResource(R.string.warning_usb_stopped),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.tertiary,
+                )
+            }
+            if (!usb.lastError.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = colors.errorContainer,
+                    contentColor = colors.onErrorContainer,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = usb.lastError,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(10.dp),
+                    )
+                }
+            }
+            if (usb.lockdown) {
+                Text(
+                    text = stringResource(R.string.warning_usb_lockdown),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.primary,
+                )
+            }
+            if (usb.devices.isEmpty()) {
+                Text(
+                    text = stringResource(R.string.empty_usb_none),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant,
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    items(usb.devices, key = { it.id }) { device ->
+                        val activeGrant = usb.grants.firstOrNull { it.id == device.id }
+                        UsbDeviceRow(
+                            device = device,
+                            grantNode = activeGrant?.node,
+                            policy = usb.policy,
+                            containerRunning = containerRunning,
+                            busy = state.busy || usb.listing,
+                            onGrant = { onGrant(device) },
+                            onRevoke = { onRevoke(device.id) },
+                        )
+                    }
+                }
+            }
+            if (usb.hidden > 0) {
+                Text(
+                    text = stringResource(R.string.usb_hidden_count, usb.hidden),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.onSurfaceVariant,
+                )
+                Text(
+                    text = stringResource(R.string.warning_usb_ineligible),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant,
+                )
+            }
+            if (usb.supported && !state.status.usbUevents) {
+                Text(
+                    text = stringResource(R.string.warning_usb_no_uevents),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.tertiary,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun UsbDeviceRow(
+    device: UsbDeviceSummary,
+    grantNode: String?,
+    policy: String,
+    containerRunning: Boolean,
+    busy: Boolean,
+    onGrant: () -> Unit,
+    onRevoke: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val kindLabel = if (device.supportsSerial) {
+        stringResource(R.string.usb_kind_serial)
+    } else {
+        stringResource(R.string.usb_kind_raw)
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Text(
+                text = formatUsbDeviceTitle(device),
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = formatUsbSubtitle(device),
+                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                color = colors.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (device.granted && !grantNode.isNullOrBlank()) {
+                Text(
+                    text = stringResource(R.string.usb_granted_node, grantNode),
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                    color = colors.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            } else {
+                Text(
+                    text = if (!device.supportsSerial && policy == UsbInventory.POLICY_SERIAL) {
+                        stringResource(R.string.usb_no_serial_driver)
+                    } else {
+                        kindLabel
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (device.granted) {
+            OutlinedButton(
+                onClick = onRevoke,
+                enabled = !busy,
+                shape = INNER_CONTROL_SHAPE,
+                border = BorderStroke(1.dp, colors.error.copy(alpha = 0.55f)),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = colors.errorContainer.copy(alpha = 0.35f),
+                    contentColor = colors.error,
+                ),
+                modifier = Modifier.height(COMPACT_ACTION_HEIGHT),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.action_usb_revoke),
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                )
+            }
+        } else {
+            OutlinedButton(
+                onClick = onGrant,
+                enabled = containerRunning && !busy && !UsbStateRules.refusedByLockdown(device, policy),
+                shape = INNER_CONTROL_SHAPE,
+                border = BorderStroke(1.dp, colors.outlineVariant),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = colors.surfaceContainerHigh,
+                    contentColor = colors.onSurface,
+                ),
+                modifier = Modifier.height(COMPACT_ACTION_HEIGHT),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.action_usb_grant),
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun ResizeRootfsDialog(
     state: LinuxState,
@@ -2244,112 +3821,136 @@ private fun ResizeRootfsDialog(
         mutableStateOf(options.firstOrNull()?.targetMb)
     }
 
-    AlertDialog(
+    PockdDialog(
+        title = stringResource(R.string.dialog_expand_rootfs),
         onDismissRequest = onDismiss,
-        containerColor = colors.surfaceContainerHigh,
-        title = { Text(text = stringResource(R.string.dialog_expand_rootfs)) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (running) {
-                    Text(
-                        text = stringResource(R.string.body_expand_stop_required),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.onSurfaceVariant,
-                    )
-                } else {
-                    Text(
-                        text = stringResource(
-                            R.string.body_expand_current,
-                            formatBytes(resizeBaseBytes),
-                            formatBytes(state.status.dataFreeBytes),
-                        ),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.onSurfaceVariant,
-                    )
-                    if (options.isEmpty()) {
-                        Text(
-                            text = stringResource(R.string.body_expand_no_space),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.error,
-                        )
-                    } else {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            options.forEach { option ->
-                                FilterChip(
-                                    selected = selectedTargetMb == option.targetMb,
-                                    onClick = { selectedTargetMb = option.targetMb },
-                                    label = {
-                                        Text(
-                                            text = stringResource(R.string.chip_expand_option, option.addGb),
-                                            maxLines = 1,
-                                        )
-                                    },
-                                    colors = FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = colors.primaryContainer,
-                                        selectedLabelColor = colors.onPrimaryContainer,
-                                    ),
-                                )
-                            }
-                        }
-                        selectedTargetMb?.let { target ->
-                            Text(
-                                text = stringResource(
-                                    R.string.body_expand_preview,
-                                    formatBytes(target * 1048576L),
-                                ),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = colors.primary,
-                            )
-                        }
-                    }
-                }
-            }
+        dismissButton = {
+            PockdDialogAction(
+                text = stringResource(R.string.action_cancel),
+                onClick = onDismiss,
+            )
         },
         confirmButton = {
             if (running) {
-                TextButton(
-                    onClick = onStopContainer,
+                PockdDialogAction(
+                    text = stringResource(R.string.action_stop_container),
                     enabled = !state.busy,
-                ) {
-                    Text(text = stringResource(R.string.action_stop_container), color = colors.error)
-                }
+                    color = colors.error,
+                    onClick = onStopContainer,
+                )
             } else {
-                TextButton(
-                    onClick = { selectedTargetMb?.let(onConfirmExpand) },
+                PockdDialogAction(
+                    text = stringResource(R.string.action_expand),
                     enabled = selectedTargetMb != null && !state.busy,
-                ) {
-                    Text(text = stringResource(R.string.action_expand))
+                    onClick = { selectedTargetMb?.let(onConfirmExpand) },
+                )
+            }
+        },
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (running) {
+                Text(
+                    text = stringResource(R.string.body_expand_stop_required),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant,
+                )
+            } else {
+                Text(
+                    text = stringResource(
+                        R.string.body_expand_current,
+                        formatBytes(resizeBaseBytes),
+                        formatBytes(state.status.dataFreeBytes),
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant,
+                )
+                if (options.isEmpty()) {
+                    Text(
+                        text = stringResource(R.string.body_expand_no_space),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.error,
+                    )
+                } else {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        options.forEach { option ->
+                            FilterChip(
+                                selected = selectedTargetMb == option.targetMb,
+                                onClick = { selectedTargetMb = option.targetMb },
+                                label = {
+                                    Text(
+                                        text = stringResource(R.string.chip_expand_option, option.addGb),
+                                        maxLines = 1,
+                                    )
+                                },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = colors.primaryContainer,
+                                    selectedLabelColor = colors.onPrimaryContainer,
+                                ),
+                            )
+                        }
+                    }
+                    selectedTargetMb?.let { target ->
+                        Text(
+                            text = stringResource(
+                                R.string.body_expand_preview,
+                                formatBytes(target * 1048576L),
+                            ),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.primary,
+                        )
+                    }
                 }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(text = stringResource(R.string.action_cancel))
-            }
-        },
-    )
+        }
+    }
 }
 
 private const val RESIZE_RESERVE_BYTES = 512L * 1024L * 1024L
-private val TOP_BAR_HEIGHT = 46.dp
-private val ICON_BUTTON_SIZE = 40.dp
-private val TOGGLE_CHIP_SIZE = 36.dp
-private val TAB_ADD_SIZE = 32.dp
-private val ICON_SIZE = 20.dp
-private val STEPPER_BUTTON_SIZE = 34.dp
+private val TOP_BAR_HEIGHT = 38.dp
+private val ICON_BUTTON_SIZE = 34.dp
+private val TOGGLE_CHIP_SIZE = 30.dp
+private val CHIP_HEIGHT = 30.dp
+private val TAB_ADD_SIZE = 30.dp
+private val ICON_SIZE = 18.dp
+private val TAB_PILL_HEIGHT = 30.dp
+private val TAB_DOT_SIZE = 6.dp
+private val TAB_CLOSE_SIZE = 18.dp
+private val TAB_CLOSE_TOUCH_SIZE = 30.dp
+private val TAB_PILL_GAP = 6.dp
+private val TAB_STRIP_FADE_WIDTH = 16.dp
+private val TAB_LABEL_MAX_WIDTH = 96.dp
+private const val TAB_PILL_IDLE_ALPHA = 0.55f
+private val TAB_SHAPE = RoundedCornerShape(10.dp)
+private val TAB_PILL_BASE = Color(0xFF111111)
+private val ACTIVE_WORKING_MINT = Color(0xFF68D6A5)
+private val ATTENTION_AMBER = Color(0xFFF59E0B)
+private const val TAB_PILL_TINT = 0.12f
+private const val TAB_PULSE_MS = 1400
+private const val TAB_PULSE_MIN_ALPHA = 0.42f
+private const val TAB_ACTIVITY_TICK_MS = 1000L
 private val ACTION_HEIGHT = 44.dp
-private val CONTEXT_DIALOG_MAX_HEIGHT = 260.dp
 private const val FEEDBACK_MS = 2600L
 private val CONTROLS_TOP_BAR_HEIGHT = 42.dp
-private val CONTROLS_ACTION_HEIGHT = 36.dp
-private val COMPACT_ACTION_HEIGHT = 32.dp
+internal val CONTROLS_ACTION_HEIGHT = 36.dp
+private val KIT_CARD_ACTION_HEIGHT = 34.dp
+internal val COMPACT_ACTION_HEIGHT = 32.dp
 private val CONTROLS_MAX_WIDTH = 560.dp
-private val CARD_SHAPE = RoundedCornerShape(16.dp)
-private val INNER_CONTROL_SHAPE = RoundedCornerShape(11.dp)
+internal val CARD_SHAPE = RoundedCornerShape(16.dp)
+internal val INNER_CONTROL_SHAPE = RoundedCornerShape(11.dp)
 private const val CONTROLS_ENTER_MS = 150
 private const val CONTROLS_EXIT_MS = 120
 private const val CONTROLS_REFRESH_DELAY_MS = 180L
 private const val CLIPBOARD_LABEL = "terminal"
+internal const val CONTROLS_TOP_BAR_HEIGHT_DP = 42
+internal const val CONTROLS_TABS_BLOCK_HEIGHT_DP = 44
+internal const val CONTAINER_CARD_HEIGHT_DP = 96
+internal const val STORAGE_CARD_HEIGHT_DP = 110
+internal const val KITS_CARD_HEIGHT_DP = 60
+internal const val HANDOFF_CARD_HEIGHT_DP = 104
+internal const val SUDO_CARD_HEIGHT_DP = 56
+internal const val USB_CARD_HEIGHT_DP = 60
+internal const val USB_CHIP_ROW_HEIGHT_DP = 32
+internal const val CONTAINER_TAB_PADDING_DP = 28

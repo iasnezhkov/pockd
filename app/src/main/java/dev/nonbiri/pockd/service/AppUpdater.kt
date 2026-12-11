@@ -13,9 +13,13 @@ import android.provider.Settings
 import androidx.core.content.FileProvider
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
+import java.net.UnknownHostException
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -31,6 +35,11 @@ data class PockdRelease(
     val daemonSigName: String? = null,
     val daemonSigUrl: String? = null,
     val sumsUrl: String?,
+    val title: String = tag,
+    val publishedAt: String = "",
+    val notes: String = "",
+    val apkSizeBytes: Long = -1L,
+    val daemonSizeBytes: Long = -1L,
 )
 
 data class VerifiedDaemonBundle(
@@ -38,23 +47,37 @@ data class VerifiedDaemonBundle(
     val sigBytes: ByteArray,
 )
 
+class UpdateCancelledException : Exception("Download cancelled")
+
 sealed class AppInstallOutcome {
     object Launched : AppInstallOutcome()
     object PermissionRequested : AppInstallOutcome()
     data class Failed(val reason: String) : AppInstallOutcome()
 }
 
+enum class UpdateAllStage {
+    NONE,
+    DAEMON,
+    APP,
+}
+
 data class UpdateState(
     val checking: Boolean = false,
     val downloading: Boolean = false,
     val updatingDaemon: Boolean = false,
+    val updateAllStage: UpdateAllStage = UpdateAllStage.NONE,
     val downloadBytes: Long = 0L,
     val downloadTotalBytes: Long = -1L,
     val includePrereleases: Boolean = false,
     val latestRelease: PockdRelease? = null,
+    val releases: List<PockdRelease> = emptyList(),
     val appUpdateAvailable: Boolean = false,
     val daemonUpdateAvailable: Boolean = false,
+    val cachedApkReady: Boolean = false,
+    val lastCheckedAtMs: Long = 0L,
+    val activeReleaseTag: String? = null,
     val message: String? = null,
+    val isError: Boolean = false,
 )
 
 object AppUpdater {
@@ -72,6 +95,20 @@ object AppUpdater {
     private const val MAX_DAEMON_SIG_BYTES = 2048
     private const val MAX_SUMS_BYTES = 256 * 1024
     private const val UPDATES_DIR = "updates"
+    private const val DAEMON_UPDATE_NAME = "pockd-daemon-update.bin"
+    internal const val PART_SUFFIX = ".part"
+    internal const val STARTUP_KEEP_WINDOW_MS = 60L * 60L * 1000L
+    private val cancelRequested = AtomicBoolean(false)
+
+    fun cancelDownload() {
+        cancelRequested.set(true)
+    }
+
+    fun resetCancellation() {
+        cancelRequested.set(false)
+    }
+
+    fun isCancellationRequested(): Boolean = cancelRequested.get()
 
     fun isAllowedReleaseUrl(rawUrl: String): Boolean {
         val parsed = runCatching { URL(rawUrl) }.getOrNull() ?: return false
@@ -174,12 +211,17 @@ object AppUpdater {
             if (tag.isEmpty()) {
                 continue
             }
+            val title = entry.optString("name", "").trim().ifEmpty { tag }
+            val publishedAt = entry.optString("published_at", "").trim()
+            val notes = entry.optString("body", "").trim()
             val htmlUrl = entry.optString("html_url", "").trim()
             val assets = entry.optJSONArray("assets") ?: JSONArray()
             var apkName: String? = null
             var apkUrl: String? = null
+            var apkSizeBytes = -1L
             var daemonName: String? = null
             var daemonUrl: String? = null
+            var daemonSizeBytes = -1L
             var daemonSigName: String? = null
             var daemonSigUrl: String? = null
             var sumsUrl: String? = null
@@ -187,6 +229,7 @@ object AppUpdater {
                 val asset = assets.optJSONObject(j) ?: continue
                 val name = asset.optString("name", "").trim()
                 val url = asset.optString("browser_download_url", "").trim()
+                val size = asset.optLong("size", -1L)
                 if (name.isEmpty() || !isAllowedReleaseUrl(url)) {
                     continue
                 }
@@ -195,6 +238,7 @@ object AppUpdater {
                     lower.endsWith(".apk") && apkUrl == null -> {
                         apkName = name
                         apkUrl = url
+                        apkSizeBytes = size
                     }
 
                     lower == "sha256sums" || lower == "sha256sums.txt" -> {
@@ -220,6 +264,7 @@ object AppUpdater {
                         !lower.endsWith(".sig") && !lower.endsWith(".asc") -> {
                         daemonName = name
                         daemonUrl = url
+                        daemonSizeBytes = size
                     }
                 }
             }
@@ -236,24 +281,63 @@ object AppUpdater {
                     daemonSigName = daemonSigName,
                     daemonSigUrl = daemonSigUrl,
                     sumsUrl = sumsUrl,
+                    title = title,
+                    publishedAt = publishedAt,
+                    notes = notes,
+                    apkSizeBytes = apkSizeBytes,
+                    daemonSizeBytes = daemonSizeBytes,
                 ),
             )
         }
         return out
     }
 
-    fun fetchLatestRelease(repo: String, includePrereleases: Boolean): PockdRelease? {
+    fun fetchReleases(repo: String, includePrereleases: Boolean): List<PockdRelease> {
         val url = "https://api.github.com/repos/$repo/releases?per_page=30"
         val body = httpGetText(url, maxBytes = 1024 * 1024, accept = "application/vnd.github+json")
         return parseGitHubReleases(body, includePrereleases)
-            .maxWithOrNull { a, b -> compareVersions(a.version, b.version) }
+            .sortedWith { a, b -> compareVersions(b.version, a.version) }
+    }
+
+    fun fetchLatestRelease(repo: String, includePrereleases: Boolean): PockdRelease? =
+        fetchReleases(repo, includePrereleases).firstOrNull()
+
+    fun hasCachedApk(context: Context, release: PockdRelease?): Boolean {
+        val apkName = release?.apkName ?: return false
+        val safeName = sanitizeApkFileName(apkName)
+        val file = File(File(context.cacheDir, UPDATES_DIR), safeName)
+        return file.isFile && file.length() > 0L
+    }
+
+    fun friendlyError(error: Throwable, fallback: String): String {
+        val raw = error.message.orEmpty()
+        return when {
+            error is UnknownHostException || raw.contains("Unable to resolve host", ignoreCase = true) ->
+                "No internet connection"
+
+            error is SocketTimeoutException || raw.contains("timed out", ignoreCase = true) ->
+                "Connection timed out"
+
+            raw.contains("HTTP 403", ignoreCase = true) || raw.contains("HTTP 429", ignoreCase = true) ->
+                "GitHub API rate limit reached; try again shortly"
+
+            raw.contains("HTTP 404", ignoreCase = true) ->
+                "Release asset not found on GitHub"
+
+            raw.isNotBlank() -> raw
+            else -> fallback
+        }
     }
 
     fun downloadVerifiedApk(
         context: Context,
         release: PockdRelease,
+        isCancelled: () -> Boolean = ::isCancellationRequested,
         onProgress: (Long, Long) -> Unit = { _, _ -> },
     ): File {
+        if (isCancelled()) {
+            throw UpdateCancelledException()
+        }
         val apkName = release.apkName ?: error("Release ${release.tag} has no APK asset")
         val apkUrl = release.apkUrl ?: error("Release ${release.tag} has no APK URL")
         val sumsUrl = release.sumsUrl ?: error("Release ${release.tag} has no SHA256SUMS asset")
@@ -271,13 +355,13 @@ object AppUpdater {
             return destFile
         }
         pruneUpdatesDir(updatesDir)
-        val tmpFile = File(updatesDir, "$safeName.part")
+        val tmpFile = File(updatesDir, "$safeName$PART_SUFFIX")
         if (tmpFile.exists()) {
             tmpFile.setWritable(true)
             tmpFile.delete()
         }
         val actualSha = try {
-            httpDownloadWithSha256(apkUrl, tmpFile, MAX_APK_BYTES, onProgress)
+            httpDownloadWithSha256(apkUrl, tmpFile, MAX_APK_BYTES, isCancelled, onProgress)
         } catch (error: Throwable) {
             tmpFile.delete()
             throw error
@@ -300,8 +384,12 @@ object AppUpdater {
     fun downloadVerifiedDaemonBundle(
         context: Context,
         release: PockdRelease,
+        isCancelled: () -> Boolean = ::isCancellationRequested,
         onProgress: (Long, Long) -> Unit = { _, _ -> },
     ): VerifiedDaemonBundle {
+        if (isCancelled()) {
+            throw UpdateCancelledException()
+        }
         val daemonName = release.daemonName ?: error("Release ${release.tag} has no daemon binary")
         val daemonUrl = release.daemonUrl ?: error("Release ${release.tag} has no daemon URL")
         val sigName = release.daemonSigName ?: error("Release ${release.tag} has no daemon signature")
@@ -321,19 +409,21 @@ object AppUpdater {
         }
 
         val updatesDir = File(context.cacheDir, UPDATES_DIR).apply { mkdirs() }
-        val destFile = File(updatesDir, "pockd-daemon-update.bin")
+        val destFile = File(updatesDir, DAEMON_UPDATE_NAME)
         if (cachedFileMatchesSha256(destFile, expectedDaemonSha, MAX_DAEMON_BYTES)) {
+            pruneUpdatesDir(updatesDir, keepName = DAEMON_UPDATE_NAME)
             val size = destFile.length()
             onProgress(size, size)
             return VerifiedDaemonBundle(destFile, sigBytes)
         }
-        val tmpFile = File(updatesDir, "pockd-daemon-update.bin.part")
+        pruneUpdatesDir(updatesDir)
+        val tmpFile = File(updatesDir, "$DAEMON_UPDATE_NAME$PART_SUFFIX")
         if (tmpFile.exists()) {
             tmpFile.setWritable(true)
             tmpFile.delete()
         }
         val actualDaemonSha = try {
-            httpDownloadWithSha256(daemonUrl, tmpFile, MAX_DAEMON_BYTES, onProgress)
+            httpDownloadWithSha256(daemonUrl, tmpFile, MAX_DAEMON_BYTES, isCancelled, onProgress)
         } catch (error: Throwable) {
             tmpFile.delete()
             throw error
@@ -386,14 +476,77 @@ object AppUpdater {
         return capped
     }
 
-    private fun pruneUpdatesDir(updatesDir: File, keepName: String? = null) {
+    internal fun pruneUpdatesDir(updatesDir: File, keepName: String? = null) {
         updatesDir.listFiles()?.forEach { child ->
             if (keepName != null && child.name == keepName) {
                 return@forEach
             }
             runCatching {
-                child.setWritable(true)
-                child.delete()
+                if (child.isDirectory) {
+                    child.deleteRecursively()
+                } else {
+                    child.setWritable(true)
+                    child.delete()
+                }
+            }
+        }
+    }
+
+    internal fun isStaleUpdateArtifact(
+        name: String,
+        lastModifiedMs: Long,
+        archiveVersionCode: Long?,
+        installedVersionCode: Long,
+        nowMs: Long,
+        maxAgeMs: Long = STARTUP_KEEP_WINDOW_MS,
+    ): Boolean {
+        if (name.endsWith(PART_SUFFIX)) {
+            return true
+        }
+        if (nowMs - lastModifiedMs > maxAgeMs || lastModifiedMs > nowMs + maxAgeMs) {
+            return true
+        }
+        if (archiveVersionCode == null) {
+            return false
+        }
+        return archiveVersionCode <= installedVersionCode
+    }
+
+    fun pruneUpdatesCacheOnStartup(context: Context) {
+        val updatesDir = File(context.cacheDir, UPDATES_DIR)
+        if (!updatesDir.isDirectory) {
+            return
+        }
+        val pm = context.packageManager
+        val installedVersionCode =
+            getPackageInfoCompat(pm, context.packageName)?.longVersionCode ?: Long.MAX_VALUE
+        val now = System.currentTimeMillis()
+        updatesDir.listFiles()?.forEach { child ->
+            val stale = if (child.isDirectory) {
+                true
+            } else {
+                isStaleUpdateArtifact(
+                    name = child.name,
+                    lastModifiedMs = child.lastModified(),
+                    archiveVersionCode = if (child.name.endsWith(".apk", ignoreCase = true)) {
+                        getArchiveInfoCompat(pm, child.path)?.longVersionCode
+                    } else {
+                        null
+                    },
+                    installedVersionCode = installedVersionCode,
+                    nowMs = now,
+                )
+            }
+            if (!stale) {
+                return@forEach
+            }
+            runCatching {
+                if (child.isDirectory) {
+                    child.deleteRecursively()
+                } else {
+                    child.setWritable(true)
+                    child.delete()
+                }
             }
         }
     }
@@ -542,37 +695,60 @@ object AppUpdater {
         rawUrl: String,
         target: File,
         maxBytes: Long,
+        isCancelled: () -> Boolean,
         onProgress: (Long, Long) -> Unit = { _, _ -> },
     ): String {
         val conn = openVerifiedConnection(rawUrl)
         return try {
             val contentLength = conn.contentLengthLong.takeIf { it in 1L..maxBytes } ?: -1L
             onProgress(0L, contentLength)
-            val digest = MessageDigest.getInstance("SHA-256")
-            val buf = ByteArray(16 * 1024)
-            var total = 0L
-            var lastReported = 0L
             conn.inputStream.use { input ->
-                FileOutputStream(target).use { output ->
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        total += n
-                        require(total <= maxBytes) { "Download exceeds size limit" }
-                        digest.update(buf, 0, n)
-                        output.write(buf, 0, n)
-                        if (total - lastReported >= PROGRESS_STEP_BYTES) {
-                            lastReported = total
-                            onProgress(total, contentLength)
-                        }
-                    }
-                }
+                streamToFileWithSha256(input, target, maxBytes, contentLength, isCancelled, onProgress)
             }
-            onProgress(total, if (contentLength > 0L) contentLength else total)
-            digest.digest().joinToString("") { "%02x".format(it) }
         } finally {
             conn.disconnect()
         }
+    }
+
+    internal fun streamToFileWithSha256(
+        input: InputStream,
+        target: File,
+        maxBytes: Long,
+        contentLength: Long,
+        isCancelled: () -> Boolean,
+        onProgress: (Long, Long) -> Unit = { _, _ -> },
+    ): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(16 * 1024)
+        var total = 0L
+        var lastReported = 0L
+        try {
+            FileOutputStream(target).use { output ->
+                while (true) {
+                    if (isCancelled()) {
+                        throw UpdateCancelledException()
+                    }
+                    val n = input.read(buf)
+                    if (n < 0) {
+                        break
+                    }
+                    total += n
+                    require(total <= maxBytes) { "Download exceeds size limit" }
+                    digest.update(buf, 0, n)
+                    output.write(buf, 0, n)
+                    if (total - lastReported >= PROGRESS_STEP_BYTES) {
+                        lastReported = total
+                        onProgress(total, contentLength)
+                    }
+                }
+            }
+        } catch (error: Throwable) {
+            runCatching { target.setWritable(true) }
+            runCatching { target.delete() }
+            throw error
+        }
+        onProgress(total, if (contentLength > 0L) contentLength else total)
+        return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
     private const val PROGRESS_STEP_BYTES = 64L * 1024L

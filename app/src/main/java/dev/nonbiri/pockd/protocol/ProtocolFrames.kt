@@ -56,6 +56,11 @@ data class DaemonStatus(
     val selfUpdateSupported: Boolean = false,
     val directIo: Boolean = false,
     val pidNs: Boolean = false,
+    val usbSupported: Boolean = false,
+    val usbPolicy: String = UsbInventory.POLICY_OFF,
+    val usbGrants: Int = 0,
+    val usbRevision: Long = 0L,
+    val usbUevents: Boolean = false,
 ) {
     val isRunning: Boolean get() = state == STATE_RUNNING || state == STATE_HOST_PTY
 
@@ -97,7 +102,85 @@ data class SelfUpdateResult(
     val restarting: Boolean,
 )
 
-data class SessionInfo(val name: String, val clients: Int, val cols: Int, val rows: Int)
+data class SessionInfo(
+    val name: String,
+    val clients: Int,
+    val cols: Int,
+    val rows: Int,
+    val activityEpochSeconds: Long = 0L,
+)
+
+data class UsbTtySummary(
+    val name: String,
+    val major: Int,
+    val minor: Int,
+    val driver: String,
+)
+
+data class UsbDeviceSummary(
+    val id: String,
+    val vendorId: String,
+    val productId: String,
+    val vendor: String,
+    val product: String,
+    val serial: String,
+    val deviceClass: String,
+    val bus: Int,
+    val device: Int,
+    val speed: String,
+    val driver: String,
+    val kinds: List<String>,
+    val ttys: List<UsbTtySummary>,
+    val fingerprint: String,
+    val granted: Boolean,
+) {
+    val supportsSerial: Boolean get() = ttys.isNotEmpty()
+    val supportsRaw: Boolean get() = kinds.contains(ProtocolFrames.USB_KIND_USBFS)
+}
+
+data class UsbGrantSummary(
+    val id: String,
+    val kind: String,
+    val node: String,
+    val vendorId: String,
+    val productId: String,
+    val sinceSeconds: Long,
+    val label: String,
+)
+
+data class UsbInventory(
+    val supported: Boolean = false,
+    val policy: String = POLICY_OFF,
+    val revision: Long = 0L,
+    val hidden: Int = 0,
+    val devices: List<UsbDeviceSummary> = emptyList(),
+    val grants: List<UsbGrantSummary> = emptyList(),
+) {
+    companion object {
+        const val POLICY_OFF: String = "off"
+        const val POLICY_SERIAL: String = "serial"
+        const val POLICY_FULL: String = "full"
+
+        val EMPTY: UsbInventory = UsbInventory()
+    }
+}
+
+data class UsbGrantResult(
+    val revision: Long,
+    val id: String,
+    val kind: String,
+    val node: String,
+    val path: String,
+    val label: String,
+)
+
+data class UsbRevokeResult(
+    val revision: Long,
+    val revoked: Int,
+    val holders: List<Int>,
+)
+
+data class HandoffWriteResult(val path: String, val bytes: Long)
 
 sealed class DaemonEvent {
     abstract val timestamp: Long
@@ -120,6 +203,7 @@ sealed class DaemonEvent {
         val allowText: Boolean,
         val timeoutSeconds: Int,
         val tag: String?,
+        val session: String = "",
         override val timestamp: Long,
     ) : DaemonEvent()
 
@@ -136,6 +220,22 @@ sealed class DaemonEvent {
     data class Ping(override val timestamp: Long) : DaemonEvent()
 
     data class FocusApp(override val timestamp: Long) : DaemonEvent()
+
+    data class Usb(
+        val action: String,
+        val id: String,
+        val kind: String,
+        val revision: Long,
+        override val timestamp: Long,
+    ) : DaemonEvent()
+
+    data class ShowQr(
+        val mode: String,
+        val payload: String,
+        val title: String,
+        val expiresSeconds: Int,
+        override val timestamp: Long,
+    ) : DaemonEvent()
 
     data class Unsupported(val name: String, override val timestamp: Long) : DaemonEvent()
 }
@@ -168,6 +268,21 @@ object ProtocolFrames {
     const val EVENT_STATE: String = "state"
     const val EVENT_PING: String = "ping"
     const val EVENT_FOCUS_APP: String = "focus_app"
+    const val EVENT_USB: String = "usb"
+    const val EVENT_SHOW_QR: String = "show_qr"
+
+    const val MAX_USB_GRANTS: Int = 8
+    const val USB_KIND_USBFS: String = "usbfs"
+    const val USB_KIND_TTY: String = "tty"
+    const val USB_ACTION_GRANTED: String = "granted"
+    const val USB_ACTION_REVOKED: String = "revoked"
+    const val USB_ACTION_UNPLUGGED: String = "unplugged"
+    const val USB_ACTION_ADDED: String = "added"
+    const val MAX_USB_ID_LENGTH: Int = 32
+    const val USB_FINGERPRINT_LENGTH: Int = 32
+    const val MAX_USB_DEVICES: Int = 128
+    const val MAX_USB_TTY_PER_DEVICE: Int = 8
+    const val MAX_USB_TEXT_LENGTH: Int = 64
 
     const val MAX_TITLE_BYTES: Int = 120
     const val MAX_BODY_BYTES: Int = 500
@@ -180,9 +295,18 @@ object ProtocolFrames {
     const val MAX_RESIZE_MB: Long = 131072L
     const val MAX_UPDATE_BINARY_BYTES: Long = 16L * 1024L * 1024L
     const val MAX_UPDATE_SIG_BYTES: Int = 2048
+    const val MIN_SHOW_QR_PAYLOAD: Int = 16
+    const val MAX_SHOW_QR_PAYLOAD: Int = 2800
+    const val MAX_SHOW_QR_POINTER: Int = 512
+    const val MIN_SHOW_QR_EXPIRES: Int = 1
+    const val MAX_SHOW_QR_EXPIRES: Int = 300
+    const val MAX_SHOW_QR_EXPIRES_DEFAULT: Int = 60
 
     private const val CONTEXT_MARKER_BEGIN = "<!-- pockd-context:start -->"
     private const val CONTEXT_MARKER_END = "<!-- pockd-context:end -->"
+    private const val CONTEXT_MARKER_OPT_OUT = "<!-- pockd-context:off -->"
+    private const val BASE45_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ \u0024%*+-./:"
+    private const val POINTER_UNSAFE = "\"<>\\^`{|}"
     private val NONCE_RANDOM = SecureRandom()
     private val SESSION_EXTRA = charArrayOf('.', '_', '-')
     private val TAG_EXTRA = charArrayOf('.', '_', '-', ':')
@@ -306,7 +430,9 @@ object ProtocolFrames {
         if (content.toByteArray(Charsets.UTF_8).size > MAX_CONTEXT_BYTES) {
             return false
         }
-        if (content.contains(CONTEXT_MARKER_BEGIN) || content.contains(CONTEXT_MARKER_END)) {
+        if (content.contains(CONTEXT_MARKER_BEGIN) || content.contains(CONTEXT_MARKER_END) ||
+            content.contains(CONTEXT_MARKER_OPT_OUT)
+        ) {
             return false
         }
         return content.none { isForbiddenControlOrBidi(it, allowNewline = true, allowTabCr = true) }
@@ -411,6 +537,303 @@ object ProtocolFrames {
         return "SYNC_CONTEXT $payload\n"
     }
 
+    fun probeKitsLine(): String = "PROBE_KITS\n"
+
+    fun isValidQrPayload(payload: String): Boolean {
+        if (payload.length < MIN_SHOW_QR_PAYLOAD || payload.length > MAX_SHOW_QR_PAYLOAD) {
+            return false
+        }
+        if (payload.startsWith(HandoffCodec.QR_PREFIX)) {
+            return payload.drop(HandoffCodec.QR_PREFIX.length).all { it in BASE45_ALPHABET }
+        }
+        if (payload.startsWith(HandoffCodec.TEXT_PREFIX)) {
+            return payload.drop(HandoffCodec.TEXT_PREFIX.length).all { symbol ->
+                symbol in '0'..'9' || symbol in 'a'..'z' || symbol in 'A'..'Z' ||
+                    symbol == '-' || symbol == '_'
+            }
+        }
+        if (payload.startsWith(HandoffPointerCodec.PREFIX)) {
+            return payload.length <= MAX_SHOW_QR_POINTER &&
+                payload.all { it.code in 0x21..0x7E && it !in POINTER_UNSAFE }
+        }
+        return false
+    }
+
+    fun handoffWriteLine(id: String, kind: HandoffKind, bytes: Int): String =
+        HandoffLaunch.writeLine(id, kind, bytes)
+
+    fun parseHandoffWriteResult(reply: String): HandoffWriteResult {
+        val json = jsonFromOkReply(reply)
+        val path = json.optString("path", "")
+        if (path.isEmpty()) {
+            throw ProtocolException("the daemon reported no handoff path")
+        }
+        return HandoffWriteResult(path = path, bytes = json.optLong("bytes", 0L))
+    }
+
+    fun isValidUsbId(id: String): Boolean {
+        if (id.isEmpty() || id.length > MAX_USB_ID_LENGTH) {
+            return false
+        }
+        val groups = id.split('-')
+        if (groups.size != 2) {
+            return false
+        }
+        if (!isUsbNumberGroup(groups[0])) {
+            return false
+        }
+        val ports = groups[1].split('.')
+        if (ports.size > 6) {
+            return false
+        }
+        return ports.all { isUsbNumberGroup(it) }
+    }
+
+    fun isValidUsbFingerprint(value: String): Boolean =
+        value.length == USB_FINGERPRINT_LENGTH &&
+            value.all { it in '0'..'9' || it in 'a'..'f' }
+
+    fun isValidUsbNode(name: String): Boolean {
+        val digits = when {
+            name.startsWith("ttyACM") -> name.removePrefix("ttyACM")
+            name.startsWith("ttyUSB") -> name.removePrefix("ttyUSB")
+            else -> return false
+        }
+        if (digits.isEmpty() || digits.length > 3) {
+            return false
+        }
+        return digits.all { it in '0'..'9' }
+    }
+
+    fun isValidUsbKind(kind: String): Boolean = kind == USB_KIND_USBFS || kind == USB_KIND_TTY
+
+    fun isValidUsbHexQuad(value: String): Boolean =
+        value.length == 4 && value.all { it in '0'..'9' || it in 'a'..'f' }
+
+    fun usbListLine(): String = "USB_LIST\n"
+
+    fun usbGrantLine(id: String, fingerprint: String, kind: String, node: String?): String {
+        if (!isValidUsbId(id)) {
+            throw ProtocolException("invalid usb device id")
+        }
+        if (!isValidUsbFingerprint(fingerprint)) {
+            throw ProtocolException("invalid usb fingerprint")
+        }
+        if (!isValidUsbKind(kind)) {
+            throw ProtocolException("invalid usb kind")
+        }
+        val payload = StringBuilder()
+            .append("{\"id\":\"").append(id)
+            .append("\",\"fingerprint\":\"").append(fingerprint)
+            .append("\",\"kind\":\"").append(kind)
+            .append('"')
+        if (kind == USB_KIND_TTY) {
+            if (node == null || !isValidUsbNode(node)) {
+                throw ProtocolException("invalid usb node")
+            }
+            payload.append(",\"node\":\"").append(node).append('"')
+        } else if (node != null) {
+            throw ProtocolException("a raw usb grant carries no node")
+        }
+        payload.append('}')
+        return "USB_GRANT $payload\n"
+    }
+
+    fun usbRevokeLine(id: String?): String {
+        if (id == null) {
+            return "USB_REVOKE {\"all\":true}\n"
+        }
+        if (!isValidUsbId(id)) {
+            throw ProtocolException("invalid usb device id")
+        }
+        return "USB_REVOKE {\"id\":\"$id\"}\n"
+    }
+
+    fun sanitizeUsbText(raw: String): String {
+        val out = StringBuilder()
+        var pendingSpace = false
+        for (symbol in raw) {
+            val code = symbol.code
+            if (code < 0x20 || code > 0x7E || code == 0x20) {
+                pendingSpace = out.isNotEmpty()
+                continue
+            }
+            if (pendingSpace) {
+                if (out.length + 1 >= MAX_USB_TEXT_LENGTH) {
+                    break
+                }
+                out.append(' ')
+                pendingSpace = false
+            }
+            if (out.length >= MAX_USB_TEXT_LENGTH) {
+                break
+            }
+            out.append(symbol)
+        }
+        return out.toString()
+    }
+
+    fun parseUsbInventory(reply: String): UsbInventory {
+        val json = jsonFromOkReply(reply)
+        val devices = mutableListOf<UsbDeviceSummary>()
+        val deviceArray = json.optJSONArray("devices")
+        if (deviceArray != null) {
+            for (index in 0 until deviceArray.length()) {
+                if (devices.size >= MAX_USB_DEVICES) {
+                    break
+                }
+                val entry = deviceArray.optJSONObject(index) ?: continue
+                parseUsbDevice(entry)?.let { devices.add(it) }
+            }
+        }
+        val grants = mutableListOf<UsbGrantSummary>()
+        val grantArray = json.optJSONArray("grants")
+        if (grantArray != null) {
+            for (index in 0 until grantArray.length()) {
+                if (grants.size >= MAX_USB_GRANTS) {
+                    break
+                }
+                val entry = grantArray.optJSONObject(index) ?: continue
+                val id = entry.optString("id", "")
+                val kind = entry.optString("kind", "")
+                if (!isValidUsbId(id) || !isValidUsbKind(kind)) {
+                    continue
+                }
+                grants.add(
+                    UsbGrantSummary(
+                        id = id,
+                        kind = kind,
+                        node = sanitizeUsbText(entry.optString("node", "")),
+                        vendorId = entry.optString("vid", ""),
+                        productId = entry.optString("pid", ""),
+                        sinceSeconds = entry.optLong("since_sec", 0L).coerceAtLeast(0L),
+                        label = sanitizeUsbText(entry.optString("label", "")),
+                    ),
+                )
+            }
+        }
+        return UsbInventory(
+            supported = json.optBoolean("supported", false),
+            policy = normalizeUsbPolicy(json.optString("policy", UsbInventory.POLICY_OFF)),
+            revision = json.optLong("revision", 0L).coerceAtLeast(0L),
+            hidden = json.optInt("hidden", 0).coerceAtLeast(0),
+            devices = devices,
+            grants = grants,
+        )
+    }
+
+    fun parseUsbGrant(reply: String): UsbGrantResult {
+        val json = jsonFromOkReply(reply)
+        val granted = json.optJSONObject("granted")
+            ?: throw ProtocolException("usb grant reply carries no device")
+        val id = granted.optString("id", "")
+        if (!isValidUsbId(id)) {
+            throw ProtocolException("usb grant reply carries an invalid id")
+        }
+        val kind = granted.optString("kind", "")
+        if (!isValidUsbKind(kind)) {
+            throw ProtocolException("usb grant reply carries an invalid kind")
+        }
+        return UsbGrantResult(
+            revision = json.optLong("revision", 0L).coerceAtLeast(0L),
+            id = id,
+            kind = kind,
+            node = sanitizeUsbText(granted.optString("node", "")),
+            path = sanitizeUsbText(granted.optString("path", "")),
+            label = sanitizeUsbText(granted.optString("label", "")),
+        )
+    }
+
+    fun parseUsbRevoke(reply: String): UsbRevokeResult {
+        val json = jsonFromOkReply(reply)
+        val holders = mutableListOf<Int>()
+        val array = json.optJSONArray("holders")
+        if (array != null) {
+            for (index in 0 until array.length()) {
+                val pid = array.optInt(index, 0)
+                if (pid > 0) {
+                    holders.add(pid)
+                }
+            }
+        }
+        return UsbRevokeResult(
+            revision = json.optLong("revision", 0L).coerceAtLeast(0L),
+            revoked = json.optInt("revoked", 0).coerceAtLeast(0),
+            holders = holders,
+        )
+    }
+
+    private fun normalizeUsbPolicy(raw: String): String = when (raw) {
+        UsbInventory.POLICY_SERIAL -> UsbInventory.POLICY_SERIAL
+        UsbInventory.POLICY_FULL -> UsbInventory.POLICY_FULL
+        else -> UsbInventory.POLICY_OFF
+    }
+
+    private fun isUsbNumberGroup(group: String): Boolean =
+        group.isNotEmpty() && group.length <= 3 && group.all { it in '0'..'9' }
+
+    private fun parseUsbDevice(entry: JSONObject): UsbDeviceSummary? {
+        val id = entry.optString("id", "")
+        val fingerprint = entry.optString("fingerprint", "")
+        val vendorId = entry.optString("vid", "")
+        val productId = entry.optString("pid", "")
+        if (!isValidUsbId(id) || !isValidUsbFingerprint(fingerprint)) {
+            return null
+        }
+        if (!isValidUsbHexQuad(vendorId) || !isValidUsbHexQuad(productId)) {
+            return null
+        }
+        val kinds = mutableListOf<String>()
+        val kindArray = entry.optJSONArray("kinds")
+        if (kindArray != null) {
+            for (index in 0 until kindArray.length()) {
+                val kind = kindArray.optString(index, "")
+                if (isValidUsbKind(kind) && !kinds.contains(kind)) {
+                    kinds.add(kind)
+                }
+            }
+        }
+        val ttys = mutableListOf<UsbTtySummary>()
+        val ttyArray = entry.optJSONArray("tty")
+        if (ttyArray != null) {
+            for (index in 0 until ttyArray.length()) {
+                if (ttys.size >= MAX_USB_TTY_PER_DEVICE) {
+                    break
+                }
+                val tty = ttyArray.optJSONObject(index) ?: continue
+                val name = tty.optString("name", "")
+                if (!isValidUsbNode(name)) {
+                    continue
+                }
+                ttys.add(
+                    UsbTtySummary(
+                        name = name,
+                        major = tty.optInt("major", 0),
+                        minor = tty.optInt("minor", 0),
+                        driver = sanitizeUsbText(tty.optString("driver", "")),
+                    ),
+                )
+            }
+        }
+        return UsbDeviceSummary(
+            id = id,
+            vendorId = vendorId,
+            productId = productId,
+            vendor = sanitizeUsbText(entry.optString("vendor", "")),
+            product = sanitizeUsbText(entry.optString("product", "")),
+            serial = sanitizeUsbText(entry.optString("serial", "")),
+            deviceClass = entry.optString("class", ""),
+            bus = entry.optInt("bus", 0).coerceIn(0, 255),
+            device = entry.optInt("dev", 0).coerceIn(0, 999),
+            speed = sanitizeUsbText(entry.optString("speed", "")),
+            driver = sanitizeUsbText(entry.optString("driver", "")),
+            kinds = kinds,
+            ttys = ttys,
+            fingerprint = fingerprint,
+            granted = entry.optBoolean("granted", false),
+        )
+    }
+
     fun bridgeOpenUrl(url: String): String {
         if (!UrlPolicy.isAllowed(url)) {
             throw ProtocolException("url scheme must be http or https")
@@ -479,6 +902,11 @@ object ProtocolFrames {
             selfUpdateSupported = json.optBoolean("self_update_supported", false),
             directIo = json.optBoolean("direct_io", false),
             pidNs = json.optBoolean("pid_ns", false),
+            usbSupported = json.optBoolean("usb_supported", false),
+            usbPolicy = normalizeUsbPolicy(json.optString("usb_policy", UsbInventory.POLICY_OFF)),
+            usbGrants = json.optInt("usb_grants", 0).coerceIn(0, MAX_USB_GRANTS),
+            usbRevision = json.optLong("usb_revision", 0L).coerceAtLeast(0L),
+            usbUevents = json.optBoolean("usb_uevents", false),
         )
     }
 
@@ -551,6 +979,7 @@ object ProtocolFrames {
                     clients = entry.optInt("clients", 0),
                     cols = entry.optInt("cols", 0),
                     rows = entry.optInt("rows", 0),
+                    activityEpochSeconds = entry.optLong("activity", 0L).coerceAtLeast(0L),
                 ),
             )
         }
@@ -611,6 +1040,9 @@ object ProtocolFrames {
                     allowText = json.optBoolean("allow_text", true),
                     timeoutSeconds = json.optInt("timeout_sec", 300).coerceIn(1, 3600),
                     tag = json.optString("tag", "").takeIf { it.isNotEmpty() && isValidTag(it) },
+                    session = json.optString("session", "")
+                        .takeIf { isValidSessionName(it) }
+                        .orEmpty(),
                     timestamp = timestamp,
                 )
             }
@@ -637,6 +1069,50 @@ object ProtocolFrames {
             EVENT_PING -> DaemonEvent.Ping(timestamp)
 
             EVENT_FOCUS_APP -> DaemonEvent.FocusApp(timestamp)
+
+            EVENT_SHOW_QR -> {
+                val mode = json.optString("mode", "")
+                if (mode != HandoffKind.BRIEF.wire && mode != HandoffKind.BUNDLE.wire) {
+                    throw ProtocolException("show_qr carries an unknown mode")
+                }
+                val payload = json.optString("payload", "")
+                if (!isValidQrPayload(payload)) {
+                    throw ProtocolException("show_qr carries a rejected payload")
+                }
+                val title = json.optString("title", "")
+                if (!isValidTitle(title) && title.isNotEmpty()) {
+                    throw ProtocolException("show_qr carries an invalid title")
+                }
+                DaemonEvent.ShowQr(
+                    mode = mode,
+                    payload = payload,
+                    title = title,
+                    expiresSeconds = json.optInt("expires_sec", MAX_SHOW_QR_EXPIRES_DEFAULT)
+                        .coerceIn(MIN_SHOW_QR_EXPIRES, MAX_SHOW_QR_EXPIRES),
+                    timestamp = timestamp,
+                )
+            }
+
+            EVENT_USB -> {
+                val action = json.optString("action", "")
+                val known = action == USB_ACTION_GRANTED || action == USB_ACTION_REVOKED ||
+                    action == USB_ACTION_UNPLUGGED || action == USB_ACTION_ADDED
+                if (!known) {
+                    DaemonEvent.Unsupported("$EVENT_USB:$action", timestamp)
+                } else {
+                    val id = json.optString("id", "")
+                    if (!isValidUsbId(id)) {
+                        throw ProtocolException("usb event carries an invalid id")
+                    }
+                    DaemonEvent.Usb(
+                        action = action,
+                        id = id,
+                        kind = json.optString("kind", ""),
+                        revision = json.optLong("revision", 0L).coerceAtLeast(0L),
+                        timestamp = timestamp,
+                    )
+                }
+            }
 
             else -> DaemonEvent.Unsupported(name, timestamp)
         }

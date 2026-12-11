@@ -84,7 +84,7 @@ class Sha256 {
   }
 
  private:
-  static std::uint32_t rotateRight(std::uint32_t value, unsigned int count) {
+  [[nodiscard]] static std::uint32_t rotateRight(std::uint32_t value, unsigned int count) {
     return (value >> count) | (value << (32u - count));
   }
 
@@ -158,7 +158,7 @@ class Sha256 {
   std::uint64_t totalBits_ = 0;
 };
 
-inline std::string toHexLower(const unsigned char* data, std::size_t length) {
+[[nodiscard]] inline std::string toHexLower(const unsigned char* data, std::size_t length) {
   static const char kDigits[] = "0123456789abcdef";
   std::string out;
   out.reserve(length * 2);
@@ -175,7 +175,7 @@ inline void sha256Raw(std::string_view data, unsigned char out[kSha256DigestSize
   hash.finish(out);
 }
 
-inline std::string sha256Hex(std::string_view data) {
+[[nodiscard]] inline std::string sha256Hex(std::string_view data) {
   unsigned char digest[kSha256DigestSize] = {0};
   sha256Raw(data, digest);
   return toHexLower(digest, sizeof(digest));
@@ -208,7 +208,7 @@ inline void hmacSha256Raw(std::string_view key, std::string_view message,
   outer.finish(out);
 }
 
-inline std::string hmacSha256Hex(std::string_view key, std::string_view message) {
+[[nodiscard]] inline std::string hmacSha256Hex(std::string_view key, std::string_view message) {
   unsigned char digest[kSha256DigestSize] = {0};
   hmacSha256Raw(key, message, digest);
   return toHexLower(digest, sizeof(digest));
@@ -223,18 +223,18 @@ class TokenAuth {
     std::string warning;
   };
 
-  static bool isHexDigit(char c) {
+  [[nodiscard]] static bool isHexDigit(char c) {
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
   }
 
-  static char toLowerHex(char c) {
+  [[nodiscard]] static char toLowerHex(char c) {
     if (c >= 'A' && c <= 'F') {
       return static_cast<char>(c - 'A' + 'a');
     }
     return c;
   }
 
-  static bool isValidHexToken(std::string_view token) {
+  [[nodiscard]] static bool isValidHexToken(std::string_view token) {
     if (token.size() != kTokenHexLength) {
       return false;
     }
@@ -246,7 +246,7 @@ class TokenAuth {
     return true;
   }
 
-  static std::string normalize(std::string_view raw) {
+  [[nodiscard]] static std::string normalize(std::string_view raw) {
     std::size_t begin = 0;
     std::size_t end = raw.size();
     const auto isTrim = [](char c) {
@@ -266,7 +266,7 @@ class TokenAuth {
     return normalized;
   }
 
-  static bool constantTimeEquals(std::string_view lhs, std::string_view rhs) {
+  [[nodiscard]] static bool constantTimeEquals(std::string_view lhs, std::string_view rhs) {
     const std::size_t longest = lhs.size() > rhs.size() ? lhs.size() : rhs.size();
     const std::size_t lengthDelta = lhs.size() ^ rhs.size();
     unsigned int foldedLength = 0u;
@@ -283,9 +283,10 @@ class TokenAuth {
     return collapsed == 0u;
   }
 
-  static bool verifyHmacProof(std::string_view token, std::string_view label,
-                              std::string_view clientNonce, std::string_view serverNonce,
-                              std::string_view presentedProof) {
+  [[nodiscard]] static bool verifyHmacProof(std::string_view token, std::string_view label,
+                                            std::string_view clientNonce,
+                                            std::string_view serverNonce,
+                                            std::string_view presentedProof) {
     const std::string normalized = normalize(presentedProof);
     const std::string expected = buildProof(token, label, clientNonce, serverNonce);
     const bool wellFormed = isValidHexToken(normalized);
@@ -293,8 +294,9 @@ class TokenAuth {
     return wellFormed && equal;
   }
 
-  static std::string buildProof(std::string_view token, std::string_view label,
-                                std::string_view clientNonce, std::string_view serverNonce) {
+  [[nodiscard]] static std::string buildProof(std::string_view token, std::string_view label,
+                                              std::string_view clientNonce,
+                                              std::string_view serverNonce) {
     std::string message;
     message.reserve(label.size() + clientNonce.size() + serverNonce.size() + 1);
     message.append(label);
@@ -304,7 +306,8 @@ class TokenAuth {
     return hmacSha256Hex(token, message);
   }
 
-  static bool verify(std::string_view expectedToken, std::string_view presentedToken) {
+  [[nodiscard]] static bool verify(std::string_view expectedToken,
+                                   std::string_view presentedToken) {
     if (expectedToken.size() != kTokenHexLength) {
       return false;
     }
@@ -314,7 +317,7 @@ class TokenAuth {
     return wellFormed && equal;
   }
 
-  static LoadResult loadFromFile(const std::string& path, bool requireStrictMode) {
+  [[nodiscard]] static LoadResult loadFromFile(const std::string& path, bool requireStrictMode) {
     LoadResult result;
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) {
@@ -382,7 +385,7 @@ class TokenAuth {
   }
 
  private:
-  static std::string octalString(unsigned int value) {
+  [[nodiscard]] static std::string octalString(unsigned int value) {
     char buffer[8] = {0};
     buffer[0] = '0';
     buffer[1] = static_cast<char>('0' + ((value >> 6) & 0x7u));

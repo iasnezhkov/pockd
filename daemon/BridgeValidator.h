@@ -13,14 +13,16 @@
 #include <utility>
 #include <vector>
 
+#include "HandoffValidator.h"
+
 namespace pockd {
 
 inline constexpr std::size_t kJsonMaxDepth = 32;
 inline constexpr std::size_t kJsonMaxLength = 65536;
 inline constexpr std::size_t kJsonMaxObjectMembers = 64;
 
-inline bool decodeUtf8Scalar(std::string_view text, std::size_t offset, std::uint32_t& codepoint,
-                             std::size_t& width) {
+[[nodiscard]] inline bool decodeUtf8Scalar(std::string_view text, std::size_t offset,
+                                           std::uint32_t& codepoint, std::size_t& width) {
   if (offset >= text.size()) {
     return false;
   }
@@ -66,7 +68,7 @@ inline bool decodeUtf8Scalar(std::string_view text, std::size_t offset, std::uin
   return true;
 }
 
-inline bool isDisallowedTextCodepoint(std::uint32_t codepoint) {
+[[nodiscard]] inline bool isDisallowedTextCodepoint(std::uint32_t codepoint) {
   if (codepoint >= 0x80u && codepoint <= 0x9Fu) {
     return true;
   }
@@ -92,21 +94,23 @@ class JsonValue {
 
   JsonValue() = default;
 
-  Type type() const { return type_; }
-  bool isNull() const { return type_ == Type::kNull; }
-  bool isBool() const { return type_ == Type::kBool; }
-  bool isNumber() const { return type_ == Type::kNumber; }
-  bool isString() const { return type_ == Type::kString; }
-  bool isArray() const { return type_ == Type::kArray; }
-  bool isObject() const { return type_ == Type::kObject; }
+  [[nodiscard]] Type type() const { return type_; }
+  [[nodiscard]] bool isNull() const { return type_ == Type::kNull; }
+  [[nodiscard]] bool isBool() const { return type_ == Type::kBool; }
+  [[nodiscard]] bool isNumber() const { return type_ == Type::kNumber; }
+  [[nodiscard]] bool isString() const { return type_ == Type::kString; }
+  [[nodiscard]] bool isArray() const { return type_ == Type::kArray; }
+  [[nodiscard]] bool isObject() const { return type_ == Type::kObject; }
 
-  bool boolValue() const { return bool_; }
-  double numberValue() const { return number_; }
-  const std::string& stringValue() const { return string_; }
-  const std::vector<JsonValue>& arrayValue() const { return array_; }
-  const std::vector<std::pair<std::string, JsonValue>>& objectValue() const { return object_; }
+  [[nodiscard]] bool boolValue() const { return bool_; }
+  [[nodiscard]] double numberValue() const { return number_; }
+  [[nodiscard]] const std::string& stringValue() const { return string_; }
+  [[nodiscard]] const std::vector<JsonValue>& arrayValue() const { return array_; }
+  [[nodiscard]] const std::vector<std::pair<std::string, JsonValue>>& objectValue() const {
+    return object_;
+  }
 
-  const JsonValue* find(std::string_view key) const {
+  [[nodiscard]] const JsonValue* find(std::string_view key) const {
     if (type_ != Type::kObject) {
       return nullptr;
     }
@@ -118,39 +122,39 @@ class JsonValue {
     return nullptr;
   }
 
-  bool hasKey(std::string_view key) const { return find(key) != nullptr; }
+  [[nodiscard]] bool hasKey(std::string_view key) const { return find(key) != nullptr; }
 
-  static JsonValue makeNull() { return JsonValue(); }
+  [[nodiscard]] static JsonValue makeNull() { return JsonValue(); }
 
-  static JsonValue makeBool(bool value) {
+  [[nodiscard]] static JsonValue makeBool(bool value) {
     JsonValue json;
     json.type_ = Type::kBool;
     json.bool_ = value;
     return json;
   }
 
-  static JsonValue makeNumber(double value) {
+  [[nodiscard]] static JsonValue makeNumber(double value) {
     JsonValue json;
     json.type_ = Type::kNumber;
     json.number_ = value;
     return json;
   }
 
-  static JsonValue makeString(std::string value) {
+  [[nodiscard]] static JsonValue makeString(std::string value) {
     JsonValue json;
     json.type_ = Type::kString;
     json.string_ = std::move(value);
     return json;
   }
 
-  static JsonValue makeArray(std::vector<JsonValue> value) {
+  [[nodiscard]] static JsonValue makeArray(std::vector<JsonValue> value) {
     JsonValue json;
     json.type_ = Type::kArray;
     json.array_ = std::move(value);
     return json;
   }
 
-  static JsonValue makeObject(std::vector<std::pair<std::string, JsonValue>> value) {
+  [[nodiscard]] static JsonValue makeObject(std::vector<std::pair<std::string, JsonValue>> value) {
     JsonValue json;
     json.type_ = Type::kObject;
     json.object_ = std::move(value);
@@ -166,7 +170,7 @@ class JsonValue {
   std::vector<std::pair<std::string, JsonValue>> object_;
 };
 
-inline std::string jsonEscape(std::string_view text) {
+[[nodiscard]] inline std::string jsonEscape(std::string_view text) {
   static const char kHexDigits[] = "0123456789abcdef";
   std::string out;
   out.reserve(text.size() + 8);
@@ -208,7 +212,7 @@ inline std::string jsonEscape(std::string_view text) {
   return out;
 }
 
-inline std::string jsonQuote(std::string_view text) {
+[[nodiscard]] inline std::string jsonQuote(std::string_view text) {
   std::string out;
   out.reserve(text.size() + 2);
   out.push_back('"');
@@ -217,13 +221,13 @@ inline std::string jsonQuote(std::string_view text) {
   return out;
 }
 
-inline std::string jsonNumber(std::int64_t value) { return std::to_string(value); }
+[[nodiscard]] inline std::string jsonNumber(std::int64_t value) { return std::to_string(value); }
 
-inline std::string jsonBool(bool value) { return value ? "true" : "false"; }
+[[nodiscard]] inline std::string jsonBool(bool value) { return value ? "true" : "false"; }
 
 class JsonParser {
  public:
-  static bool parse(std::string_view text, JsonValue& out, std::string& error) {
+  [[nodiscard]] static bool parse(std::string_view text, JsonValue& out, std::string& error) {
     if (text.size() > kJsonMaxLength) {
       error = "json document too large";
       return false;
@@ -258,14 +262,14 @@ class JsonParser {
     }
   }
 
-  bool fail(const char* message) {
+  [[nodiscard]] bool fail(const char* message) {
     if (error_.empty()) {
       error_ = message;
     }
     return false;
   }
 
-  bool parseValue(JsonValue& out, std::size_t depth) {
+  [[nodiscard]] bool parseValue(JsonValue& out, std::size_t depth) {
     if (depth > kJsonMaxDepth) {
       return fail("json nesting too deep");
     }
@@ -311,7 +315,7 @@ class JsonParser {
     return parseNumber(out);
   }
 
-  bool expectLiteral(std::string_view literal) {
+  [[nodiscard]] bool expectLiteral(std::string_view literal) {
     if (text_.substr(index_, literal.size()) != literal) {
       return fail("invalid json literal");
     }
@@ -319,7 +323,7 @@ class JsonParser {
     return true;
   }
 
-  bool parseObject(JsonValue& out, std::size_t depth) {
+  [[nodiscard]] bool parseObject(JsonValue& out, std::size_t depth) {
     ++index_;
     std::vector<std::pair<std::string, JsonValue>> entries;
     skipWhitespace();
@@ -374,7 +378,7 @@ class JsonParser {
     return true;
   }
 
-  bool parseArray(JsonValue& out, std::size_t depth) {
+  [[nodiscard]] bool parseArray(JsonValue& out, std::size_t depth) {
     ++index_;
     std::vector<JsonValue> items;
     skipWhitespace();
@@ -408,7 +412,7 @@ class JsonParser {
     return true;
   }
 
-  bool parseHex4(std::uint32_t& out) {
+  [[nodiscard]] bool parseHex4(std::uint32_t& out) {
     if (index_ + 4 > text_.size()) {
       return fail("truncated json unicode escape");
     }
@@ -450,7 +454,7 @@ class JsonParser {
     }
   }
 
-  bool parseString(std::string& out) {
+  [[nodiscard]] bool parseString(std::string& out) {
     ++index_;
     std::string value;
     while (true) {
@@ -532,7 +536,7 @@ class JsonParser {
     return true;
   }
 
-  bool parseNumber(JsonValue& out) {
+  [[nodiscard]] bool parseNumber(JsonValue& out) {
     const std::size_t begin = index_;
     if (index_ < text_.size() && text_[index_] == '-') {
       ++index_;
@@ -588,7 +592,10 @@ enum class BridgeCommand {
   kKeepAwake,
   kAsk,
   kFocusApp,
+  kShowQr,
 };
+
+inline constexpr int kDefaultShowQrExpiresSeconds = 60;
 
 enum class KeepAwakeAction {
   kOn,
@@ -606,8 +613,13 @@ struct BridgeRequest {
   bool allowText = true;
   int timeoutSeconds = 300;
   KeepAwakeAction keepAwakeAction = KeepAwakeAction::kStatus;
+  std::string qrPayload;
+  std::string qrMode;
+  int qrExpiresSeconds = kDefaultShowQrExpiresSeconds;
+  std::string session;
   bool hasUrl = false;
   bool hasTag = false;
+  bool hasSession = false;
 };
 
 class BridgeValidator {
@@ -622,11 +634,13 @@ class BridgeValidator {
   static constexpr std::size_t kMaxContextLength = 20000;
   static constexpr const char* kContextStartMarker = "<!-- pockd-context:start -->";
   static constexpr const char* kContextEndMarker = "<!-- pockd-context:end -->";
+  static constexpr const char* kContextOptOutMarker = "<!-- pockd-context:off -->";
+  static constexpr std::size_t kMaxKitProbeLength = 16384;
   static constexpr int kMinAskTimeoutSeconds = 1;
   static constexpr int kMaxAskTimeoutSeconds = 3600;
   static constexpr int kDefaultAskTimeoutSeconds = 300;
 
-  static bool isForbiddenUrlByte(unsigned char byte) {
+  [[nodiscard]] static bool isForbiddenUrlByte(unsigned char byte) {
     if (byte <= 0x20u || byte >= 0x7Fu) {
       return true;
     }
@@ -646,7 +660,7 @@ class BridgeValidator {
     }
   }
 
-  static bool validateUrl(std::string_view url, std::string& error) {
+  [[nodiscard]] static bool validateUrl(std::string_view url, std::string& error) {
     if (url.empty()) {
       error = "url is empty";
       return false;
@@ -695,7 +709,7 @@ class BridgeValidator {
     return true;
   }
 
-  static bool isValidUrlPort(std::string_view port) {
+  [[nodiscard]] static bool isValidUrlPort(std::string_view port) {
     if (port.empty() || port.size() > 5) {
       return false;
     }
@@ -709,7 +723,7 @@ class BridgeValidator {
     return value >= 1u && value <= 65535u;
   }
 
-  static bool isValidRegisteredName(std::string_view host) {
+  [[nodiscard]] static bool isValidRegisteredName(std::string_view host) {
     if (host.empty() || host.size() > 253) {
       return false;
     }
@@ -731,7 +745,7 @@ class BridgeValidator {
     return true;
   }
 
-  static bool hasNonEmptyHost(std::string_view authority) {
+  [[nodiscard]] static bool hasNonEmptyHost(std::string_view authority) {
     if (authority.front() == '[') {
       const std::size_t closing = authority.find(']');
       if (closing == std::string_view::npos || closing < 2) {
@@ -762,7 +776,7 @@ class BridgeValidator {
            isValidUrlPort(authority.substr(colon + 1));
   }
 
-  static bool validateTag(std::string_view tag, std::string& error) {
+  [[nodiscard]] static bool validateTag(std::string_view tag, std::string& error) {
     if (tag.empty()) {
       error = "tag is empty";
       return false;
@@ -782,8 +796,9 @@ class BridgeValidator {
     return true;
   }
 
-  static bool validateScalars(std::string_view text, const char* field, bool allowLineFeed,
-                              bool allowCarriageReturn, bool allowTab, std::string& error) {
+  [[nodiscard]] static bool validateScalars(std::string_view text, const char* field,
+                                            bool allowLineFeed, bool allowCarriageReturn,
+                                            bool allowTab, std::string& error) {
     std::size_t offset = 0;
     while (offset < text.size()) {
       std::uint32_t codepoint = 0;
@@ -809,8 +824,9 @@ class BridgeValidator {
     return true;
   }
 
-  static bool validateText(std::string_view text, std::size_t maxLength, const char* field,
-                           bool allowNewlines, std::string& error) {
+  [[nodiscard]] static bool validateText(std::string_view text, std::size_t maxLength,
+                                         const char* field, bool allowNewlines,
+                                         std::string& error) {
     if (text.size() > maxLength) {
       error = std::string(field) + " exceeds " + std::to_string(maxLength) + " characters";
       return false;
@@ -818,7 +834,8 @@ class BridgeValidator {
     return validateScalars(text, field, allowNewlines, false, false, error);
   }
 
-  static bool parseRequest(std::string_view json, BridgeRequest& out, std::string& error) {
+  [[nodiscard]] static bool parseRequest(std::string_view json, BridgeRequest& out,
+                                         std::string& error) {
     JsonValue document;
     if (!JsonParser::parse(json, document, error)) {
       return false;
@@ -848,12 +865,15 @@ class BridgeValidator {
     if (verb == "focus_app") {
       return parseFocusApp(document, out, error);
     }
-    error = "unsupported cmd, expected open_url, notify, keep_awake, ask or focus_app";
+    if (verb == "show_qr") {
+      return parseShowQr(document, out, error);
+    }
+    error = "unsupported cmd, expected open_url, notify, keep_awake, ask, focus_app or show_qr";
     return false;
   }
 
-  static bool parseBridgeReply(std::string_view json, std::string& id, std::string& reply,
-                               std::string& error) {
+  [[nodiscard]] static bool parseBridgeReply(std::string_view json, std::string& id,
+                                             std::string& reply, std::string& error) {
     JsonValue document;
     if (!JsonParser::parse(json, document, error)) {
       return false;
@@ -890,7 +910,7 @@ class BridgeValidator {
     return true;
   }
 
-  static bool validateContextText(std::string_view text, std::string& error) {
+  [[nodiscard]] static bool validateContextText(std::string_view text, std::string& error) {
     if (text.size() > kMaxContextLength) {
       error = "context exceeds " + std::to_string(kMaxContextLength) + " bytes";
       return false;
@@ -898,7 +918,8 @@ class BridgeValidator {
     return validateScalars(text, "context", true, true, true, error);
   }
 
-  static bool parseSyncContext(std::string_view json, std::string& content, std::string& error) {
+  [[nodiscard]] static bool parseSyncContext(std::string_view json, std::string& content,
+                                             std::string& error) {
     JsonValue document;
     if (!JsonParser::parse(json, document, error)) {
       return false;
@@ -919,7 +940,8 @@ class BridgeValidator {
       return false;
     }
     if (field->stringValue().find(kContextStartMarker) != std::string::npos ||
-        field->stringValue().find(kContextEndMarker) != std::string::npos) {
+        field->stringValue().find(kContextEndMarker) != std::string::npos ||
+        field->stringValue().find(kContextOptOutMarker) != std::string::npos) {
       error = "context must not contain a pockd-context marker";
       return false;
     }
@@ -940,14 +962,59 @@ class BridgeValidator {
     return true;
   }
 
-  static std::string serializeFailure(std::string_view message) {
+  [[nodiscard]] static bool parseKitProbeReply(std::string_view raw, std::string& payload,
+                                               std::string& error) {
+    std::size_t begin = 0;
+    std::size_t end = raw.size();
+    while (begin < end && (raw[begin] == ' ' || raw[begin] == '\t' || raw[begin] == '\n' ||
+                           raw[begin] == '\r')) {
+      ++begin;
+    }
+    while (end > begin && (raw[end - 1] == ' ' || raw[end - 1] == '\t' || raw[end - 1] == '\n' ||
+                           raw[end - 1] == '\r')) {
+      --end;
+    }
+    const std::string_view trimmed = raw.substr(begin, end - begin);
+    if (trimmed.empty()) {
+      error = "kit probe produced no output";
+      return false;
+    }
+    if (trimmed.size() > kMaxKitProbeLength) {
+      error = "kit probe output exceeds " + std::to_string(kMaxKitProbeLength) + " bytes";
+      return false;
+    }
+    for (const char raw_byte : trimmed) {
+      const auto byte = static_cast<unsigned char>(raw_byte);
+      if (byte < 0x20u || byte == 0x7Fu) {
+        error = "kit probe output must be a single json line";
+        return false;
+      }
+    }
+    JsonValue document;
+    if (!JsonParser::parse(trimmed, document, error)) {
+      return false;
+    }
+    if (!document.isObject()) {
+      error = "kit probe output must be a json object";
+      return false;
+    }
+    const JsonValue* schema = document.find("schema");
+    if (schema == nullptr || !schema->isNumber()) {
+      error = "kit probe output has no schema field";
+      return false;
+    }
+    payload.assign(trimmed);
+    return true;
+  }
+
+  [[nodiscard]] static std::string serializeFailure(std::string_view message) {
     std::string out = "{\"ok\":false,\"error\":";
     out.append(jsonQuote(message));
     out.push_back('}');
     return out;
   }
 
-  static std::string serializeSuccess(
+  [[nodiscard]] static std::string serializeSuccess(
       const std::vector<std::pair<std::string, std::string>>& rawFields) {
     std::string out = "{\"ok\":true";
     for (const auto& field : rawFields) {
@@ -960,7 +1027,7 @@ class BridgeValidator {
     return out;
   }
 
-  static std::string commandName(BridgeCommand command) {
+  [[nodiscard]] static std::string commandName(BridgeCommand command) {
     switch (command) {
       case BridgeCommand::kOpenUrl:
         return "open_url";
@@ -972,11 +1039,13 @@ class BridgeValidator {
         return "ask";
       case BridgeCommand::kFocusApp:
         return "focus_app";
+      case BridgeCommand::kShowQr:
+        return "show_qr";
     }
     return "unknown";
   }
 
-  static std::string keepAwakeActionName(KeepAwakeAction action) {
+  [[nodiscard]] static std::string keepAwakeActionName(KeepAwakeAction action) {
     switch (action) {
       case KeepAwakeAction::kOn:
         return "on";
@@ -988,7 +1057,7 @@ class BridgeValidator {
     return "status";
   }
 
-  static bool parseKeepAwakeAction(std::string_view text, KeepAwakeAction& out) {
+  [[nodiscard]] static bool parseKeepAwakeAction(std::string_view text, KeepAwakeAction& out) {
     if (text == "on") {
       out = KeepAwakeAction::kOn;
       return true;
@@ -1005,7 +1074,7 @@ class BridgeValidator {
   }
 
  private:
-  static bool hasPrefixIgnoreCase(std::string_view text, std::string_view prefix) {
+  [[nodiscard]] static bool hasPrefixIgnoreCase(std::string_view text, std::string_view prefix) {
     if (text.size() < prefix.size()) {
       return false;
     }
@@ -1021,8 +1090,9 @@ class BridgeValidator {
     return true;
   }
 
-  static bool rejectUnknownKeys(const JsonValue& document,
-                                const std::vector<std::string_view>& allowed, std::string& error) {
+  [[nodiscard]] static bool rejectUnknownKeys(const JsonValue& document,
+                                              const std::vector<std::string_view>& allowed,
+                                              std::string& error) {
     for (const auto& entry : document.objectValue()) {
       bool found = false;
       for (const auto& key : allowed) {
@@ -1039,7 +1109,8 @@ class BridgeValidator {
     return true;
   }
 
-  static bool parseOpenUrl(const JsonValue& document, BridgeRequest& out, std::string& error) {
+  [[nodiscard]] static bool parseOpenUrl(const JsonValue& document, BridgeRequest& out,
+                                         std::string& error) {
     if (!rejectUnknownKeys(document, {"cmd", "url"}, error)) {
       return false;
     }
@@ -1058,7 +1129,8 @@ class BridgeValidator {
     return true;
   }
 
-  static bool parseNotify(const JsonValue& document, BridgeRequest& out, std::string& error) {
+  [[nodiscard]] static bool parseNotify(const JsonValue& document, BridgeRequest& out,
+                                        std::string& error) {
     if (!rejectUnknownKeys(document, {"cmd", "title", "body", "url", "tag"}, error)) {
       return false;
     }
@@ -1120,7 +1192,8 @@ class BridgeValidator {
     return true;
   }
 
-  static bool parseKeepAwake(const JsonValue& document, BridgeRequest& out, std::string& error) {
+  [[nodiscard]] static bool parseKeepAwake(const JsonValue& document, BridgeRequest& out,
+                                           std::string& error) {
     if (!rejectUnknownKeys(document, {"cmd", "action"}, error)) {
       return false;
     }
@@ -1140,10 +1213,12 @@ class BridgeValidator {
     return true;
   }
 
-  static bool parseAsk(const JsonValue& document, BridgeRequest& out, std::string& error) {
-    if (!rejectUnknownKeys(document,
-                           {"cmd", "title", "body", "choices", "allow_text", "timeout_sec", "tag"},
-                           error)) {
+  [[nodiscard]] static bool parseAsk(const JsonValue& document, BridgeRequest& out,
+                                     std::string& error) {
+    if (!rejectUnknownKeys(
+            document,
+            {"cmd", "title", "body", "choices", "allow_text", "timeout_sec", "tag", "session"},
+            error)) {
       return false;
     }
     const JsonValue* title = document.find("title");
@@ -1244,16 +1319,91 @@ class BridgeValidator {
       request.hasTag = true;
     }
 
+    const JsonValue* session = document.find("session");
+    if (session != nullptr && !session->isNull()) {
+      if (!session->isString()) {
+        error = "field session must be a string";
+        return false;
+      }
+      if (!session->stringValue().empty()) {
+        if (!isValidSessionName(session->stringValue())) {
+          error = "field session must be a valid session name";
+          return false;
+        }
+        request.session = session->stringValue();
+        request.hasSession = true;
+      }
+    }
+
     out = std::move(request);
     return true;
   }
 
-  static bool parseFocusApp(const JsonValue& document, BridgeRequest& out, std::string& error) {
+  [[nodiscard]] static bool parseFocusApp(const JsonValue& document, BridgeRequest& out,
+                                          std::string& error) {
     if (!rejectUnknownKeys(document, {"cmd"}, error)) {
       return false;
     }
     out = BridgeRequest();
     out.command = BridgeCommand::kFocusApp;
+    return true;
+  }
+
+  [[nodiscard]] static bool parseShowQr(const JsonValue& document, BridgeRequest& out,
+                                        std::string& error) {
+    if (!rejectUnknownKeys(document, {"cmd", "mode", "payload", "title", "expires_sec"}, error)) {
+      return false;
+    }
+    const JsonValue* mode = document.find("mode");
+    if (mode == nullptr || !mode->isString()) {
+      error = "missing string field mode";
+      return false;
+    }
+    if (!HandoffValidator::isValidMode(mode->stringValue())) {
+      error = "field mode must be brief or bundle";
+      return false;
+    }
+    const JsonValue* payload = document.find("payload");
+    if (payload == nullptr || !payload->isString()) {
+      error = "missing string field payload";
+      return false;
+    }
+    if (!HandoffValidator::validateShowQrPayload(payload->stringValue(), error)) {
+      return false;
+    }
+    BridgeRequest request;
+    request.command = BridgeCommand::kShowQr;
+    request.qrMode = mode->stringValue();
+    request.qrPayload = payload->stringValue();
+    const JsonValue* title = document.find("title");
+    if (title != nullptr && !title->isNull()) {
+      if (!title->isString()) {
+        error = "field title must be a string";
+        return false;
+      }
+      if (!validateText(title->stringValue(), kMaxTitleLength, "title", false, error)) {
+        return false;
+      }
+      request.title = title->stringValue();
+    }
+    const JsonValue* expires = document.find("expires_sec");
+    if (expires != nullptr && !expires->isNull()) {
+      if (!expires->isNumber()) {
+        error = "field expires_sec must be a number";
+        return false;
+      }
+      const double raw = expires->numberValue();
+      const int value = static_cast<int>(raw);
+      if (static_cast<double>(value) != raw || value < HandoffValidator::kMinExpiresSeconds ||
+          value > HandoffValidator::kMaxExpiresSeconds) {
+        error = "field expires_sec must be an integer between " +
+                std::to_string(HandoffValidator::kMinExpiresSeconds) + " and " +
+                std::to_string(HandoffValidator::kMaxExpiresSeconds);
+        return false;
+      }
+      request.qrExpiresSeconds = value;
+    }
+    out = std::move(request);
     return true;
   }
 };

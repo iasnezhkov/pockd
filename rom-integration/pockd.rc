@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 pockd Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-service pockd /system_ext/bin/pockd --unix /dev/socket/pockd --no-tcp --token-file /data/misc/pockd/pockd.token --state-dir /data/misc/pockd/state --rootfs-image /data/misc/pockd/rootfs.img --shared-host /data/media/0/Linux --shared-guest /home/pockd/shared --distro debian
+service pockd /system_ext/bin/pockd --unix /dev/socket/pockd --no-tcp --token-file /data/misc/pockd/pockd.token --state-dir /data/misc/pockd/state --rootfs-image /data/misc/pockd/rootfs.img --shared-host /data/media/0/Linux --shared-guest /home/pockd/shared --distro debian --log-file /data/misc/pockd/pockd.log --log-max-bytes 1048576
     class late_start
     user root
     group system inet media_rw
@@ -14,7 +14,7 @@ service pockd /system_ext/bin/pockd --unix /dev/socket/pockd --no-tcp --token-fi
 
 on post-fs-data
     mkdir /data/misc/pockd 0770 root system
-    mkdir /data/misc/pockd/state 0770 root system
+    mkdir /data/misc/pockd/state 0700 root root
 
 on property:persist.pockd.enabled=1
     start pockd

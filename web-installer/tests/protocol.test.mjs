@@ -21,6 +21,8 @@ import {
   buildCheckRootfsUnmountedCommand,
   buildCleanupStagedPathCommand,
   buildControlHandshakePayload,
+  assertLogMaxBytes,
+  buildCheckLogFileCommand,
   buildDaemonStartCommand,
   buildInstallApkCommand,
   buildMoveToRootStageCommand,
@@ -170,7 +172,7 @@ test('command builders match install.sh paths, flags, receiver, and never invoke
   });
   assert.equal(
     startCmd,
-    'nohup setsid /data/local/tmp/pockd --tcp 47351 --token-file /data/local/tmp/pockd.token --state-dir /data/local/tmp/pockd-state --shared-host /data/media/0/Linux --shared-guest /home/pockd/shared --distro debian --rootfs-image /data/misc/pockd/rootfs.img --auto-start >/data/local/tmp/pockd.log 2>&1 </dev/null &',
+    'nohup setsid /data/local/tmp/pockd --tcp 47351 --token-file /data/local/tmp/pockd.token --state-dir /data/local/tmp/pockd-state --shared-host /data/media/0/Linux --shared-guest /home/pockd/shared --distro debian --rootfs-image /data/misc/pockd/rootfs.img --auto-start >>/data/local/tmp/pockd.log 2>&1 </dev/null &',
   );
 
   const noSetsidCmd = buildDaemonStartCommand({
@@ -181,6 +183,33 @@ test('command builders match install.sh paths, flags, receiver, and never invoke
   });
   assert.ok(noSetsidCmd.startsWith('nohup /data/local/tmp/pockd --tcp 47400 '));
   assert.ok(noSetsidCmd.includes('--distro alpine --host-pty --host-shell /system/bin/sh'));
+
+  const logFileCmd = buildDaemonStartCommand({
+    distro: 'debian',
+    port: DEFAULT_PORT,
+    rootfsArgs: launchImg.args,
+    hasSetsid: true,
+    hasLogFile: true,
+  });
+  assert.ok(logFileCmd.includes('--log-file /data/local/tmp/pockd.log --log-max-bytes 1048576 >>/data/local/tmp/pockd.log 2>&1'));
+  assert.equal(logFileCmd.includes('>/dev/null 2>&1'), false);
+  assert.ok(logFileCmd.endsWith('>>/data/local/tmp/pockd.log 2>&1 </dev/null &'));
+  assert.ok(startCmd.includes('>>/data/local/tmp/pockd.log 2>&1'));
+  assert.equal(startCmd.includes('--log-file'), false);
+  assert.equal(assertLogMaxBytes('65536'), 65536);
+  assert.equal(assertLogMaxBytes(16777216), 16777216);
+  assert.throws(
+    () => buildDaemonStartCommand({
+      distro: 'debian',
+      port: DEFAULT_PORT,
+      rootfsArgs: launchImg.args,
+      hasLogFile: true,
+      logMaxBytes: 1024,
+    }),
+    /INVALID_LOG_MAX_BYTES|must be an integer/,
+  );
+  assert.throws(() => assertLogMaxBytes('99999999999'), /must be an integer/);
+  assert.equal(buildCheckLogFileCommand().includes('--log-file'), true);
 
   const pairCmd = buildPairBroadcastCommand(SAMPLE_TOKEN);
   assert.equal(

@@ -2,17 +2,21 @@
 # SPDX-FileCopyrightText: 2026 pockd Contributors
 # SPDX-License-Identifier: Apache-2.0
 
+import ast
 import importlib.machinery
 import importlib.util
 import inspect
+import io
 import json
 import os
 import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
+import types
 import unittest
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -27,10 +31,16 @@ XDG_OPEN = os.path.join(BIN_DIR, "xdg-open")
 NOTIFY_ANDROID = os.path.join(BIN_DIR, "notify-android")
 ASK_ANDROID = os.path.join(BIN_DIR, "ask-android")
 KEEP_AWAKE = os.path.join(BIN_DIR, "keep-awake")
+POCKD_KIT = os.path.join(BIN_DIR, "pockd-kit")
+EMBED_KIT_HELPER = os.path.join(DAEMON_DIR, "tools", "embed-kit-helper.py")
+EMBED_HANDOFF_HELPER = os.path.join(DAEMON_DIR, "tools", "embed-handoff-helper.py")
+EMBED_BRIDGE_HELPERS = os.path.join(DAEMON_DIR, "tools", "embed-bridge-helpers.py")
 BUILD_ROOTFS = os.path.join(ROOTFS_DIR, "build-rootfs.py")
 INSTALL_SCRIPT = os.path.join(CONTAINER_DIR, "install.sh")
+INSTALL_HANDOFF_SCRIPT = os.path.join(CONTAINER_DIR, "install-handoff.sh")
+BUILD_HANDOFF_PYZ = os.path.join(CONTAINER_DIR, "tools", "build-handoff-pyz.py")
 
-TOKEN = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+TOKEN = ("00112233445566778899aabbccddeeff" * 2)
 
 sys.path.insert(0, BIN_DIR)
 import pockd_bridge as bridge
@@ -41,6 +51,23 @@ def build_rootfs_module():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def kit_module():
+    loader = importlib.machinery.SourceFileLoader("pockd_kit_helper", POCKD_KIT)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def read_text(path):
+    with open(path, "r", encoding="utf-8") as handle:
+        return handle.read()
+
+
+KIT_ID_PATTERN = r"^[a-z][a-z0-9-]{1,18}$"
+KIT_CATALOG_IDS = ["agy", "claude-code", "codex", "core-dev-stack", "zai-glm"]
 
 FRAME_DATA = 0x01
 FRAME_RESIZE = 0x02
@@ -58,8 +85,6 @@ REQUIRED_PACKAGES = [
     "tmux",
     "git",
     "python3",
-    "nodejs",
-    "npm",
     "curl",
     "ca-certificates",
     "openssh-client",
@@ -67,6 +92,7 @@ REQUIRED_PACKAGES = [
     "jq",
     "nano",
     "sudo",
+    "xz-utils",
 ]
 
 _fixture = None
@@ -612,6 +638,23 @@ class AskAndroidTests(BridgeTestCase):
                 proc.kill()
                 proc.wait(timeout=5)
 
+    def test_the_ask_event_carries_the_calling_tmux_session(self):
+        environment = self.fixture.cli_environment()
+        environment["POCKD_SESSION"] = "work"
+        result = subprocess.run(
+            [ASK_ANDROID, "Quick check", "--timeout", "1"],
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(result.returncode, EXIT_TIMEOUT, result.stderr)
+        ask_event = self.subscriber.read_event(timeout=5)
+        self.assertEqual(ask_event["event"], "ask")
+        self.assertEqual(ask_event["session"], "work")
+        self.subscriber.read_event(timeout=5)
+
     def test_timeout_returns_exit_5_and_closes_ask(self):
         result = self.fixture.run_cli(ASK_ANDROID, ["Quick check", "--timeout", "1"], timeout=10)
         self.assertEqual(result.returncode, EXIT_TIMEOUT, result.stderr)
@@ -801,6 +844,49 @@ class ControlProtocolTests(unittest.TestCase):
         self.assertEqual(client.command("ATTACH good 0 24"), "ERR invalid cols")
 
 
+class SessionEnvironmentTests(unittest.TestCase):
+    def read_session(self, value):
+        saved = os.environ.get("POCKD_SESSION")
+        if value is None:
+            os.environ.pop("POCKD_SESSION", None)
+        else:
+            os.environ["POCKD_SESSION"] = value
+        try:
+            return bridge.current_session()
+        finally:
+            if saved is None:
+                os.environ.pop("POCKD_SESSION", None)
+            else:
+                os.environ["POCKD_SESSION"] = saved
+
+    def test_a_valid_session_is_forwarded(self):
+        for value in ("work", "main", "kit-core-dev-stack", "agent_1.work", "a"):
+            with self.subTest(value=value):
+                self.assertEqual(value, self.read_session(value))
+
+    def test_an_unsafe_session_is_dropped(self):
+        for value in (
+            None,
+            "",
+            "bad name",
+            "-lead",
+            ".dot",
+            "semi;colon",
+            "quote'",
+            "new\nline",
+            "s" * 33,
+            "unicode\u00e9",
+            "slash/path",
+            "$(id)",
+        ):
+            with self.subTest(value=value):
+                self.assertEqual("", self.read_session(value))
+
+    def test_the_session_limit_matches_the_daemon(self):
+        self.assertEqual(32, bridge.MAX_SESSION_NAME_LENGTH)
+        self.assertEqual("s" * 32, self.read_session("s" * 32))
+
+
 class UrlValidationTests(unittest.TestCase):
     def test_accepted_shapes(self):
         for url in [
@@ -906,7 +992,13 @@ class RootfsPlanTests(unittest.TestCase):
                 "/usr/local/bin/notify-android",
                 "/usr/local/bin/ask-android",
                 "/usr/local/bin/keep-awake",
+                "/usr/local/bin/pockd-kit",
+                "/usr/local/bin/pockd-handoff",
                 "/usr/local/bin/pockd_bridge.py",
+                "/usr/local/bin/pockd_handoff.py",
+                "/usr/local/bin/pockd_qr.py",
+                "/usr/local/bin/pockd_secrets.py",
+                "/usr/local/bin/pockd_aesgcm.py",
                 "/etc/tmux.conf",
             ],
         )
@@ -929,6 +1021,9 @@ class RootfsPlanTests(unittest.TestCase):
         self.assertIn("buildx", build["argv"])
         self.assertIn("linux/arm64", build["argv"])
         self.assertIn("FROM debian:trixie-slim", plan["dockerfile"])
+        self.assertIn("node-v22.24.0-linux-arm64.tar.xz", plan["dockerfile"])
+        self.assertIn("2c80687029b236cb3db838be270e061391b6cee0bf32ac9aa303a3f15c405152", plan["dockerfile"])
+        self.assertIn("node -v | grep -Eq '^v22\\.'", plan["dockerfile"])
         self.assertIn("useradd --uid 6500", plan["dockerfile"])
         self.assertIn("mke2fs", plan["mkimage_script"])
         self.assertIn("e2fsck -fn", plan["mkimage_script"])
@@ -1392,6 +1487,1215 @@ run_root "awk '{print \\$1}' '/data/local/tmp/pockd-state/stage-a'"
             result.stdout.strip(),
             "shell su -c 'awk '\\''{print $1}'\\'' '\\''/data/local/tmp/pockd-state/stage-a'\\'''",
         )
+
+
+
+class InstallHandoffScriptTests(unittest.TestCase):
+    def run_installer(self, *arguments, env=None, input_text=None):
+        bash_bin = "/bin/bash" if os.path.isfile("/bin/bash") else "bash"
+        return subprocess.run(
+            [bash_bin, INSTALL_HANDOFF_SCRIPT] + list(arguments),
+            env=env,
+            input=input_text,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+
+    def test_help_and_pipe_smoke(self):
+        result = self.run_installer("--help")
+        self.assertEqual(result.returncode, EXIT_OK, result.stderr)
+        for token in ("--tag", "--dir", "--no-skill", "--dry-run", "install-handoff.sh"):
+            self.assertIn(token, result.stdout)
+        bash_bin = "/bin/bash" if os.path.isfile("/bin/bash") else "bash"
+        piped = subprocess.run(
+            [bash_bin, "-s", "--", "--help"],
+            input=read_text(INSTALL_HANDOFF_SCRIPT),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        self.assertEqual(piped.returncode, EXIT_OK, piped.stderr)
+        self.assertIn("install-handoff.sh", piped.stdout)
+
+    def test_dry_run_plan_and_argument_validation(self):
+        result = self.run_installer("--dry-run", "--tag", "v0.3.0", "--no-skill")
+        self.assertEqual(result.returncode, EXIT_OK, result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertIn("releases/download/v0.3.0/pockd-handoff.pyz", result.stdout)
+        self.assertIn("releases/download/v0.3.0/SHA256SUMS", result.stdout)
+        self.assertIn("skipped (--no-skill)", result.stdout)
+        self.assertIn('pockd-handoff pair --label "$(hostname -s)" --open', result.stdout)
+        for bad in (
+            ["--tag", "../evil"],
+            ["--repo", "badrepo"],
+            ["--unknown-flag"],
+            ["--dir", ""],
+        ):
+            with self.subTest(bad=bad):
+                res = self.run_installer("--dry-run", *bad)
+                self.assertEqual(res.returncode, EXIT_USAGE, res.stdout)
+
+    def test_mock_install_verifies_sha256_updates_rc_and_fails_closed_on_mismatch(self):
+        import hashlib
+        import stat
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pyz_src = os.path.join(tmp, "pockd-handoff.pyz")
+            built = subprocess.run(
+                [sys.executable, BUILD_HANDOFF_PYZ, "--output", pyz_src],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            self.assertEqual(built.returncode, EXIT_OK, built.stderr)
+            with open(pyz_src, "rb") as fh:
+                digest = hashlib.sha256(fh.read()).hexdigest()
+
+            sums_good = os.path.join(tmp, "SHA256SUMS.good")
+            with open(sums_good, "w", encoding="utf-8") as fh:
+                fh.write("%s  pockd-handoff.pyz\n" % digest)
+            sums_bad = os.path.join(tmp, "SHA256SUMS.bad")
+            with open(sums_bad, "w", encoding="utf-8") as fh:
+                fh.write("%s  pockd-handoff.pyz\n" % ("0" * 64))
+
+            fake_bin = os.path.join(tmp, "bin")
+            fake_home = os.path.join(tmp, "home")
+            install_dir = os.path.join(fake_home, ".local", "bin")
+            os.makedirs(fake_bin)
+            os.makedirs(fake_home)
+
+            mock_curl = os.path.join(fake_bin, "curl")
+            with open(mock_curl, "w", encoding="utf-8") as fh:
+                fh.write(
+                    """#!/usr/bin/env python3
+import os, shutil, sys
+args = sys.argv[1:]
+out = args[args.index("--output") + 1]
+url = args[-1]
+if url.endswith("/SHA256SUMS"):
+    shutil.copyfile(os.environ["MOCK_SUMS"], out)
+elif url.endswith("/pockd-handoff.pyz"):
+    shutil.copyfile(os.environ["MOCK_PYZ"], out)
+else:
+    sys.exit(22)
+"""
+                )
+            os.chmod(mock_curl, stat.S_IRWXU)
+
+            env = os.environ.copy()
+            env["HOME"] = fake_home
+            env["SHELL"] = "/bin/zsh"
+            env["PATH"] = fake_bin + os.pathsep + env.get("PATH", "")
+            env["MOCK_PYZ"] = pyz_src
+
+            env["MOCK_SUMS"] = sums_bad
+            bad_res = self.run_installer("--dir", install_dir, "--no-skill", env=env)
+            self.assertNotEqual(bad_res.returncode, EXIT_OK)
+            self.assertIn("SHA-256 mismatch", bad_res.stderr)
+            self.assertFalse(os.path.exists(os.path.join(install_dir, "pockd-handoff")))
+
+            env["MOCK_SUMS"] = sums_good
+            good_res = self.run_installer("--dir", install_dir, env=env)
+            self.assertEqual(good_res.returncode, EXIT_OK, good_res.stdout + good_res.stderr)
+            installed = os.path.join(install_dir, "pockd-handoff")
+            self.assertTrue(os.access(installed, os.X_OK))
+            self.assertIn('pockd-handoff pair --label "$(hostname -s)" --open', good_res.stdout)
+            zshrc = os.path.join(fake_home, ".zshrc")
+            self.assertTrue(os.path.isfile(zshrc))
+            first_rc = read_text(zshrc)
+            self.assertIn("# >>> pockd-handoff path >>>", first_rc)
+            self.assertIn("$HOME/.local/bin", first_rc)
+            self.assertTrue(
+                os.path.isfile(
+                    os.path.join(fake_home, ".claude", "skills", "pockd-handoff", "SKILL.md")
+                )
+            )
+
+            second_res = self.run_installer("--dir", install_dir, "--no-skill", env=env)
+            self.assertEqual(second_res.returncode, EXIT_OK, second_res.stderr)
+            self.assertEqual(first_rc, read_text(zshrc))
+
+
+class KitCatalogTests(unittest.TestCase):
+    def setUp(self):
+        self.kit = kit_module()
+
+    def test_catalog_integrity(self):
+        self.assertIsNone(self.kit.validate_catalog())
+        seen = []
+        for entry in self.kit.KITS:
+            self.assertRegex(entry["id"], KIT_ID_PATTERN)
+            self.assertNotIn(entry["id"], seen)
+            seen.append(entry["id"])
+            self.assertTrue(entry["version"])
+            self.assertLessEqual(set(entry["distros"]), {"debian", "alpine"})
+            self.assertGreater(entry["min_free_bytes"], 0)
+            self.assertGreater(entry["min_free_inodes"], 0)
+            self.assertIn(
+                entry["method"],
+                (
+                    self.kit.METHOD_NPM_HOME,
+                    self.kit.METHOD_VENDOR_RELEASE,
+                    self.kit.METHOD_NATIVE_TARBALL,
+                    self.kit.METHOD_DISTRO_PACKAGES,
+                ),
+            )
+            if entry["method"] == self.kit.METHOD_NPM_HOME:
+                self.assertTrue(entry["package"])
+            if entry["method"] == self.kit.METHOD_VENDOR_RELEASE:
+                self.assertIn(entry["vendor"], self.kit.VENDOR_KINDS)
+                self.assertEqual(entry["min_node_major"], 0)
+                self.assertFalse(entry["requires_sudo"])
+            url = entry.get("url")
+            if url is not None:
+                self.assertTrue(url.startswith("https://"))
+                self.assertRegex(entry["sha256"], r"^[0-9a-f]{64}$")
+
+    def test_catalog_matches_the_app_golden_list(self):
+        self.assertEqual(sorted(entry["id"] for entry in self.kit.KITS), KIT_CATALOG_IDS)
+        self.assertEqual(self.kit.HELPER_VERSION, 7)
+        self.assertEqual(self.kit.CATALOG_VERSION, 3)
+        self.assertEqual(self.kit.PROBE_SCHEMA, 1)
+        self.assertIsNone(self.kit.catalog_entry("gemini-cli"))
+
+    def test_agy_and_zai_glm_entries_match_spec(self):
+        agy = self.kit.catalog_entry("agy")
+        self.assertEqual(agy["method"], self.kit.METHOD_VENDOR_RELEASE)
+        self.assertEqual(agy["vendor"], "agy")
+        self.assertEqual(agy["distros"], ["debian", "alpine"])
+        self.assertFalse(agy["requires_sudo"])
+        zai = self.kit.catalog_entry("zai-glm")
+        self.assertEqual(zai["method"], self.kit.METHOD_NPM_HOME)
+        self.assertEqual(zai["package"], "@z_ai/coding-helper")
+        self.assertEqual(zai["binary"], "chelper")
+        self.assertEqual(zai["version"], "0.2.1")
+        self.assertEqual(zai["min_node_major"], 18)
+        self.assertFalse(zai["allow_scripts"])
+
+    def test_unknown_id_is_not_in_the_catalog(self):
+        self.assertIsNone(self.kit.catalog_entry("claude-code; rm -rf /"))
+        self.assertIsNone(self.kit.catalog_entry("nope"))
+
+    def test_helper_declares_a_version_the_daemon_can_parse(self):
+        with open(POCKD_KIT, "r", encoding="utf-8") as handle:
+            body = handle.read()
+        self.assertRegex(body, r"(?m)^HELPER_VERSION\s*=\s*\d+$")
+        self.assertGreaterEqual(self.kit.HELPER_VERSION, 1)
+
+    def test_no_shell_execution_anywhere(self):
+        with open(POCKD_KIT, "r", encoding="utf-8") as handle:
+            tree = ast.parse(handle.read(), filename=POCKD_KIT)
+        banned_attributes = {"system", "popen", "spawnl", "spawnv", "execl", "execv"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.keyword) and node.arg == "shell":
+                self.fail("pockd-kit must never pass shell= to subprocess")
+            if isinstance(node, ast.Attribute) and node.attr in banned_attributes:
+                value = node.value
+                if isinstance(value, ast.Name) and value.id == "os":
+                    self.fail("pockd-kit must never call os.%s" % node.attr)
+
+    def test_embedded_header_is_current(self):
+        result = subprocess.run(
+            [sys.executable, EMBED_KIT_HELPER, "--check"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, EXIT_OK, result.stderr)
+        handoff_result = subprocess.run(
+            [sys.executable, EMBED_HANDOFF_HELPER, "--check"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        self.assertEqual(handoff_result.returncode, EXIT_OK, handoff_result.stderr)
+        bridge_result = subprocess.run(
+            [sys.executable, EMBED_BRIDGE_HELPERS, "--check"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        self.assertEqual(bridge_result.returncode, EXIT_OK, bridge_result.stderr)
+
+    def test_embedded_bridge_helper_modes_match_rootfs_build(self):
+        spec = importlib.util.spec_from_file_location(
+            "pockd_embed_bridge_helpers", EMBED_BRIDGE_HELPERS
+        )
+        embed_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(embed_mod)
+        rootfs_mod = build_rootfs_module()
+        installed = {
+            target: mode for _, target, mode in rootfs_mod.INSTALLED_FILES
+        }
+        self.assertEqual(len(embed_mod.BRIDGE_HELPERS), 6)
+        for name, mode in embed_mod.BRIDGE_HELPERS:
+            target = "/usr/local/bin/" + name
+            self.assertIn(target, installed)
+            self.assertEqual(installed[target], "0%o" % mode)
+
+    def test_curl_argv_uses_stall_timeout_for_large_downloads_and_short_for_metadata(self):
+        binary_cmd = self.kit.curl_argv("https://example.invalid/bin", "/tmp/bin")
+        self.assertIn("--speed-limit", binary_cmd)
+        self.assertIn("--speed-time", binary_cmd)
+        self.assertIn(str(self.kit.DOWNLOAD_TIMEOUT_SECONDS), binary_cmd)
+        self.assertGreaterEqual(self.kit.DOWNLOAD_TIMEOUT_SECONDS, 1800)
+        self.assertEqual(binary_cmd[-3:], ["--output", "/tmp/bin", "https://example.invalid/bin"])
+
+        meta_cmd = self.kit.curl_argv("https://example.invalid/m.json", "/tmp/m.json", metadata=True)
+        self.assertNotIn("--speed-limit", meta_cmd)
+        self.assertIn(str(self.kit.METADATA_TIMEOUT_SECONDS), meta_cmd)
+        self.assertEqual(meta_cmd[-3:], ["--output", "/tmp/m.json", "https://example.invalid/m.json"])
+
+    def test_progress_reporter_emits_compact_bridge_json(self):
+        sent = []
+        original_send = self.kit.send_bridge_notify
+        self.kit.send_bridge_notify = lambda title, body, tag: sent.append((title, body, tag))
+        self.addCleanup(setattr, self.kit, "send_bridge_notify", original_send)
+        self.kit.emit = lambda _line: None
+        reporter = self.kit.ProgressReporter("claude-code", "Claude Code", 4)
+        reporter.begin_step(2, "download", "Downloading Claude Code", "v2.1.345", 1000, download=True)
+        reporter.update_download(500, 1000, 250)
+        reporter.finish("2.1.345")
+        self.assertGreaterEqual(len(sent), 2)
+        for title, body, tag in sent:
+            self.assertEqual(title, "Claude Code")
+            self.assertEqual(tag, "pockd-kit:progress:claude-code")
+            self.assertLessEqual(len(body), 500)
+            parsed = json.loads(body)
+            self.assertEqual(parsed["v"], 1)
+            self.assertEqual(parsed["n"], 4)
+        final_doc = json.loads(sent[-1][1])
+        self.assertEqual(final_doc["st"], "done")
+        self.assertEqual(final_doc["pct"], 100)
+        self.assertEqual(final_doc["m"], "v2.1.345")
+
+
+class KitProbeTests(unittest.TestCase):
+    def setUp(self):
+        self.kit = kit_module()
+        self.home = tempfile.mkdtemp(prefix="pockd-kit-home-")
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.kit.home_directory = lambda: self.home
+
+    def forbid_spawning(self):
+        def explode(*_arguments, **_keywords):
+            raise AssertionError("the shallow probe must not spawn a process")
+
+        guard = types.SimpleNamespace(run=explode, Popen=explode)
+        self.kit.subprocess = guard
+        self.kit.shutil = types.SimpleNamespace(
+            which=explode, rmtree=explode, copyfile=explode
+        )
+        self.addCleanup(self.kit.__dict__.update, {"subprocess": subprocess, "shutil": shutil})
+
+    def write_json(self, path, document):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(document, handle)
+
+    def place_binary(self, name, directory=None):
+        target_dir = directory or os.path.join(self.home, ".local", "bin")
+        os.makedirs(target_dir, exist_ok=True)
+        path = os.path.join(target_dir, name)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\nexit 0\n")
+        os.chmod(path, 0o755)
+        return path
+
+    def test_shallow_probe_spawns_nothing_and_round_trips(self):
+        self.forbid_spawning()
+        line = self.kit.probe_line(False)
+        self.assertNotIn("\n", line)
+        document = json.loads(line)
+        for key in (
+            "schema",
+            "helper_version",
+            "catalog_version",
+            "distro",
+            "libc",
+            "node_major",
+            "npm_prefix",
+            "free_bytes",
+            "free_inodes",
+            "sudo_usable",
+            "kits",
+        ):
+            self.assertIn(key, document)
+        self.assertEqual(document["schema"], self.kit.PROBE_SCHEMA)
+        self.assertEqual([entry["id"] for entry in document["kits"]], KIT_CATALOG_IDS)
+
+    def test_npm_version_is_read_from_package_json(self):
+        self.forbid_spawning()
+        self.place_binary("chelper")
+        self.write_json(
+            os.path.join(
+                self.home,
+                ".local",
+                "lib",
+                "node_modules",
+                "@z_ai",
+                "coding-helper",
+                "package.json",
+            ),
+            {"version": "0.2.1"},
+        )
+        record = self.kit.probe_kit(self.kit.catalog_entry("zai-glm"), False)
+        self.assertTrue(record["installed"])
+        self.assertEqual(record["version"], "0.2.1")
+        self.assertEqual(record["source"], "package.json")
+
+    def test_claude_symlink_version_takes_precedence_over_receipt(self):
+        self.forbid_spawning()
+        ver_dir = os.path.join(self.home, ".local", "share", "claude", "versions")
+        os.makedirs(ver_dir, exist_ok=True)
+        target = os.path.join(ver_dir, "2.1.341")
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\nexit 0\n")
+        os.chmod(target, 0o755)
+        bin_dir = os.path.join(self.home, ".local", "bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        os.symlink(os.path.join("..", "share", "claude", "versions", "2.1.341"), os.path.join(bin_dir, "claude"))
+        self.write_json(
+            os.path.join(self.home, ".local", "share", "pockd-kit", "claude-code.json"),
+            {"id": "claude-code", "version": "2.1.300"},
+        )
+        record = self.kit.probe_kit(self.kit.catalog_entry("claude-code"), False)
+        self.assertTrue(record["installed"])
+        self.assertEqual(record["version"], "2.1.341")
+        self.assertEqual(record["source"], "symlink")
+
+    def test_receipt_version_is_used_for_native_kits(self):
+        self.forbid_spawning()
+        self.place_binary("agy")
+        self.write_json(
+            os.path.join(self.home, ".local", "share", "pockd-kit", "agy.json"),
+            {"id": "agy", "version": "1.2.3"},
+        )
+        record = self.kit.probe_kit(self.kit.catalog_entry("agy"), False)
+        self.assertEqual(record["version"], "1.2.3")
+        self.assertEqual(record["source"], "receipt")
+
+    def test_installed_without_a_version_never_spawns(self):
+        self.forbid_spawning()
+        self.place_binary("codex")
+        record = self.kit.probe_kit(self.kit.catalog_entry("codex"), False)
+        self.assertTrue(record["installed"])
+        self.assertIsNone(record["version"])
+        self.assertNotIn("source", record)
+
+    def test_a_binary_only_on_path_is_not_reported(self):
+        self.forbid_spawning()
+        elsewhere = os.path.join(self.home, "somewhere", "bin")
+        self.place_binary("codex", elsewhere)
+        os.environ["PATH"] = elsewhere + os.pathsep + os.environ.get("PATH", "")
+        self.addCleanup(
+            os.environ.__setitem__,
+            "PATH",
+            os.environ["PATH"].split(os.pathsep, 1)[1],
+        )
+        record = self.kit.probe_kit(self.kit.catalog_entry("codex"), False)
+        self.assertFalse(record["installed"])
+
+    def fake_system_bin(self):
+        directory = os.path.join(self.home, "fake-usr-bin")
+        os.makedirs(directory, exist_ok=True)
+        self.kit.SYSTEM_BINARY_DIRECTORIES = [directory]
+        self.addCleanup(
+            self.kit.__dict__.__setitem__, "SYSTEM_BINARY_DIRECTORIES", ["/usr/bin", "/bin"],
+        )
+        return directory
+
+    def test_system_candidates_are_only_offered_to_distro_package_kits(self):
+        self.kit.SYSTEM_BINARY_DIRECTORIES = ["/usr/bin", "/bin"]
+        user_only = self.kit.binary_candidates("cc")
+        self.assertNotIn("/usr/bin/cc", user_only)
+        self.assertNotIn("/bin/cc", user_only)
+        with_system = self.kit.binary_candidates("cc", system=True)
+        self.assertIn("/usr/bin/cc", with_system)
+        self.assertIn("/bin/cc", with_system)
+        self.assertTrue(
+            self.kit.system_owned_candidates(self.kit.catalog_entry("core-dev-stack")),
+        )
+        for kit_id in ("claude-code", "codex", "agy", "zai-glm"):
+            self.assertFalse(self.kit.system_owned_candidates(self.kit.catalog_entry(kit_id)))
+
+    def test_core_dev_stack_is_reported_installed_from_a_root_owned_usr_bin(self):
+        self.forbid_spawning()
+        system_bin = self.fake_system_bin()
+        self.place_binary("cc", system_bin)
+        record = self.kit.probe_kit(self.kit.catalog_entry("core-dev-stack"), False)
+        self.assertTrue(record["installed"])
+        self.assertEqual(record["path"], os.path.join(system_bin, "cc"))
+        self.assertEqual(record["method"], self.kit.METHOD_DISTRO_PACKAGES)
+
+    def test_core_dev_stack_receipt_version_survives_a_system_owned_compiler(self):
+        self.forbid_spawning()
+        system_bin = self.fake_system_bin()
+        self.place_binary("cc", system_bin)
+        self.write_json(
+            os.path.join(self.home, ".local", "share", "pockd-kit", "core-dev-stack.json"),
+            {"id": "core-dev-stack", "version": "1"},
+        )
+        record = self.kit.probe_kit(self.kit.catalog_entry("core-dev-stack"), False)
+        self.assertEqual(record["version"], "1")
+        self.assertEqual(record["source"], "receipt")
+
+    def test_an_npm_kit_never_resolves_out_of_usr_bin(self):
+        self.forbid_spawning()
+        system_bin = self.fake_system_bin()
+        self.place_binary("claude", system_bin)
+        record = self.kit.probe_kit(self.kit.catalog_entry("claude-code"), False)
+        self.assertFalse(record["installed"])
+
+    def test_libc_detection_prefers_the_manifest(self):
+        self.kit.read_json_file = lambda path: (
+            {"distro": "alpine", "libc": "musl"} if path == "/etc/pockd-rootfs.json" else None
+        )
+        self.assertEqual(self.kit.detect_distro_and_libc(), ("alpine", "musl"))
+
+    def test_libc_detection_falls_back_to_the_musl_loader(self):
+        self.kit.read_json_file = lambda _path: None
+        real_exists = os.path.exists
+        self.kit.os.path.exists = lambda path: (
+            True if path == "/lib/ld-musl-aarch64.so.1" else real_exists(path)
+        )
+        self.addCleanup(setattr, self.kit.os.path, "exists", real_exists)
+        _distro, libc = self.kit.detect_distro_and_libc()
+        self.assertEqual(libc, "musl")
+
+    def test_sudo_is_unusable_when_the_root_mount_is_nosuid(self):
+        mountinfo = os.path.join(self.home, "mountinfo")
+        with open(mountinfo, "w", encoding="utf-8") as handle:
+            handle.write("29 1 253:0 / / rw,nosuid,relatime shared:1 - ext4 /dev/root rw\n")
+        builtin_open = open
+
+        def fake_open(path, *arguments, **keywords):
+            if path == "/proc/self/mountinfo":
+                return builtin_open(mountinfo, *arguments, **keywords)
+            return builtin_open(path, *arguments, **keywords)
+
+        self.kit.open = fake_open
+        self.addCleanup(lambda: self.kit.__dict__.pop("open", None))
+        self.assertFalse(self.kit.detect_sudo_usable())
+
+
+class KitInstallTests(unittest.TestCase):
+    def setUp(self):
+        self.kit = kit_module()
+        self.home = tempfile.mkdtemp(prefix="pockd-kit-install-")
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.kit.home_directory = lambda: self.home
+
+    def probe_stub(self, **overrides):
+        document = {
+            "node_major": 22,
+            "sudo_usable": True,
+            "free_bytes": 8 * 1024 * 1024 * 1024,
+            "free_inodes": 200000,
+        }
+        document.update(overrides)
+        return document
+
+    def test_unknown_kit_is_a_usage_error(self):
+        parser = self.kit.build_parser()
+        arguments = parser.parse_args(["install", "nope"])
+        self.assertEqual(self.kit.command_install(arguments), self.kit.EXIT_USAGE)
+
+    def test_unsupported_distro_is_refused_before_any_download(self):
+        entry = self.kit.catalog_entry("claude-code")
+        refusal = self.kit.preflight(entry, "plan9", "glibc", self.probe_stub())
+        self.assertIsNotNone(refusal)
+        self.assertIn("not supported", refusal)
+
+    def test_disabled_kit_is_refused(self):
+        entry = dict(self.kit.catalog_entry("agy"), distros=[])
+        refusal = self.kit.preflight(entry, "debian", "glibc", self.probe_stub())
+        self.assertIn("no verified installer", refusal)
+
+    def test_low_free_bytes_is_refused_with_a_space_message(self):
+        entry = self.kit.catalog_entry("claude-code")
+        refusal = self.kit.preflight(
+            entry, "debian", "glibc", self.probe_stub(free_bytes=entry["min_free_bytes"] - 1)
+        )
+        self.assertIn("free space", refusal)
+
+    def test_low_free_inodes_is_a_distinct_message(self):
+        entry = self.kit.catalog_entry("core-dev-stack")
+        refusal = self.kit.preflight(
+            entry, "debian", "glibc", self.probe_stub(free_inodes=entry["min_free_inodes"] - 1)
+        )
+        self.assertIn("inodes", refusal)
+        self.assertIn("expand rootfs.img", refusal)
+
+    def test_old_node_is_refused_for_npm_kit_only(self):
+        zai = self.kit.catalog_entry("zai-glm")
+        refusal = self.kit.preflight(zai, "debian", "glibc", self.probe_stub(node_major=16))
+        self.assertIn("Node.js 18", refusal)
+        self.assertIsNone(self.kit.preflight(zai, "debian", "glibc", self.probe_stub(node_major=18)))
+        for native_id in ("claude-code", "codex", "agy"):
+            entry = self.kit.catalog_entry(native_id)
+            self.assertIsNone(self.kit.preflight(entry, "debian", "glibc", self.probe_stub(node_major=0)))
+            self.assertIsNone(
+                self.kit.preflight(
+                    entry, "alpine", "musl", self.probe_stub(node_major=0, sudo_usable=False)
+                )
+            )
+
+    def test_sudo_kit_is_refused_in_lockdown(self):
+        entry = self.kit.catalog_entry("core-dev-stack")
+        refusal = self.kit.preflight(entry, "debian", "glibc", self.probe_stub(sudo_usable=False))
+        self.assertIn("sudo", refusal)
+
+    def test_eligible_kit_passes_preflight(self):
+        entry = self.kit.catalog_entry("claude-code")
+        self.assertIsNone(self.kit.preflight(entry, "debian", "glibc", self.probe_stub()))
+
+    def test_npm_plan_installs_zai_glm_into_home_prefix_without_scripts(self):
+        entry = self.kit.catalog_entry("zai-glm")
+        steps = self.kit.plan_for(entry, "debian", "glibc", node_major=20)
+        self.assertEqual(len(steps), 1)
+        argv = steps[0]["argv"]
+        self.assertEqual(argv[0], "npm")
+        self.assertIn("--ignore-scripts", argv)
+        self.assertIn("@z_ai/coding-helper@0.2.1", argv)
+        self.assertFalse(steps[0]["sudo"])
+        self.assertEqual(steps[0]["env"]["npm_config_prefix"], os.path.join(self.home, ".local"))
+
+    def test_vendor_release_plans_have_no_sudo_on_glibc_or_musl(self):
+        for kit_id in ("claude-code", "codex", "agy"):
+            entry = self.kit.catalog_entry(kit_id)
+            for distro, libc in (("debian", "glibc"), ("alpine", "musl")):
+                steps = self.kit.plan_for(entry, distro, libc)
+                self.assertTrue(steps, kit_id)
+                self.assertFalse(any(step["sudo"] for step in steps), kit_id)
+
+    def test_core_stack_plan_is_the_only_sudo_plan(self):
+        debian = self.kit.plan_for(self.kit.catalog_entry("core-dev-stack"), "debian", "glibc")
+        self.assertTrue(all(step["sudo"] for step in debian))
+        self.assertIn("build-essential", debian[1]["argv"])
+        alpine = self.kit.plan_for(self.kit.catalog_entry("core-dev-stack"), "alpine", "musl")
+        self.assertIn("build-base", alpine[0]["argv"])
+        for kit_id in ("claude-code", "codex", "agy", "zai-glm"):
+            steps = self.kit.plan_for(self.kit.catalog_entry(kit_id), "debian", "glibc")
+            self.assertFalse(any(step["sudo"] for step in steps))
+            steps_musl = self.kit.plan_for(self.kit.catalog_entry(kit_id), "alpine", "musl")
+            self.assertFalse(any(step["sudo"] for step in steps_musl))
+
+    def test_install_without_confirmed_prints_the_plan_and_runs_nothing(self):
+        self.kit.detect_distro_and_libc = lambda: ("debian", "glibc")
+        self.kit.build_probe = lambda _deep: self.probe_stub()
+
+        def explode(*_arguments, **_keywords):
+            raise AssertionError("install must not run a step without --confirmed")
+
+        self.kit.run_step = explode
+        parser = self.kit.build_parser()
+        arguments = parser.parse_args(["install", "codex"])
+        lines = []
+        self.kit.emit = lines.append
+        self.assertEqual(self.kit.command_install(arguments), self.kit.EXIT_OK)
+        text = "\n".join(lines)
+        self.assertIn("https://api.github.com/repos/openai/codex/releases/latest", text)
+        self.assertIn("sha256sum --check", text)
+        self.assertIn("--confirmed", text)
+
+    def test_sudo_double_confirmation_aborts_on_anything_but_yes(self):
+        steps = self.kit.plan_for(self.kit.catalog_entry("core-dev-stack"), "debian", "glibc")
+        self.kit.emit = lambda _line: None
+        self.kit.sys.stdin = io.StringIO("n\n")
+        self.assertFalse(self.kit.confirm_sudo(steps))
+        self.kit.sys.stdin = io.StringIO("y\n")
+        self.assertTrue(self.kit.confirm_sudo(steps))
+        self.assertTrue(
+            self.kit.confirm_sudo(self.kit.plan_for(self.kit.catalog_entry("codex"), "debian", "glibc"))
+        )
+
+    def test_checksum_mismatch_installs_nothing(self):
+        payload = os.path.join(self.home, "artifact.tar.gz")
+        calls = []
+
+        def fake_run_step(argv, _env, interactive=False):
+            calls.append(argv)
+            with open(argv[-2] if argv[0] == "curl" else payload, "wb") as handle:
+                handle.write(b"not the pinned bytes")
+            return True
+
+        self.kit.run_step = fake_run_step
+        self.kit.emit = lambda _line: None
+        entry = dict(self.kit.catalog_entry("agy"))
+        entry["url"] = "https://example.invalid/agy.tar.gz"
+        entry["sha256"] = "0" * 64
+        self.assertIsNone(self.kit.install_native_tarball(entry, []))
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".local", "bin", "agy")))
+
+    def test_pinned_tarball_is_verified_extracted_and_installed(self):
+        source = os.path.join(self.home, "source")
+        os.makedirs(source, exist_ok=True)
+        binary = os.path.join(source, "agy")
+        with open(binary, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\nexit 0\n")
+        archive = os.path.join(self.home, "agy.tar.gz")
+        with tarfile.open(archive, "w:gz") as bundle:
+            bundle.add(binary, arcname="agy-1.0.0/agy")
+        digest = self.kit.sha256_file(archive)
+
+        def fake_run_step(argv, _env, interactive=False):
+            if argv[0] == "curl":
+                shutil.copyfile(archive, argv[-2])
+                return True
+            if argv[0] == "install":
+                os.makedirs(os.path.dirname(argv[-1]), exist_ok=True)
+                shutil.copyfile(argv[-2], argv[-1])
+                os.chmod(argv[-1], 0o755)
+                return True
+            return False
+
+        self.kit.run_step = fake_run_step
+        self.kit.emit = lambda _line: None
+        entry = dict(self.kit.catalog_entry("agy"))
+        entry["url"] = "https://example.invalid/agy.tar.gz"
+        entry["sha256"] = digest
+        self.assertEqual(self.kit.install_native_tarball(entry, []), entry["version"])
+        installed = os.path.join(self.home, ".local", "bin", "agy")
+        self.assertTrue(os.access(installed, os.X_OK))
+
+    def test_each_download_attempt_uses_a_fresh_empty_directory(self):
+        root = self.kit.staging_root("agy")
+        first = self.kit.fresh_directory(os.path.join(root, "attempt"))
+        with open(os.path.join(first, "stale"), "w", encoding="utf-8") as handle:
+            handle.write("old")
+        second = self.kit.fresh_directory(os.path.join(root, "attempt"))
+        self.assertEqual(os.listdir(second), [])
+        self.assertTrue(second.startswith(os.path.join(self.home, ".cache", "pockd", "kits")))
+
+    def test_archive_traversal_members_are_rejected(self):
+        for name in ("../escape", "/absolute", "a/../../b", "~/evil"):
+            self.assertFalse(self.kit.is_safe_member(name), name)
+        for name in ("agy", "agy-1.0.0/agy", "dir/sub/file"):
+            self.assertTrue(self.kit.is_safe_member(name), name)
+
+    def test_extraction_refuses_a_traversal_archive(self):
+        archive = os.path.join(self.home, "evil.tar.gz")
+        victim = os.path.join(self.home, "payload")
+        with open(victim, "w", encoding="utf-8") as handle:
+            handle.write("payload")
+        with tarfile.open(archive, "w:gz") as bundle:
+            bundle.add(victim, arcname="../escaped")
+        target = os.path.join(self.home, "unpacked")
+        os.makedirs(target, exist_ok=True)
+        self.assertFalse(self.kit.extract_tarball(archive, target))
+        self.assertFalse(os.path.exists(os.path.join(self.home, "escaped")))
+
+    def test_path_block_is_idempotent_and_preserves_user_lines(self):
+        bashrc = os.path.join(self.home, ".bashrc")
+        with open(bashrc, "w", encoding="utf-8") as handle:
+            handle.write("# user before\nalias ll='ls -l'\n")
+        self.kit.ensure_path_block()
+        first = read_text(bashrc)
+        self.kit.ensure_path_block()
+        second = read_text(bashrc)
+        self.assertEqual(first, second)
+        self.assertEqual(second.count(self.kit.PATH_BLOCK_BEGIN), 1)
+        self.assertEqual(second.count(self.kit.PATH_BLOCK_END), 1)
+        self.assertIn("alias ll='ls -l'", second)
+        self.assertIn("$HOME/.local/bin", second)
+        self.assertTrue(os.path.isfile(os.path.join(self.home, ".profile")))
+
+    def test_path_block_prefers_an_existing_bash_profile(self):
+        profile = os.path.join(self.home, ".bash_profile")
+        with open(profile, "w", encoding="utf-8") as handle:
+            handle.write("# login only\n")
+        written = self.kit.ensure_path_block()
+        self.assertIn(profile, written)
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".profile")))
+        self.assertIn("# login only", read_text(profile))
+
+    def test_path_block_replacement_keeps_surrounding_text(self):
+        existing = "head\n%s\nPATH=stale\n%s\ntail\n" % (
+            self.kit.PATH_BLOCK_BEGIN,
+            self.kit.PATH_BLOCK_END,
+        )
+        block = "%s\n%s%s\n" % (
+            self.kit.PATH_BLOCK_BEGIN,
+            self.kit.PATH_BLOCK_BODY,
+            self.kit.PATH_BLOCK_END,
+        )
+        merged = self.kit.merge_path_block(existing, block)
+        self.assertTrue(merged.startswith("head\n"))
+        self.assertTrue(merged.endswith("tail\n"))
+        self.assertNotIn("PATH=stale", merged)
+
+    def test_a_failed_path_block_write_never_truncates_the_users_shell_config(self):
+        bashrc = os.path.join(self.home, ".bashrc")
+        original = "# precious\nalias ll='ls -l'\n"
+        with open(bashrc, "w", encoding="utf-8") as handle:
+            handle.write(original)
+        real_replace = os.replace
+
+        def refuse(source, target):
+            if target == bashrc:
+                raise OSError(28, "No space left on device")
+            return real_replace(source, target)
+
+        self.kit.os.replace = refuse
+        self.addCleanup(setattr, self.kit.os, "replace", real_replace)
+        written = self.kit.ensure_path_block()
+        self.assertNotIn(bashrc, written)
+        self.assertEqual(original, read_text(bashrc))
+        self.assertFalse(os.path.exists(bashrc + ".pockd-tmp"))
+
+    def test_the_path_block_is_written_through_a_temp_file_and_renamed(self):
+        bashrc = os.path.join(self.home, ".bashrc")
+        with open(bashrc, "w", encoding="utf-8") as handle:
+            handle.write("# user\n")
+        seen = []
+        real_replace = os.replace
+
+        def record(source, target):
+            seen.append((source, target))
+            return real_replace(source, target)
+
+        self.kit.os.replace = record
+        self.addCleanup(setattr, self.kit.os, "replace", real_replace)
+        self.kit.ensure_path_block()
+        self.assertIn((bashrc + ".pockd-tmp", bashrc), seen)
+        self.assertIn("# user", read_text(bashrc))
+        self.assertIn(self.kit.PATH_BLOCK_BEGIN, read_text(bashrc))
+        self.assertEqual(0o644, os.stat(bashrc).st_mode & 0o777)
+
+    def test_a_symlinked_temp_target_is_refused_without_following_it(self):
+        bashrc = os.path.join(self.home, ".bashrc")
+        with open(bashrc, "w", encoding="utf-8") as handle:
+            handle.write("# user\n")
+        victim = os.path.join(self.home, "victim")
+        with open(victim, "w", encoding="utf-8") as handle:
+            handle.write("untouched\n")
+        os.symlink(victim, bashrc + ".pockd-tmp")
+        self.assertFalse(self.kit.replace_file_atomically(bashrc, "new body\n"))
+        self.assertEqual("untouched\n", read_text(victim))
+        self.assertEqual("# user\n", read_text(bashrc))
+
+    def test_core_dev_stack_fails_when_the_compiler_never_arrives(self):
+        entry = self.kit.catalog_entry("core-dev-stack")
+        self.kit.SYSTEM_BINARY_DIRECTORIES = [os.path.join(self.home, "empty-bin")]
+        self.addCleanup(
+            self.kit.__dict__.__setitem__, "SYSTEM_BINARY_DIRECTORIES", ["/usr/bin", "/bin"],
+        )
+        self.kit.shutil = types.SimpleNamespace(
+            which=lambda name: None, rmtree=shutil.rmtree, copyfile=shutil.copyfile,
+        )
+        self.addCleanup(self.kit.__dict__.__setitem__, "shutil", shutil)
+        notes = []
+        self.kit.report = notes.append
+        self.assertIsNone(self.kit.install_distro_packages(entry, []))
+        self.assertTrue(any("did not deliver" in n for n in notes))
+
+    def test_core_dev_stack_only_warns_about_base_tools_it_does_not_install(self):
+        entry = self.kit.catalog_entry("core-dev-stack")
+        system_bin = os.path.join(self.home, "fake-usr-bin")
+        os.makedirs(system_bin, exist_ok=True)
+        for name in self.kit.provided_binaries(entry):
+            path = os.path.join(system_bin, name)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("#!/bin/sh\nexit 0\n")
+            os.chmod(path, 0o755)
+        self.kit.SYSTEM_BINARY_DIRECTORIES = [system_bin]
+        self.addCleanup(
+            self.kit.__dict__.__setitem__, "SYSTEM_BINARY_DIRECTORIES", ["/usr/bin", "/bin"],
+        )
+        self.kit.shutil = types.SimpleNamespace(
+            which=lambda name: None, rmtree=shutil.rmtree, copyfile=shutil.copyfile,
+        )
+        self.addCleanup(self.kit.__dict__.__setitem__, "shutil", shutil)
+        notes = []
+        self.kit.report = notes.append
+        self.assertEqual(entry["version"], self.kit.install_distro_packages(entry, []))
+        self.assertTrue(any("base tools this kit does not install" in n for n in notes))
+        self.assertFalse(any("did not deliver" in n for n in notes))
+
+    def test_core_dev_stack_verifies_every_binary_it_claims_to_provide(self):
+        entry = self.kit.catalog_entry("core-dev-stack")
+        self.assertEqual(["cc", "make", "pkg-config"], self.kit.provided_binaries(entry))
+        for tool in self.kit.VERIFIED_CORE_TOOLS:
+            self.assertNotIn(tool, self.kit.provided_binaries(entry))
+
+    def test_receipt_records_the_verified_artifact(self):
+        entry = self.kit.catalog_entry("codex")
+        self.assertTrue(
+            self.kit.write_receipt(
+                entry,
+                "0.175.0",
+                "https://github.com/openai/codex/releases/download/rust-v0.175.0/codex-aarch64-unknown-linux-musl.tar.gz",
+                "a" * 64,
+            )
+        )
+        document = json.loads(
+            read_text(os.path.join(self.home, ".local", "share", "pockd-kit", "codex.json"))
+        )
+        self.assertEqual(document["id"], "codex")
+        self.assertEqual(document["version"], "0.175.0")
+        self.assertEqual(document["method"], self.kit.METHOD_VENDOR_RELEASE)
+        self.assertEqual(document["sha256"], "a" * 64)
+        self.assertIn("installed_at", document)
+
+        agy = self.kit.catalog_entry("agy")
+        self.assertTrue(
+            self.kit.write_receipt(
+                agy,
+                "1.4.0",
+                "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.4.0/linux_arm64.tar.gz",
+                "b" * 128,
+                digest_alg="sha512",
+            )
+        )
+        agy_doc = json.loads(
+            read_text(os.path.join(self.home, ".local", "share", "pockd-kit", "agy.json"))
+        )
+        self.assertEqual(agy_doc["sha512"], "b" * 128)
+        self.assertEqual(agy_doc["sha256"], "")
+
+    def test_vendor_parsers_enforce_host_allowlist_and_checksum_formats(self):
+        self.assertEqual(self.kit.parse_claude_version("2.1.341\n"), "2.1.341")
+        self.assertEqual(self.kit.parse_claude_version("2.1.341-beta.1"), "2.1.341-beta.1")
+        for bad_ver in ("", "v2.1.341", "2.1.341;id", "../2.1.341", "not-semver"):
+            self.assertIsNone(self.kit.parse_claude_version(bad_ver))
+
+        good_sha256 = "a" * 64
+        good_claude = {
+            "version": "2.1.341",
+            "platforms": {
+                "linux-arm64": {"binary": "claude", "checksum": good_sha256, "size": 1024},
+                "linux-arm64-musl": {"binary": "claude", "checksum": good_sha256, "size": 1024},
+            },
+        }
+        self.assertIsNotNone(self.kit.parse_claude_manifest(good_claude, "linux-arm64", "2.1.341"))
+        self.assertIsNotNone(self.kit.parse_claude_manifest(good_claude, "linux-arm64-musl", "2.1.341"))
+        self.assertIsNone(self.kit.parse_claude_manifest(good_claude, "linux-arm64", "9.9.9"))
+        self.assertIsNone(
+            self.kit.parse_claude_manifest(
+                {"version": "2.1.341", "platforms": {"linux-arm64": {"checksum": "A" * 64, "size": 10}}},
+                "linux-arm64",
+                "2.1.341",
+            )
+        )
+        self.assertIsNone(
+            self.kit.parse_claude_manifest(
+                {"version": "2.1.341", "platforms": {"linux-arm64": {"checksum": good_sha256, "size": True}}},
+                "linux-arm64",
+                "2.1.341",
+            )
+        )
+
+        good_codex = {
+            "tag_name": "rust-v0.175.0",
+            "assets": [
+                {
+                    "name": self.kit.CODEX_ASSET_NAME,
+                    "browser_download_url": self.kit.CODEX_DOWNLOAD_PREFIX + "rust-v0.175.0/" + self.kit.CODEX_ASSET_NAME,
+                    "digest": "sha256:" + good_sha256,
+                    "size": 2048,
+                }
+            ],
+        }
+        parsed_codex = self.kit.parse_codex_release(good_codex)
+        self.assertEqual(parsed_codex["version"], "0.175.0")
+        self.assertEqual(parsed_codex["sha256"], good_sha256)
+
+        bad_codex_host = {
+            "tag_name": "rust-v0.175.0",
+            "assets": [
+                {
+                    "name": self.kit.CODEX_ASSET_NAME,
+                    "browser_download_url": "https://evil.invalid/" + self.kit.CODEX_ASSET_NAME,
+                    "digest": "sha256:" + good_sha256,
+                }
+            ],
+        }
+        self.assertIsNone(self.kit.parse_codex_release(bad_codex_host))
+        bad_codex_no_digest = {
+            "tag_name": "rust-v0.175.0",
+            "assets": [
+                {
+                    "name": self.kit.CODEX_ASSET_NAME,
+                    "browser_download_url": self.kit.CODEX_DOWNLOAD_PREFIX + "rust-v0.175.0/" + self.kit.CODEX_ASSET_NAME,
+                }
+            ],
+        }
+        self.assertIsNone(self.kit.parse_codex_release(bad_codex_no_digest))
+
+        good_sha512 = "f" * 128
+        good_agy = {
+            "version": "1.2.3",
+            "url": self.kit.AGY_DOWNLOAD_PREFIX + "1.2.3/linux_arm64.tar.gz",
+            "sha512": good_sha512,
+        }
+        self.assertEqual(self.kit.parse_agy_manifest(good_agy)["sha512"], good_sha512)
+        self.assertIsNone(
+            self.kit.parse_agy_manifest(dict(good_agy, url="https://evil.invalid/agy.tar.gz"))
+        )
+        self.assertIsNone(
+            self.kit.parse_agy_manifest(dict(good_agy, url=self.kit.AGY_DOWNLOAD_PREFIX + "../escape.tar.gz"))
+        )
+        self.assertIsNone(self.kit.parse_agy_manifest(dict(good_agy, sha512="f" * 64)))
+        self.assertIsNone(self.kit.parse_agy_manifest(dict(good_agy, sha512="F" * 128)))
+
+    def test_install_vendor_claude_verifies_sha256_runs_install_and_cleans_staging(self):
+        import hashlib
+
+        payload = b"#!/bin/sh\nexit 0\n"
+        digest = hashlib.sha256(payload).hexdigest()
+        manifest = {
+            "version": "2.1.341",
+            "platforms": {
+                "linux-arm64": {"binary": "claude", "checksum": digest, "size": len(payload)},
+                "linux-arm64-musl": {"binary": "claude", "checksum": digest, "size": len(payload)},
+            },
+        }
+        invoked = []
+
+        def fake_run_step(argv, _env, interactive=False):
+            invoked.append(argv)
+            if argv[0] == "curl":
+                dst = argv[-2]
+                url = argv[-1]
+                if url.endswith("/latest"):
+                    with open(dst, "w", encoding="utf-8") as fh:
+                        fh.write("2.1.341\n")
+                elif url.endswith("/manifest.json"):
+                    with open(dst, "w", encoding="utf-8") as fh:
+                        json.dump(manifest, fh)
+                elif url.endswith("/claude"):
+                    with open(dst, "wb") as fh:
+                        fh.write(payload)
+                else:
+                    return False
+                return True
+            if len(argv) == 2 and argv[1] == "install":
+                self.assertTrue(os.access(argv[0], os.X_OK))
+                return True
+            return False
+
+        self.kit.run_step = fake_run_step
+        self.kit.emit = lambda _line: None
+        entry = self.kit.catalog_entry("claude-code")
+        outcome = self.kit.install_vendor_claude(entry, "musl")
+        self.assertIsNotNone(outcome)
+        version, url, checksum, alg = outcome
+        self.assertEqual(version, "2.1.341")
+        self.assertTrue(url.endswith("/2.1.341/linux-arm64-musl/claude"))
+        self.assertEqual(checksum, digest)
+        self.assertEqual(alg, "sha256")
+        self.assertTrue(any(len(cmd) == 2 and cmd[1] == "install" for cmd in invoked))
+        self.assertEqual(os.listdir(self.kit.staging_root("claude-code")), [])
+
+        manifest["platforms"]["linux-arm64"]["checksum"] = "0" * 64
+        invoked.clear()
+        self.assertIsNone(self.kit.install_vendor_claude(entry, "glibc"))
+        self.assertFalse(any(len(cmd) == 2 and cmd[1] == "install" for cmd in invoked))
+        self.assertEqual(os.listdir(self.kit.staging_root("claude-code")), [])
+
+    def test_install_vendor_codex_verifies_sha256_extracts_safely_and_cleans_staging(self):
+        source = os.path.join(self.home, "codex-src")
+        os.makedirs(source, exist_ok=True)
+        member_path = os.path.join(source, self.kit.CODEX_BINARY_MEMBER)
+        with open(member_path, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        archive = os.path.join(self.home, self.kit.CODEX_ASSET_NAME)
+        with tarfile.open(archive, "w:gz") as bundle:
+            bundle.add(member_path, arcname=self.kit.CODEX_BINARY_MEMBER)
+        digest = self.kit.sha256_file(archive)
+        release = {
+            "tag_name": "rust-v0.175.0",
+            "assets": [
+                {
+                    "name": self.kit.CODEX_ASSET_NAME,
+                    "browser_download_url": self.kit.CODEX_DOWNLOAD_PREFIX + "rust-v0.175.0/" + self.kit.CODEX_ASSET_NAME,
+                    "digest": "sha256:" + digest,
+                    "size": os.path.getsize(archive),
+                }
+            ],
+        }
+        seen_headers = []
+
+        def fake_run_step(argv, _env, interactive=False):
+            if argv[0] == "curl":
+                dst = argv[-2]
+                url = argv[-1]
+                if url == self.kit.CODEX_RELEASE_API:
+                    seen_headers.extend(argv)
+                    with open(dst, "w", encoding="utf-8") as fh:
+                        json.dump(release, fh)
+                    return True
+                if url.endswith(self.kit.CODEX_ASSET_NAME):
+                    shutil.copyfile(archive, dst)
+                    return True
+                return False
+            if argv[0] == "install":
+                os.makedirs(os.path.dirname(argv[-1]), exist_ok=True)
+                shutil.copyfile(argv[-2], argv[-1])
+                os.chmod(argv[-1], 0o755)
+                return True
+            return False
+
+        self.kit.run_step = fake_run_step
+        self.kit.emit = lambda _line: None
+        entry = self.kit.catalog_entry("codex")
+        outcome = self.kit.install_vendor_codex(entry)
+        self.assertIsNotNone(outcome)
+        version, _url, checksum, alg = outcome
+        self.assertEqual(version, "0.175.0")
+        self.assertEqual(checksum, digest)
+        self.assertEqual(alg, "sha256")
+        self.assertIn("Accept: application/vnd.github+json", seen_headers)
+        self.assertTrue(os.access(os.path.join(self.home, ".local", "bin", "codex"), os.X_OK))
+        self.assertEqual(os.listdir(self.kit.staging_root("codex")), [])
+
+    def test_install_vendor_agy_verifies_sha512_and_handles_post_install_non_fatally(self):
+        source = os.path.join(self.home, "agy-src")
+        os.makedirs(source, exist_ok=True)
+        member_path = os.path.join(source, self.kit.AGY_BINARY_MEMBER)
+        with open(member_path, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        archive = os.path.join(self.home, "agy-release.tar.gz")
+        with tarfile.open(archive, "w:gz") as bundle:
+            bundle.add(member_path, arcname="bin/" + self.kit.AGY_BINARY_MEMBER)
+        digest512 = self.kit.sha512_file(archive)
+        manifest = {
+            "version": "1.5.2",
+            "url": self.kit.AGY_DOWNLOAD_PREFIX + "1.5.2/linux_arm64_musl.tar.gz",
+            "sha512": digest512,
+        }
+        post_install_called = []
+
+        def fake_run_step(argv, _env, interactive=False):
+            if argv[0] == "curl":
+                dst = argv[-2]
+                url = argv[-1]
+                if url.endswith("/linux_arm64_musl.json") or url.endswith("/linux_arm64.json"):
+                    with open(dst, "w", encoding="utf-8") as fh:
+                        json.dump(manifest, fh)
+                    return True
+                if url == manifest["url"]:
+                    shutil.copyfile(archive, dst)
+                    return True
+                return False
+            if argv[0] == "install":
+                os.makedirs(os.path.dirname(argv[-1]), exist_ok=True)
+                shutil.copyfile(argv[-2], argv[-1])
+                os.chmod(argv[-1], 0o755)
+                return True
+            if len(argv) == 2 and argv[1] == "install":
+                post_install_called.append(argv)
+                return False
+            return False
+
+        self.kit.run_step = fake_run_step
+        self.kit.emit = lambda _line: None
+        self.kit.report = lambda _line: None
+        entry = self.kit.catalog_entry("agy")
+        outcome = self.kit.install_vendor_agy(entry, "musl")
+        self.assertIsNotNone(outcome)
+        version, _url, checksum, alg = outcome
+        self.assertEqual(version, "1.5.2")
+        self.assertEqual(checksum, digest512)
+        self.assertEqual(alg, "sha512")
+        self.assertEqual(len(post_install_called), 1)
+        self.assertTrue(os.access(os.path.join(self.home, ".local", "bin", "agy"), os.X_OK))
+        self.assertEqual(os.listdir(self.kit.staging_root("agy")), [])
+
+        manifest["sha512"] = "0" * 128
+        self.assertIsNone(self.kit.install_vendor_agy(entry, "glibc"))
+        self.assertEqual(os.listdir(self.kit.staging_root("agy")), [])
+
+    def test_npm_node22_bootstrap_only_runs_when_min_node_exceeds_installed(self):
+        synthetic_node22 = dict(
+            self.kit.catalog_entry("zai-glm"),
+            min_node_major=22,
+            min_free_bytes=400 * 1024 * 1024,
+        )
+        base_probe = {
+            "node_major": 20,
+            "sudo_usable": True,
+            "free_bytes": 4 * 1024 * 1024 * 1024,
+            "free_inodes": 200000,
+        }
+        self.assertIsNone(self.kit.preflight(synthetic_node22, "debian", "glibc", base_probe))
+        steps = self.kit.plan_for(synthetic_node22, "debian", "glibc", node_major=20)
+        bootstrap_steps = [step for step in steps if step.get("bootstrap_node22")]
+        self.assertEqual(len(bootstrap_steps), 3)
+        self.assertIn(self.kit.PINNED_NODE_URL, bootstrap_steps[0]["argv"])
+        self.assertIn("pinned:" + self.kit.PINNED_NODE_SHA256, bootstrap_steps[1]["argv"])
+        self.assertTrue(steps[-1]["argv"][0].endswith("/.local/bin/npm"))
+
+        musl_refusal = self.kit.preflight(synthetic_node22, "alpine", "musl", base_probe)
+        self.assertIsNotNone(musl_refusal)
+        self.assertIn("Node.js 22", musl_refusal)
+
+        tight_node20 = dict(base_probe, free_bytes=550 * 1024 * 1024)
+        space_refusal = self.kit.preflight(synthetic_node22, "debian", "glibc", tight_node20)
+        self.assertIsNotNone(space_refusal)
+        self.assertIn("600 MB", space_refusal)
+
+        zai_steps = self.kit.plan_for(self.kit.catalog_entry("zai-glm"), "debian", "glibc", node_major=20)
+        self.assertFalse(any(step.get("bootstrap_node22") for step in zai_steps))
+
+        node_header_dir = os.path.join(
+            self.home, ".local", "share", "pockd-node", "current", "include", "node"
+        )
+        os.makedirs(node_header_dir, exist_ok=True)
+        with open(os.path.join(node_header_dir, "node_version.h"), "w", encoding="utf-8") as fh:
+            fh.write("#define NODE_MAJOR_VERSION 22\n")
+        self.assertEqual(self.kit.detect_node_major(), 22)
+
+    def test_progress_sanitizes_control_chars_and_throttles_without_slicing_json(self):
+        cleaned = self.kit.sanitize_bridge_text("\x1b[31m-error\r\tline\u202e\nnext", 40)
+        self.assertEqual(cleaned, "-error line next")
+        self.assertLessEqual(len(self.kit.sanitize_bridge_text("я" * 100, 30).encode("utf-8")), 30)
+
+        sent = []
+        original_send = self.kit.send_bridge_notify
+        self.kit.send_bridge_notify = lambda title, body, tag: sent.append((title, body, tag))
+        try:
+            reporter = self.kit.ProgressReporter("claude-code", "Claude Code", 4)
+            reporter.begin_step(2, "download", "Downloading", expected_bytes=1000, download=True)
+            reporter.update_download(200, 1000, 100)
+            reporter.update_download(800, 1000, 500)
+            self.assertEqual(len(sent), 1)
+            reporter._publish("running", detail="Ж" * 200, force=True)
+            self.assertEqual(len(sent), 2)
+            _title, body, tag = sent[-1]
+            self.assertEqual(tag, "pockd-kit:progress:claude-code")
+            self.assertLessEqual(len(body.encode("utf-8")), 480)
+            parsed = json.loads(body)
+            self.assertEqual(parsed["v"], 1)
+            self.assertEqual(parsed["s"], 2)
+
+            os.environ["COLUMNS"] = "42"
+            try:
+                reporter.is_tty = True
+                reporter.begin_step(2, "download", "Downloading Claude Code binary very long label",
+                                    detail="v2.1.345", expected_bytes=326 * 1024 * 1024, download=True)
+                reporter.update_download(130 * 1024 * 1024, 326 * 1024 * 1024, 2 * 1024 * 1024)
+                reporter.note_output("Installing very long path /home/mindone/.local/share/claude/versions/2.1.345")
+                lines = reporter._build_live_lines()
+                self.assertGreaterEqual(len(lines), 6)
+                for line in lines:
+                    plain = self.kit.ANSI_ESCAPE_RE.sub("", line)
+                    self.assertLessEqual(len(plain), 41, plain)
+                self.assertTrue(self.kit.is_sudo_noise_line("sudo: unable to resolve host pockd: Name or service not known"))
+                self.assertTrue(self.kit.is_sudo_noise_line("sudo: unable to send audit message: Operation not permitted"))
+                self.assertFalse(self.kit.is_sudo_noise_line("Setting up gcc-14 ..."))
+            finally:
+                os.environ.pop("COLUMNS", None)
+        finally:
+            self.kit.send_bridge_notify = original_send
 
 
 if __name__ == "__main__":

@@ -22,6 +22,8 @@
   &nbsp;&middot;&nbsp;
   <a href="docs/PROTOCOL.md">Protocol</a>
   &nbsp;&middot;&nbsp;
+  <a href="docs/HANDOFF.md">QR Handoff</a>
+  &nbsp;&middot;&nbsp;
   <a href="SECURITY.md">Security</a>
   &nbsp;&middot;&nbsp;
   <a href="docs/ROM-INTEGRATION.md">ROM Integration</a>
@@ -82,7 +84,7 @@ capabilities, `PR_SET_NO_NEW_PRIVS`), or `--root-method su|adb-root` to skip aut
 git clone https://github.com/iasnezhkov/pockd.git
 cd pockd
 bash check.sh
-python3 rootfs/build-rootfs.py --distro debian --size-mb 4096
+python3 rootfs/build-rootfs.py --distro debian --size-mb 6144
 bash install.sh --apk app/build/outputs/apk/debug/app-debug.apk \
   --daemon daemon/build/pockd-arm64 \
   --rootfs-img rootfs/build/rootfs.img
@@ -93,6 +95,24 @@ bash install.sh --apk app/build/outputs/apk/debug/app-debug.apk \
 daemon test, shell/pipe/Node WebUSB tests, and repository hygiene checks.
 
 </details>
+
+### Desktop agent integration (QR session handoff)
+
+Install the standalone `pockd-handoff` CLI and bundled agent skill on macOS or Linux in one command (verifies `SHA256SUMS` from GitHub Releases, installs `~/.local/bin/pockd-handoff`, updates `PATH`, and installs `SKILL.md` for your desktop agents):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/iasnezhkov/pockd/main/install-handoff.sh | bash
+```
+
+Pair your laptop once so briefs show a green **Verified sender** banner and unlock 1-tap **Apply** on the phone:
+
+```bash
+pockd-handoff pair --label "$(hostname -s)"
+```
+
+The bundled skill is installed for **Claude Code** (`~/.claude/skills/`), **Antigravity / Gemini CLI** (`~/.gemini/config/skills/` and `~/.gemini/skills/`), **Codex CLI** (`~/.codex/skills/`), **Cursor** (`~/.cursor/skills/`), and the cross-agent standard directory (`~/.agents/skills/` for OpenCode, Amp, Windsurf, Copilot, Goose, and other Agent Skills clients). For any custom agent, run `pockd-handoff install-skill --print`.
+
+Once installed, just ask your laptop agent *"Hand off this session to my phone"* (or run `pockd-handoff auto` / `pockd-handoff brief` / `pockd-handoff send --diff --session latest`) — the QR card renders cleanly right inside your terminal (pixel-perfect inline PNG in iTerm2, WezTerm, Ghostty, and Kitty; centered half-blocks everywhere else; `--open` for an external PNG window) — and scan from the pockd top bar. Keep the desktop CLI and skills up to date with `pockd-handoff self-update`. See [docs/HANDOFF.md](docs/HANDOFF.md) for the full wire format and CLI reference.
 
 ## How it works
 
@@ -107,9 +127,12 @@ daemon test, shell/pipe/Node WebUSB tests, and repository hygiene checks.
 | Capability | Details |
 |---|---|
 | **Native kernel container** | Real ext4 Linux rootfs mounted straight on the phone's kernel using unshared namespaces (mount and UTS on standard Android GKI, plus PID and IPC when compiled in) and mandatory `pivot_root`. Standard `apt`, Node, Python, `git`, `gh`, and prebuilt Linux binaries run at native speed even on SoCs without pKVM/AVF. |
-| **Persistent `tmux` &amp; clean standby** | Sessions live in the supervisor daemon and `tmux`, surviving screen lock and app switches. An optional wake lock keeps the CPU awake while an agent finishes a task; one tap on **Stop** shuts down the container, unmounts the image, and stops the background service so the phone returns to normal standby. |
+| **Persistent `tmux` &amp; clean standby** | Sessions live in the supervisor daemon and `tmux`, surviving screen lock and app switches. An optional wake lock keeps the CPU awake while an agent finishes a task, bounded by a 15-minute hard lease plus a low-battery cutoff (default `15%`, discharging only) and an optional auto-timeout, each announced in a notification when it fires; one tap on **Stop** shuts down the container, unmounts the image, and stops the background service so the phone returns to normal standby. |
 | **Two-way Android bridge** | Inside the container, `ask-android` posts up to 3 choice buttons or an inline reply box in the Android notification shade and prints your answer on `stdout`. `notify-android` sends status alerts; `open-url` (`xdg-open`) opens `http://` and `https://` links in Android Chrome for OAuth callbacks and `127.0.0.1` previews without port forwarding. |
-| **Phone &amp; keyboard terminal** | Pure-Kotlin `xterm-256color` Compose terminal with OLED black theme, top-bar tabs, fullscreen cutout handling, touch scrollback, tap-to-place cursor, clickable URLs, hardware keyboard chords (`Ctrl`, `Alt`, arrows, `Fn` layers), quick-key strip, voice input, opt-in foreground-only `OSC 52` clipboard sync, and synced agent master prompts. |
+| **Phone &amp; keyboard terminal** | Pure-Kotlin `xterm-256color` Compose terminal with OLED black theme, top-bar tabs with live activity indicators and a pinned `+` button, fullscreen cutout handling, touch scrollback, tap-to-place cursor, clickable URLs, hardware keyboard chords (`Ctrl`, `Alt`, arrows, `Fn` layers), quick-key strip, voice input, opt-in foreground-only clipboard sync, and synced agent master prompts. |
+| **Tools &amp; kits** | Guided one-tap installer (`pockd-kit`) for official native binaries of Claude Code, Codex CLI, and Antigravity CLI (preserving native self-updates, verified against vendor SHA-256/SHA-512 manifests), plus Z.ai GLM Helper (`chelper`) and the core C/C++ build stack inside the container, alongside versioned agent context syncing (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`). |
+| **USB OTG passthrough** | Per-device USB serial/JTAG and libusb access (`/dev/ttyACM*`, `/dev/ttyUSB*`, `/dev/bus/usb/*`) granted explicitly from Controls, with live uevent detection and automatic revocation when unplugged. |
+| **Offline QR handoff** | Move an agent task brief (zero-network `PKD1:` QR / `PKD1B:` clipboard) or an encrypted LAN `git diff` + Claude Code transcript bundle between laptop and phone. One-line laptop setup (`curl -fsSL https://raw.githubusercontent.com/iasnezhkov/pockd/main/install-handoff.sh \| bash`) installs the verified `pockd-handoff` CLI and bundled desktop agent skill (`install-skill --all`). |
 | **Crash-resilient ext4 &amp; resizing** | Exclusive `flock`, stale loop cleanup, pre-mount `e2fsck -p` (surfacing repair notices or refusing to mount on unrecoverable errors), `LO_FLAGS_DIRECT_IO` + `LO_FLAGS_AUTOCLEAR`, and `syncfs` on stop. Controls shows container disk usage and supports safe offline `rootfs.img` expansion (`e2fsck -f -p`, `fallocate`, `resize2fs`) with a 512 MiB `/data` safety reserve. |
 | **Verified in-app updates** | App updates verify `SHA256SUMS` and APK signing certificates. On Mode A installs, the non-root app can also deliver `pockd-arm64` + `pockd-arm64.sig` over the mutually authenticated socket so `pockd` checks the Ed25519 signature against its compiled-in release key, runs a `--version` smoke probe, atomically swaps itself, and restarts via `execveat` without a cable. |
 
@@ -150,9 +173,9 @@ Full threat model and vulnerability reporting live in [SECURITY.md](SECURITY.md)
 - **WebUSB says `Unable to claim interface`:** Desktop `adb`, Android Studio, or `scrcpy` holds the USB interface. Run `adb kill-server` and click **Retry Connect**.
 - **WebUSB says `Access denied` on Linux or Windows:** On Linux, install `android-udev-rules` (or add `/etc/udev/rules.d/51-android.rules` with `MODE="0666", TAG+="uaccess"`) and replug USB. On Windows, bind the WinUSB driver (Google USB Driver or Zadig) to the ADB interface.
 - **Root detection fails (`NO_ROOT`):** On Magisk/KernelSU/APatch, grant Superuser to `Shell` (`com.android.shell`). On LineageOS / userdebug ROMs, enable **Rooted debugging** in Developer options.
-- **Daemon does not start or container fails `START`:** Inspect `/data/local/tmp/pockd.log` via `adb shell cat /data/local/tmp/pockd.log`. Common causes are a kernel missing `/dev/loop-control`, `ext4`, or namespace/`pivot_root` support (see [docs/PROTOCOL.md](docs/PROTOCOL.md)).
+- **Daemon does not start or container fails `START`:** Inspect `/data/local/tmp/pockd.log` (Mode A) or `/data/misc/pockd/pockd.log` (Mode B ROM install) via `adb shell cat <path>`. The daemon owns the file and rotates it at 1 MiB keeping one generation, so it is capped at 2 MiB. Common causes are a kernel missing `/dev/loop-control`, `ext4`, or namespace/`pivot_root` support (see [docs/PROTOCOL.md](docs/PROTOCOL.md)).
 - **App shows `Daemon update required`:** Upgrading from legacy `v0.1.0` requires one cable or Wireless ADB daemon update via WebUSB (**Keep existing rootfs**) or `bash install.sh --from-release`; your container files stay untouched, and later Mode A releases update in-app.
-- **App did not auto-pair after install:** Copy the 64-hex token printed by the installer (or read `/data/local/tmp/pockd.token` as root) and paste it in **Controls -> Advanced**.
+- **App did not auto-pair after install:** Copy the 64-hex token printed by the installer (or read `/data/local/tmp/pockd.token` as root) and paste it in **Controls -> System -> Token &amp; pairing**.
 
 </details>
 
@@ -162,12 +185,13 @@ Full threat model and vulnerability reporting live in [SECURITY.md](SECURITY.md)
 |---|---|
 | `daemon/` | C++20 root supervisor daemon (`pockd`), Ed25519 self-updater, container runtime, ASan/UBSan test suite, NDK build script |
 | `app/` | Android Jetpack Compose terminal app (`dev.nonbiri.pockd`), `xterm-256color` emulator, foreground service, GitHub Releases updater |
-| `rootfs/` | Reproducible Debian 13 &amp; Alpine 3.22 arm64 ext4 rootfs builder (`build-rootfs.py`) and container bridge CLIs |
+| `rootfs/` | Reproducible Debian 13 (with pinned Node 22 LTS) &amp; Alpine 3.22 arm64 ext4 rootfs builder (`build-rootfs.py`), `pockd-kit`, and container bridge CLIs |
+| `skills/` | Desktop agent skill (`skills/pockd-handoff/SKILL.md`), embedded into `pockd-handoff.pyz` for Claude Code, Antigravity, Codex, and Gemini CLI |
 | `web-installer/` | Zero-build static ES-module WebUSB ADB installer and Node test suite |
 | `rom-integration/` | Optional Mode B AOSP/LineageOS `init.rc`, SELinux policy, and `file_contexts` |
-| `tools/` | Ed25519 daemon manifest signer (`sign-daemon.py`) and repository hygiene gate (`hygiene-check.py`) |
-| `docs/` | Normative wire protocol ([PROTOCOL.md](docs/PROTOCOL.md)) and ROM integration guide ([ROM-INTEGRATION.md](docs/ROM-INTEGRATION.md)) |
-| `install.sh` / `check.sh` | Standalone CLI installer and 5-stage local verification harness |
+| `tools/` | Ed25519 daemon manifest signer (`sign-daemon.py`), repository hygiene gate (`hygiene-check.py`), the read-only battery/thermal benchmark harness (`battery-bench.py`), and the offline QR handoff sender (`pockd-handoff.py`, `build-handoff-pyz.py`) |
+| `docs/` | Normative wire protocol ([PROTOCOL.md](docs/PROTOCOL.md)), offline QR handoff ([HANDOFF.md](docs/HANDOFF.md)), and ROM integration guide ([ROM-INTEGRATION.md](docs/ROM-INTEGRATION.md)) |
+| `install.sh` / `install-handoff.sh` / `check.sh` | Standalone phone CLI installer, one-line desktop handoff installer, and 5-stage local verification harness |
 
 ## License
 

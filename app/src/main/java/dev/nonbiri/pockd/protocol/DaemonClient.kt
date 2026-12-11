@@ -18,6 +18,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import org.json.JSONObject
 
 sealed class DaemonEndpoint {
     abstract val label: String
@@ -284,12 +285,31 @@ class DaemonClient(
         exchange(null, ProtocolFrames.syncContextLine(content)) { expectOk(it) }
     }
 
+    fun probeKits(): Result<JSONObject> = runCatching {
+        exchange(null, ProtocolFrames.probeKitsLine()) { ProtocolFrames.jsonFromOkReply(it) }
+    }
+
     fun keepAwake(action: KeepAwakeAction): Result<Boolean> = runCatching {
         exchange(null, ProtocolFrames.keepAwakeLine(action)) { ProtocolFrames.parseKeepAwake(it) }
     }
 
     fun setSudo(action: KeepAwakeAction): Result<SudoStatus> = runCatching {
         exchange(null, ProtocolFrames.setSudoLine(action)) { ProtocolFrames.parseSetSudo(it) }
+    }
+
+    fun usbList(): Result<UsbInventory> = runCatching {
+        exchange(null, ProtocolFrames.usbListLine()) { ProtocolFrames.parseUsbInventory(it) }
+    }
+
+    fun usbGrant(id: String, fingerprint: String, kind: String, node: String?): Result<UsbGrantResult> =
+        runCatching {
+            exchange(null, ProtocolFrames.usbGrantLine(id, fingerprint, kind, node)) {
+                ProtocolFrames.parseUsbGrant(it)
+            }
+        }
+
+    fun usbRevoke(id: String?): Result<UsbRevokeResult> = runCatching {
+        exchange(null, ProtocolFrames.usbRevokeLine(id)) { ProtocolFrames.parseUsbRevoke(it) }
     }
 
     fun resizeRootfs(targetMb: Long): Result<ResizeResult> = runCatching {
@@ -325,6 +345,16 @@ class DaemonClient(
             ProtocolFrames.parseSelfUpdateResult(connection.readLine())
         }
     }
+
+    fun handoffWrite(id: String, kind: HandoffKind, body: ByteArray): Result<HandoffWriteResult> =
+        runCatching {
+            val header = ProtocolFrames.handoffWriteLine(id, kind, body.size)
+            connectAuthenticated(null, HANDOFF_TIMEOUT_MS).use { connection ->
+                connection.send(header)
+                connection.writeRaw(body)
+                ProtocolFrames.parseHandoffWriteResult(connection.readLine())
+            }
+        }
 
     fun listSessions(): Result<List<SessionInfo>> =
         runCatching { exchange(null, "LIST_SESSIONS\n") { ProtocolFrames.parseSessions(it) } }
@@ -461,6 +491,7 @@ class DaemonClient(
         const val STOP_TIMEOUT_MS: Int = 25000
         const val RESIZE_TIMEOUT_MS: Int = 390000
         const val SELF_UPDATE_TIMEOUT_MS: Int = 90000
+        const val HANDOFF_TIMEOUT_MS: Int = 30000
         const val POLL_TIMEOUT_MS: Int = 5000
         const val IDLE_TIMEOUT_MS: Long = 45000L
         const val RECONNECT_DELAY_MS: Long = 2000L

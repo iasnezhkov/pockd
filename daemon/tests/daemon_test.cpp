@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -13,9 +14,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <string>
 #include <memory>
+#include <string>
 #include <thread>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "Server.h"
@@ -764,6 +767,35 @@ void testBridgeValidator() {
   checkEqualInt(request.timeoutSeconds, 120, "ask timeout custom", __FILE__, __LINE__);
   checkTrue(request.hasTag, "ask has tag", __FILE__, __LINE__);
 
+  checkTrue(BridgeValidator::parseRequest(
+                "{\"cmd\":\"ask\",\"title\":\"t\",\"session\":\"work\"}", request, error),
+            "ask carries the calling session", __FILE__, __LINE__);
+  checkTrue(request.hasSession, "ask has session", __FILE__, __LINE__);
+  checkEqualString(request.session, "work", "ask session value", __FILE__, __LINE__);
+  checkTrue(BridgeValidator::parseRequest("{\"cmd\":\"ask\",\"title\":\"t\"}", request, error),
+            "ask without a session is still accepted", __FILE__, __LINE__);
+  checkFalse(request.hasSession, "ask without a session reports none", __FILE__, __LINE__);
+  checkTrue(BridgeValidator::parseRequest(
+                "{\"cmd\":\"ask\",\"title\":\"t\",\"session\":\"\"}", request, error),
+            "ask with an empty session is accepted as unset", __FILE__, __LINE__);
+  checkFalse(request.hasSession, "an empty session is treated as unset", __FILE__, __LINE__);
+  checkFalse(BridgeValidator::parseRequest(
+                 "{\"cmd\":\"ask\",\"title\":\"t\",\"session\":\"bad name\"}", request,
+                 error),
+             "ask rejects an invalid session name", __FILE__, __LINE__);
+  checkFalse(BridgeValidator::parseRequest(
+                 "{\"cmd\":\"ask\",\"title\":\"t\",\"session\":\"-lead\"}", request,
+                 error),
+             "ask rejects a session name starting with a dash", __FILE__, __LINE__);
+  checkFalse(BridgeValidator::parseRequest(
+                 "{\"cmd\":\"ask\",\"title\":\"t\",\"session\":\"" +
+                     repeatString('s', 33) + "\"}",
+                 request, error),
+             "ask rejects an over-long session name", __FILE__, __LINE__);
+  checkFalse(BridgeValidator::parseRequest(
+                 "{\"cmd\":\"ask\",\"title\":\"t\",\"session\":7}", request, error),
+             "ask rejects a non-string session", __FILE__, __LINE__);
+
   checkFalse(BridgeValidator::parseRequest("{\"cmd\":\"ask\",\"title\":\"\"}", request, error),
              "ask empty title", __FILE__, __LINE__);
   checkFalse(BridgeValidator::parseRequest(
@@ -872,6 +904,10 @@ void testBridgeValidator() {
   checkFalse(BridgeValidator::parseSyncContext(
                  "{\"content\":\"before <!-- pockd-context:end --> after\"}", contextText, error),
              "sync context rejects the end marker", __FILE__, __LINE__);
+  checkFalse(BridgeValidator::parseSyncContext(
+                 "{\"content\":\"before <!-- pockd-context:off --> after\"}", contextText, error),
+             "sync context rejects the opt-out marker", __FILE__, __LINE__);
+  checkContains(error, "marker", __FILE__, __LINE__);
   checkFalse(BridgeValidator::parseSyncContext("{\"content\":\"a\\u202eb\"}", contextText, error),
              "sync context rejects a bidi override", __FILE__, __LINE__);
   checkFalse(BridgeValidator::parseSyncContext(std::string("{\"content\":\"a\xC3\"}"), contextText,
@@ -1005,6 +1041,44 @@ void testProtocol() {
              __LINE__);
   checkFalse(pockd::isValidSessionName("-lead"), "session leading hyphen", __FILE__, __LINE__);
   checkTrue(pockd::isValidSessionName("agent_1.work"), "session charset", __FILE__, __LINE__);
+
+  pockd::ContainerRuntime::LiveSession live;
+  checkTrue(pockd::ContainerRuntime::parseLiveSessionLine("work 1796947217", live),
+            "a session line with an activity stamp parses", __FILE__, __LINE__);
+  checkEqualString(live.name, "work", "the session name is taken from the first field", __FILE__,
+                   __LINE__);
+  checkEqualInt(static_cast<long long>(live.activityEpochSeconds), 1796947217,
+                "the activity stamp is parsed", __FILE__, __LINE__);
+  checkTrue(pockd::ContainerRuntime::parseLiveSessionLine("main", live),
+            "a legacy session line without a stamp still parses", __FILE__, __LINE__);
+  checkEqualString(live.name, "main", "the legacy session name parses", __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(live.activityEpochSeconds), 0,
+                "a missing stamp reports zero", __FILE__, __LINE__);
+  checkTrue(pockd::ContainerRuntime::parseLiveSessionLine("main 1796947217\r", live),
+            "a crlf session line parses", __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(live.activityEpochSeconds), 1796947217,
+                "the stamp survives a trailing carriage return", __FILE__, __LINE__);
+  checkTrue(pockd::ContainerRuntime::parseLiveSessionLine("main notanumber", live),
+            "a non-numeric stamp does not drop the session", __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(live.activityEpochSeconds), 0,
+                "a non-numeric stamp reports zero", __FILE__, __LINE__);
+  checkTrue(pockd::ContainerRuntime::parseLiveSessionLine(
+                "main 99999999999999999999999", live),
+            "an absurd stamp does not drop the session", __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(live.activityEpochSeconds), 0,
+                "an absurd stamp reports zero", __FILE__, __LINE__);
+  checkTrue(pockd::ContainerRuntime::parseLiveSessionLine("main 9999999999999", live),
+            "a stamp past the digit cap does not drop the session", __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(live.activityEpochSeconds), 0,
+                "a stamp past the digit cap reports zero", __FILE__, __LINE__);
+  checkTrue(pockd::ContainerRuntime::parseLiveSessionLine("main 999999999999", live),
+            "a stamp at the digit cap parses", __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(live.activityEpochSeconds), 999999999999LL,
+                "a stamp at the digit cap keeps its value", __FILE__, __LINE__);
+  checkFalse(pockd::ContainerRuntime::parseLiveSessionLine("bad;name 1", live),
+             "an invalid session name is refused", __FILE__, __LINE__);
+  checkFalse(pockd::ContainerRuntime::parseLiveSessionLine("", live),
+             "an empty session line is refused", __FILE__, __LINE__);
 
   pockd::LineReader reader(16);
   std::string line;
@@ -1326,6 +1400,206 @@ void testMountPlan() {
                 __LINE__);
 }
 
+std::string nulJoin(const std::vector<std::string>& parts) {
+  std::string out;
+  for (const std::string& part : parts) {
+    out.append(part);
+    out.push_back('\0');
+  }
+  return out;
+}
+
+struct FakeUsbDevice {
+  std::string sysname;
+  std::string vid = "1a86";
+  std::string pid = "7523";
+  unsigned int busnum = 1;
+  unsigned int devnum = 2;
+  std::string deviceClass = "ff";
+  std::string deviceSubClass = "00";
+  std::string manufacturer;
+  std::string product;
+  std::string serial;
+  std::string driver;
+  bool hasInterface = true;
+  std::string interfaceClass = "ff";
+  std::string interfaceSubClass = "00";
+  std::string interfaceProtocol = "00";
+  std::string interfaceDriver;
+  std::vector<std::string> ttyNames;
+  bool ttyUnderTtyDirectory = false;
+};
+
+bool writeFakeAttribute(const std::string& directory, const char* name,
+                        const std::string& value) {
+  return writeTextFile(directory + "/" + name, value + "\n", 0644);
+}
+
+std::string fakeUeventBlob(unsigned int majorNumber, unsigned int minorNumber,
+                           const std::string& devname, const std::string& devpath) {
+  return "MAJOR=" + std::to_string(majorNumber) + "\nMINOR=" + std::to_string(minorNumber) +
+         "\nDEVNAME=" + devname + "\nDEVPATH=" + devpath;
+}
+
+bool createFakeTty(const std::string& parentDirectory, const std::string& name,
+                   unsigned int majorNumber, unsigned int minorNumber) {
+  const std::string ttyDirectory = parentDirectory + "/" + name;
+  if (!pockd::ensureDirectory(ttyDirectory, 0755)) {
+    return false;
+  }
+  return writeFakeAttribute(ttyDirectory, "dev",
+                            std::to_string(majorNumber) + ":" + std::to_string(minorNumber)) &&
+         writeFakeAttribute(ttyDirectory, "uevent",
+                            fakeUeventBlob(majorNumber, minorNumber, name, "/class/tty/" + name));
+}
+
+bool createFakeUsbDevice(const std::string& sysRoot, const FakeUsbDevice& spec,
+                         unsigned int nodeMajor, unsigned int nodeMinor, unsigned int ttyMajor,
+                         unsigned int ttyMinor) {
+  const std::string devicesDirectory = sysRoot + "/bus/usb/devices";
+  const std::string deviceDirectory = sysRoot + "/devices/fake/" + spec.sysname;
+  if (!pockd::ensureDirectory(deviceDirectory, 0755)) {
+    return false;
+  }
+  const std::string devpath = "/devices/fake/" + spec.sysname;
+  bool ok = writeFakeAttribute(deviceDirectory, "idVendor", spec.vid) &&
+            writeFakeAttribute(deviceDirectory, "idProduct", spec.pid) &&
+            writeFakeAttribute(deviceDirectory, "busnum", std::to_string(spec.busnum)) &&
+            writeFakeAttribute(deviceDirectory, "devnum", std::to_string(spec.devnum)) &&
+            writeFakeAttribute(deviceDirectory, "bDeviceClass", spec.deviceClass) &&
+            writeFakeAttribute(deviceDirectory, "bDeviceSubClass", spec.deviceSubClass) &&
+            writeFakeAttribute(deviceDirectory, "bDeviceProtocol", "00") &&
+            writeFakeAttribute(deviceDirectory, "speed", "12") &&
+            writeFakeAttribute(
+                deviceDirectory, "uevent",
+                fakeUeventBlob(nodeMajor, nodeMinor,
+                               "bus/usb/" + pockd::UsbPolicy::paddedTriple(spec.busnum) + "/" +
+                                   pockd::UsbPolicy::paddedTriple(spec.devnum),
+                               devpath));
+  if (ok && !spec.manufacturer.empty()) {
+    ok = writeFakeAttribute(deviceDirectory, "manufacturer", spec.manufacturer);
+  }
+  if (ok && !spec.product.empty()) {
+    ok = writeFakeAttribute(deviceDirectory, "product", spec.product);
+  }
+  if (ok && !spec.serial.empty()) {
+    ok = writeFakeAttribute(deviceDirectory, "serial", spec.serial);
+  }
+  if (ok && !spec.driver.empty()) {
+    ok = ::symlink(("../../../bus/usb/drivers/" + spec.driver).c_str(),
+                   (deviceDirectory + "/driver").c_str()) == 0;
+  }
+  if (ok && spec.hasInterface) {
+    const std::string interfaceDirectory = deviceDirectory + "/" + spec.sysname + ":1.0";
+    ok = pockd::ensureDirectory(interfaceDirectory, 0755) &&
+         writeFakeAttribute(interfaceDirectory, "bInterfaceClass", spec.interfaceClass) &&
+         writeFakeAttribute(interfaceDirectory, "bInterfaceSubClass", spec.interfaceSubClass) &&
+         writeFakeAttribute(interfaceDirectory, "bInterfaceProtocol", spec.interfaceProtocol);
+    if (ok && !spec.interfaceDriver.empty()) {
+      ok = ::symlink(("../../../../bus/usb/drivers/" + spec.interfaceDriver).c_str(),
+                     (interfaceDirectory + "/driver").c_str()) == 0;
+    }
+    if (ok && !spec.ttyNames.empty()) {
+      std::string ttyParent = interfaceDirectory;
+      if (spec.ttyUnderTtyDirectory) {
+        ttyParent = interfaceDirectory + "/tty";
+        ok = pockd::ensureDirectory(ttyParent, 0755);
+      }
+      unsigned int offset = 0;
+      for (const std::string& name : spec.ttyNames) {
+        if (!ok) {
+          break;
+        }
+        ok = createFakeTty(ttyParent, name, ttyMajor, ttyMinor + offset);
+        offset += 1;
+      }
+    }
+  }
+  if (!ok) {
+    return false;
+  }
+  return ::symlink(("../../../devices/fake/" + spec.sysname).c_str(),
+                   (devicesDirectory + "/" + spec.sysname).c_str()) == 0;
+}
+
+bool buildFakeUsbTree(const std::string& sysRoot, unsigned int nodeMajor, unsigned int nodeMinor,
+                      unsigned int ttyMajor, unsigned int ttyMinor,
+                      std::size_t extraSerialDevices) {
+  if (!pockd::ensureDirectory(sysRoot + "/bus/usb/devices", 0755) ||
+      !pockd::ensureDirectory(sysRoot + "/devices/fake", 0755)) {
+    return false;
+  }
+  FakeUsbDevice rootHub;
+  rootHub.sysname = "usb1";
+  rootHub.vid = "1d6b";
+  rootHub.pid = "0002";
+  rootHub.busnum = 1;
+  rootHub.devnum = 1;
+  rootHub.deviceClass = "09";
+  rootHub.hasInterface = false;
+
+  FakeUsbDevice serial;
+  serial.sysname = "1-1";
+  serial.vid = "1a86";
+  serial.pid = "7523";
+  serial.devnum = 9;
+  serial.deviceClass = "ff";
+  serial.product = "USB Serial";
+  serial.driver = "usb";
+  serial.interfaceClass = "ff";
+  serial.interfaceDriver = "ch341";
+  serial.ttyNames = {"ttyUSB0"};
+
+  FakeUsbDevice storage;
+  storage.sysname = "1-2";
+  storage.vid = "0781";
+  storage.pid = "5583";
+  storage.devnum = 10;
+  storage.deviceClass = "00";
+  storage.interfaceClass = "08";
+  storage.interfaceSubClass = "06";
+  storage.interfaceProtocol = "50";
+  storage.interfaceDriver = "usb-storage";
+
+  FakeUsbDevice probe;
+  probe.sysname = "1-3";
+  probe.vid = "0483";
+  probe.pid = "374b";
+  probe.devnum = 11;
+  probe.deviceClass = "ff";
+  probe.product = std::string(4096, 'p');
+  probe.interfaceClass = "ff";
+
+  FakeUsbDevice keyboard;
+  keyboard.sysname = "1-4";
+  keyboard.vid = "046d";
+  keyboard.pid = "c31c";
+  keyboard.devnum = 12;
+  keyboard.deviceClass = "00";
+  keyboard.interfaceClass = "03";
+  keyboard.interfaceSubClass = "01";
+  keyboard.interfaceProtocol = "01";
+  keyboard.interfaceDriver = "usbhid";
+
+  if (!createFakeUsbDevice(sysRoot, rootHub, nodeMajor, nodeMinor, ttyMajor, ttyMinor) ||
+      !createFakeUsbDevice(sysRoot, serial, nodeMajor, nodeMinor, ttyMajor, ttyMinor) ||
+      !createFakeUsbDevice(sysRoot, storage, nodeMajor, nodeMinor, ttyMajor, ttyMinor) ||
+      !createFakeUsbDevice(sysRoot, probe, nodeMajor, nodeMinor, ttyMajor, ttyMinor) ||
+      !createFakeUsbDevice(sysRoot, keyboard, nodeMajor, nodeMinor, ttyMajor, ttyMinor)) {
+    return false;
+  }
+  for (std::size_t index = 0; index < extraSerialDevices; ++index) {
+    FakeUsbDevice extra = serial;
+    extra.sysname = "1-" + std::to_string(10 + index);
+    extra.devnum = static_cast<unsigned int>(20 + index);
+    extra.ttyNames = {"ttyUSB" + std::to_string(10 + index)};
+    if (!createFakeUsbDevice(sysRoot, extra, nodeMajor, nodeMinor, ttyMajor, ttyMinor)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 struct LiveFixture {
   std::string workDir;
   std::string tokenPath;
@@ -1333,10 +1607,31 @@ struct LiveFixture {
   std::string resolvPath;
   std::string contextHome;
   std::string imagePath;
+  std::string usbSysRoot;
   std::unique_ptr<pockd::Daemon> daemon;
   std::thread worker;
   int port = 0;
 };
+
+bool configureFakeUsbRoots(pockd::RuntimeConfig& runtime, const std::string& sysRoot,
+                           std::size_t extraSerialDevices) {
+  struct stat devNull {};
+  if (::stat("/dev/null", &devNull) != 0 || !S_ISCHR(devNull.st_mode)) {
+    return false;
+  }
+  const auto nodeMajor = static_cast<unsigned int>(major(devNull.st_rdev));
+  const auto nodeMinor = static_cast<unsigned int>(minor(devNull.st_rdev));
+  if (!buildFakeUsbTree(sysRoot, nodeMajor, nodeMinor, nodeMajor, nodeMinor,
+                        extraSerialDevices)) {
+    return false;
+  }
+  runtime.usbSysfsRoot = sysRoot;
+  runtime.usbDevRoot = "/dev";
+  runtime.usbEnforceSysfsMagic = false;
+  runtime.usbTestNodePath = "/dev/null";
+  runtime.usbTestNodeMajor = nodeMajor;
+  return true;
+}
 
 bool createSparseFile(const std::string& path, std::uint64_t bytes) {
   const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
@@ -1355,6 +1650,7 @@ bool startLiveDaemon(LiveFixture& fixture) {
   fixture.resolvPath = fixture.workDir + "/resolv.conf";
   fixture.contextHome = fixture.workDir + "/home";
   fixture.imagePath = fixture.workDir + "/rootfs.img";
+  fixture.usbSysRoot = fixture.workDir + "/fake-sys";
   if (!writeTextFile(fixture.tokenPath, std::string(kTestToken) + "\n", 0600)) {
     return false;
   }
@@ -1389,6 +1685,10 @@ bool startLiveDaemon(LiveFixture& fixture) {
   config.runtime.e2fsckPath = mockE2fsck;
   config.runtime.resize2fsPath = mockResize2fs;
   config.authTimeoutMilliseconds = 1500;
+  if (!configureFakeUsbRoots(config.runtime, fixture.usbSysRoot, 12)) {
+    std::fprintf(stderr, "FATAL cannot build the fake usb tree\n");
+    return false;
+  }
 
   fixture.daemon = std::make_unique<pockd::Daemon>(config);
   std::string error;
@@ -1397,7 +1697,7 @@ bool startLiveDaemon(LiveFixture& fixture) {
     return false;
   }
   fixture.port = fixture.daemon->boundTcpPort();
-  fixture.worker = std::thread([&fixture]() { fixture.daemon->run(); });
+  fixture.worker = std::thread([&fixture]() { std::ignore = fixture.daemon->run(); });
   return fixture.port > 0;
 }
 
@@ -1551,7 +1851,8 @@ void testLiveControl(LiveFixture& fixture) {
             "sync context", __FILE__, __LINE__);
   checkEqualString(response, "OK", "sync context ok", __FILE__, __LINE__);
   for (const char* rel : {"/.config/pockd/agent-context.md", "/.claude/CLAUDE.md",
-                          "/.gemini/GEMINI.md", "/.gemini/config/GEMINI.md", "/AGENTS.md"}) {
+                          "/.gemini/GEMINI.md", "/.gemini/config/GEMINI.md",
+                          "/.codex/AGENTS.md", "/AGENTS.md"}) {
     std::string fileText;
     const int ctxFd = ::open((fixture.contextHome + rel).c_str(), O_RDONLY);
     checkTrue(ctxFd >= 0, (std::string("context file exists ") + rel).c_str(), __FILE__, __LINE__);
@@ -1576,6 +1877,19 @@ void testLiveControl(LiveFixture& fixture) {
   checkTrue(client.send("SYNC_CONTEXT {\"bad\":1}\n") && client.readLine(response, 3000),
             "sync context invalid", __FILE__, __LINE__);
   checkTrue(response.rfind("ERR ", 0) == 0, "sync context invalid reply", __FILE__, __LINE__);
+
+  checkTrue(client.send("PROBE_KITS extra\n") && client.readLine(response, 3000),
+            "probe kits with an argument", __FILE__, __LINE__);
+  checkEqualString(response, "ERR PROBE_KITS takes no argument", "probe kits argument reply",
+                   __FILE__, __LINE__);
+  checkTrue(client.send("PROBE_KITS\n") && client.readLine(response, 3000), "probe kits host-pty",
+            __FILE__, __LINE__);
+  checkEqualString(response, "ERR kits are not available in host-pty mode",
+                   "probe kits host-pty reply", __FILE__, __LINE__);
+  checkTrue(client.send("STATUS\n") && client.readLine(response, 3000),
+            "the control connection survives PROBE_KITS", __FILE__, __LINE__);
+  checkTrue(response.rfind("OK ", 0) == 0, "status still answers after PROBE_KITS", __FILE__,
+            __LINE__);
 
   checkTrue(client.send("KEEP_AWAKE on\n") && client.readLine(response, 3000), "keep awake on",
             __FILE__, __LINE__);
@@ -1604,6 +1918,228 @@ void testLiveControl(LiveFixture& fixture) {
   checkEqualString(response, "ERR invalid session name", "kill session invalid reply", __FILE__,
                    __LINE__);
   client.close();
+}
+
+void testHandoffValidator() {
+  gCurrentTest = "HandoffValidator";
+  using pockd::HandoffValidator;
+  using pockd::HandoffWriteRequest;
+
+  const std::string goodId = "7f3a9c1e04b25d68";
+  checkTrue(HandoffValidator::isValidId(goodId), "16 lower hex id", __FILE__, __LINE__);
+  checkFalse(HandoffValidator::isValidId(goodId.substr(0, 15)), "15 char id", __FILE__, __LINE__);
+  checkFalse(HandoffValidator::isValidId(goodId + "0"), "17 char id", __FILE__, __LINE__);
+  checkFalse(HandoffValidator::isValidId("7F3A9C1E04B25D68"), "uppercase hex id", __FILE__,
+             __LINE__);
+  checkFalse(HandoffValidator::isValidId("../7f3a9c1e04b2"), "traversal id", __FILE__, __LINE__);
+  checkFalse(HandoffValidator::isValidId("7f3a9c1e04b25d6g"), "non hex id", __FILE__, __LINE__);
+  checkFalse(HandoffValidator::isValidId(""), "empty id", __FILE__, __LINE__);
+
+  HandoffWriteRequest request;
+  std::string error;
+  checkTrue(HandoffValidator::parseWrite(goodId + " brief 1842", request, error),
+            "parse brief write", __FILE__, __LINE__);
+  checkEqualString(request.fileName, goodId + ".json", "brief file name", __FILE__, __LINE__);
+  checkEqualInt(request.size, 1842, "brief size", __FILE__, __LINE__);
+  checkTrue(HandoffValidator::parseWrite(goodId + " bundle 8388608", request, error),
+            "parse bundle write at the cap", __FILE__, __LINE__);
+  checkEqualString(request.fileName, goodId + ".pkdz", "bundle file name", __FILE__, __LINE__);
+
+  checkFalse(HandoffValidator::parseWrite(goodId + " brief", request, error), "missing size",
+             __FILE__, __LINE__);
+  checkContains(error, "expected HANDOFF_WRITE", __FILE__, __LINE__);
+  checkFalse(HandoffValidator::parseWrite(goodId + " brief 1 extra", request, error),
+             "trailing word", __FILE__, __LINE__);
+  checkFalse(HandoffValidator::parseWrite(goodId + " transcript 10", request, error),
+             "unknown kind", __FILE__, __LINE__);
+  checkContains(error, "brief or bundle", __FILE__, __LINE__);
+  checkFalse(HandoffValidator::parseWrite(goodId + " brief 0", request, error), "zero size",
+             __FILE__, __LINE__);
+  checkFalse(HandoffValidator::parseWrite(goodId + " brief 65537", request, error),
+             "brief over the cap", __FILE__, __LINE__);
+  checkFalse(HandoffValidator::parseWrite(goodId + " bundle 8388609", request, error),
+             "bundle over the cap", __FILE__, __LINE__);
+  checkFalse(HandoffValidator::parseWrite(goodId + " brief twelve", request, error),
+             "non numeric size", __FILE__, __LINE__);
+  checkFalse(HandoffValidator::parseWrite("7F3A9C1E04B25D68 brief 10", request, error),
+             "uppercase id refused", __FILE__, __LINE__);
+  checkContains(error, "lower-case hex", __FILE__, __LINE__);
+
+  checkTrue(HandoffValidator::validateShowQrPayload("PKD1:ABC123 $%*+-./:XYZ", error),
+            "base45 payload", __FILE__, __LINE__);
+  checkFalse(HandoffValidator::validateShowQrPayload("PKD1:abc123abc123abc", error),
+            "lowercase leaves base45", __FILE__, __LINE__);
+  checkContains(error, "base45", __FILE__, __LINE__);
+  checkTrue(HandoffValidator::validateShowQrPayload("PKD1B:aZ09-_aZ09-_aZ09", error),
+            "base64url payload", __FILE__, __LINE__);
+  checkFalse(HandoffValidator::validateShowQrPayload("PKD1B:aZ09-_aZ09+/aZ0", error),
+            "standard base64 leaves base64url", __FILE__, __LINE__);
+  checkTrue(HandoffValidator::validateShowQrPayload(
+                "pockd-handoff://v1/bundle?r=get&ip=10.0.0.2&port=5&k=ff", error),
+            "pointer payload", __FILE__, __LINE__);
+  checkFalse(HandoffValidator::validateShowQrPayload(
+                 "pockd-handoff://v1/bundle?r=get&ip=10.0.0.2&port=5&k=f f", error),
+             "pointer with a space", __FILE__, __LINE__);
+  checkFalse(HandoffValidator::validateShowQrPayload(
+                 "pockd-handoff://v1/bundle?r=get&ip=10.0.0.2&x=`id`&k=ff", error),
+             "pointer with a backtick", __FILE__, __LINE__);
+  checkFalse(HandoffValidator::validateShowQrPayload("PKDK1:ABCDEFGHIJKLMNOP", error),
+            "a pairing payload is never beamed from the container", __FILE__, __LINE__);
+  checkFalse(HandoffValidator::validateShowQrPayload("PKD1:ABCDEFGHIJ", error),
+             "15 byte payload", __FILE__, __LINE__);
+  checkContains(error, "at least 16", __FILE__, __LINE__);
+  checkFalse(HandoffValidator::validateShowQrPayload("PKD1:" + repeatString('A', 2796), error),
+             "2801 byte payload", __FILE__, __LINE__);
+  checkContains(error, "exceeds 2800", __FILE__, __LINE__);
+  checkTrue(HandoffValidator::validateShowQrPayload("PKD1:" + repeatString('A', 2795), error),
+            "2800 byte payload", __FILE__, __LINE__);
+  checkFalse(HandoffValidator::validateShowQrPayload(
+                 std::string("pockd-handoff://v1/bundle?k=") + repeatString('a', 500), error),
+             "pointer above 512 bytes", __FILE__, __LINE__);
+
+  pockd::BridgeRequest bridge;
+  checkTrue(pockd::BridgeValidator::parseRequest(
+                "{\"cmd\":\"show_qr\",\"mode\":\"brief\",\"payload\":\"PKD1:ABCDEFGHIJKLMNOP\","
+                "\"title\":\"pockd to mac\",\"expires_sec\":60}",
+                bridge, error),
+            "show_qr request", __FILE__, __LINE__);
+  checkTrue(bridge.command == pockd::BridgeCommand::kShowQr, "show_qr command", __FILE__,
+            __LINE__);
+  checkEqualString(bridge.qrMode, "brief", "show_qr mode", __FILE__, __LINE__);
+  checkEqualInt(bridge.qrExpiresSeconds, 60, "show_qr expiry", __FILE__, __LINE__);
+  checkEqualString(pockd::BridgeValidator::commandName(pockd::BridgeCommand::kShowQr), "show_qr",
+                   "show_qr command name", __FILE__, __LINE__);
+
+  checkTrue(pockd::BridgeValidator::parseRequest(
+                "{\"cmd\":\"show_qr\",\"mode\":\"bundle\","
+                "\"payload\":\"PKD1B:aaaaaaaaaaaaaaaa\"}",
+                bridge, error),
+            "show_qr without optional fields", __FILE__, __LINE__);
+  checkEqualInt(bridge.qrExpiresSeconds, pockd::kDefaultShowQrExpiresSeconds,
+                "show_qr default expiry", __FILE__, __LINE__);
+
+  checkFalse(pockd::BridgeValidator::parseRequest(
+                 "{\"cmd\":\"show_qr\",\"mode\":\"pair\",\"payload\":\"PKD1:ABCDEFGHIJKLMNOP\"}",
+                 bridge, error),
+             "show_qr bad mode", __FILE__, __LINE__);
+  checkContains(error, "brief or bundle", __FILE__, __LINE__);
+  checkFalse(pockd::BridgeValidator::parseRequest(
+                 "{\"cmd\":\"show_qr\",\"mode\":\"brief\"}", bridge, error),
+             "show_qr without payload", __FILE__, __LINE__);
+  checkFalse(pockd::BridgeValidator::parseRequest(
+                 "{\"cmd\":\"show_qr\",\"mode\":\"brief\",\"payload\":\"PKD1:ABCDEFGHIJKLMNOP\","
+                 "\"cmdline\":\"sh\"}",
+                 bridge, error),
+             "show_qr unknown field", __FILE__, __LINE__);
+  checkContains(error, "unexpected field cmdline", __FILE__, __LINE__);
+  checkFalse(pockd::BridgeValidator::parseRequest(
+                 "{\"cmd\":\"show_qr\",\"mode\":\"brief\",\"payload\":\"PKD1:ABCDEFGHIJKLMNOP\","
+                 "\"expires_sec\":0}",
+                 bridge, error),
+             "show_qr expiry below the floor", __FILE__, __LINE__);
+  checkFalse(pockd::BridgeValidator::parseRequest(
+                 "{\"cmd\":\"show_qr\",\"mode\":\"brief\",\"payload\":\"PKD1:ABCDEFGHIJKLMNOP\","
+                 "\"expires_sec\":301}",
+                 bridge, error),
+             "show_qr expiry above the ceiling", __FILE__, __LINE__);
+  checkFalse(pockd::BridgeValidator::parseRequest(
+                 "{\"cmd\":\"show_qr\",\"mode\":\"brief\",\"payload\":\"PKD1:ABCDEFGHIJKLMNOP\","
+                 "\"expires_sec\":1.5}",
+                 bridge, error),
+             "show_qr fractional expiry", __FILE__, __LINE__);
+  checkFalse(pockd::BridgeValidator::parseRequest(
+                 "{\"cmd\":\"show_qr\",\"mode\":\"brief\",\"payload\":\"PKD1:ABCDEFGHIJKLMNOP\","
+                 "\"title\":\"spoof\\u202eyfeps\"}",
+                 bridge, error),
+             "show_qr bidi title", __FILE__, __LINE__);
+}
+
+void testHandoffWriteFile(const std::string& workDir) {
+  gCurrentTest = "HandoffWriteFile";
+  using pockd::ContainerRuntime;
+
+  pockd::RuntimeConfig config;
+  config.hostPtyMode = true;
+  config.contextHomePath = workDir + "/handoff-home";
+  checkTrue(pockd::ensureDirectory(config.contextHomePath, 0755), "create handoff home", __FILE__,
+            __LINE__);
+  ContainerRuntime runtime(config);
+  std::string error;
+  checkTrue(runtime.writeHandoffFile("7f3a9c1e04b25d68.json", "{\"v\":1}", error),
+            "write a handoff brief", __FILE__, __LINE__);
+  const std::string written =
+      config.contextHomePath + "/.cache/pockd/handoff/7f3a9c1e04b25d68.json";
+  struct stat info {};
+  checkEqualInt(::lstat(written.c_str(), &info), 0, "handoff file exists", __FILE__, __LINE__);
+  checkEqualInt(info.st_mode & 0777, 0600, "handoff file mode is 0600", __FILE__, __LINE__);
+  struct stat dirInfo {};
+  checkEqualInt(::stat((config.contextHomePath + "/.cache/pockd/handoff").c_str(), &dirInfo), 0,
+                "handoff directory exists", __FILE__, __LINE__);
+  checkEqualInt(dirInfo.st_mode & 0777, 0700, "handoff directory mode is 0700", __FILE__,
+                __LINE__);
+  std::string content;
+  const int fd = ::open(written.c_str(), O_RDONLY);
+  if (fd >= 0) {
+    char buffer[64] = {0};
+    const ssize_t received = ::read(fd, buffer, sizeof(buffer) - 1);
+    ::close(fd);
+    if (received > 0) {
+      content.assign(buffer, static_cast<std::size_t>(received));
+    }
+  }
+  checkEqualString(content, "{\"v\":1}", "handoff file content", __FILE__, __LINE__);
+
+  checkFalse(runtime.writeHandoffFile("../escape.json", "x", error), "refuses a traversal name",
+             __FILE__, __LINE__);
+  checkFalse(runtime.writeHandoffFile("sub/escape.json", "x", error), "refuses a nested name",
+             __FILE__, __LINE__);
+  checkFalse(runtime.writeHandoffFile("", "x", error), "refuses an empty name", __FILE__,
+             __LINE__);
+
+  const std::string victim = workDir + "/handoff-victim.txt";
+  checkTrue(writeTextFile(victim, "intact\n", 0600), "write the symlink victim", __FILE__,
+            __LINE__);
+  checkEqualInt(::symlink(victim.c_str(), (config.contextHomePath +
+                                           "/.cache/pockd/handoff/aaaaaaaaaaaaaaaa.json").c_str()),
+                0, "plant a symlink at the target file", __FILE__, __LINE__);
+  checkFalse(runtime.writeHandoffFile("aaaaaaaaaaaaaaaa.json", "injected", error),
+             "refuses to write through a symlinked target", __FILE__, __LINE__);
+  std::string victimContent;
+  const int victimFd = ::open(victim.c_str(), O_RDONLY);
+  if (victimFd >= 0) {
+    char buffer[64] = {0};
+    const ssize_t received = ::read(victimFd, buffer, sizeof(buffer) - 1);
+    ::close(victimFd);
+    if (received > 0) {
+      victimContent.assign(buffer, static_cast<std::size_t>(received));
+    }
+  }
+  checkEqualString(victimContent, "intact\n", "the symlink victim is untouched", __FILE__,
+                   __LINE__);
+
+  pockd::RuntimeConfig dirConfig;
+  dirConfig.hostPtyMode = true;
+  dirConfig.contextHomePath = workDir + "/handoff-symlink-home";
+  checkTrue(pockd::ensureDirectory(dirConfig.contextHomePath, 0755), "create symlink home",
+            __FILE__, __LINE__);
+  const std::string outside = workDir + "/handoff-outside";
+  checkTrue(pockd::ensureDirectory(outside, 0755), "create the outside directory", __FILE__,
+            __LINE__);
+  checkEqualInt(::symlink(outside.c_str(), (dirConfig.contextHomePath + "/.cache").c_str()), 0,
+                "plant a symlink at .cache", __FILE__, __LINE__);
+  ContainerRuntime dirRuntime(dirConfig);
+  checkFalse(dirRuntime.writeHandoffFile("7f3a9c1e04b25d68.json", "x", error),
+             "refuses a symlinked .cache directory", __FILE__, __LINE__);
+  checkContains(error, "refusing to traverse", __FILE__, __LINE__);
+  checkTrue(::access((outside + "/pockd").c_str(), F_OK) != 0,
+            "nothing was created outside the home", __FILE__, __LINE__);
+
+  pockd::RuntimeConfig emptyConfig;
+  emptyConfig.hostPtyMode = true;
+  ContainerRuntime emptyRuntime(emptyConfig);
+  checkFalse(emptyRuntime.writeHandoffFile("7f3a9c1e04b25d68.json", "x", error),
+             "refuses host-pty mode without a context home", __FILE__, __LINE__);
+  checkContains(error, "--context-home", __FILE__, __LINE__);
 }
 
 void testLiveBridge(LiveFixture& fixture) {
@@ -1810,6 +2346,33 @@ bool requestChallenge(StreamClient& client, int port, const std::string& clientN
   return true;
 }
 
+bool authenticateMutual(StreamClient& client, int port, std::string& response) {
+  const std::string clientNonce = repeatString('c', 64);
+  std::string serverNonce;
+  std::string serverProof;
+  if (!requestChallenge(client, port, clientNonce, serverNonce, serverProof)) {
+    return false;
+  }
+  const std::string clientProof = pockd::TokenAuth::buildProof(
+      kTestToken, pockd::kClientProofLabel, clientNonce, serverNonce);
+  if (!client.send("AUTH_PROOF " + clientProof + "\n")) {
+    return false;
+  }
+  return client.readLine(response, 3000);
+}
+
+std::size_t currentUsbRevision(StreamClient& client) {
+  std::string response;
+  if (!client.send("STATUS\n") || !client.readLine(response, 3000)) {
+    return 0;
+  }
+  const std::size_t at = response.find("\"usb_revision\":");
+  if (at == std::string::npos) {
+    return 0;
+  }
+  return static_cast<std::size_t>(std::strtoull(response.c_str() + at + 15, nullptr, 10));
+}
+
 void testLiveMutualAuth(LiveFixture& fixture) {
   gCurrentTest = "MutualAuth";
   const std::string clientNonce = repeatString('a', 64);
@@ -1945,6 +2508,165 @@ void testBridgeSaturation(LiveFixture& fixture) {
   idle.clear();
 }
 
+void testLiveHandoffWrite(LiveFixture& fixture) {
+  gCurrentTest = "LiveHandoffWrite";
+  std::string response;
+
+  StreamClient legacy;
+  checkTrue(authenticate(legacy, fixture.port, kTestToken, response), "legacy handoff auth",
+            __FILE__, __LINE__);
+  checkTrue(legacy.send("HANDOFF_WRITE 7f3a9c1e04b25d68 brief 7\n{\"v\":1}") &&
+                legacy.readLine(response, 3000),
+            "legacy handoff write", __FILE__, __LINE__);
+  checkEqualString(response, "ERR mutual authentication required for handoff write",
+                   "legacy sessions cannot write handoff files", __FILE__, __LINE__);
+  legacy.close();
+
+  StreamClient client;
+  checkTrue(authenticateMutual(client, fixture.port, response), "mutual handoff auth", __FILE__,
+            __LINE__);
+  checkEqualString(response, "OK", "mutual handoff auth ok", __FILE__, __LINE__);
+
+  const std::string body = "{\"v\":1,\"t\":\"brief\"}";
+  checkTrue(client.send("HANDOFF_WRITE 7f3a9c1e04b25d68 brief " +
+                        std::to_string(body.size()) + "\n" + body) &&
+                client.readLine(response, 3000),
+            "handoff write", __FILE__, __LINE__);
+  checkContains(response, "\"bytes\":" + std::to_string(body.size()), __FILE__, __LINE__);
+  checkContains(response, ".cache/pockd/handoff/7f3a9c1e04b25d68.json", __FILE__, __LINE__);
+
+  const std::string written =
+      fixture.contextHome + "/.cache/pockd/handoff/7f3a9c1e04b25d68.json";
+  std::string content;
+  const int fd = ::open(written.c_str(), O_RDONLY);
+  checkTrue(fd >= 0, "the handoff brief landed on disk", __FILE__, __LINE__);
+  if (fd >= 0) {
+    char buffer[128] = {0};
+    const ssize_t received = ::read(fd, buffer, sizeof(buffer) - 1);
+    ::close(fd);
+    if (received > 0) {
+      content.assign(buffer, static_cast<std::size_t>(received));
+    }
+  }
+  checkEqualString(content, body, "the handoff brief content matches", __FILE__, __LINE__);
+  struct stat info {};
+  checkEqualInt(::lstat(written.c_str(), &info), 0, "handoff stat", __FILE__, __LINE__);
+  checkEqualInt(info.st_mode & 0777, 0600, "live handoff file mode", __FILE__, __LINE__);
+
+  checkTrue(client.send("STATUS\n") && client.readLine(response, 3000),
+            "the control connection survives HANDOFF_WRITE", __FILE__, __LINE__);
+  checkTrue(response.rfind("OK ", 0) == 0, "status still answers after HANDOFF_WRITE", __FILE__,
+            __LINE__);
+
+  const std::string pipelined = "{\"v\":1}";
+  checkTrue(client.send("HANDOFF_WRITE 00112233445566ff brief " +
+                        std::to_string(pipelined.size()) + "\n" + pipelined + "PING\n") &&
+                client.readLine(response, 3000),
+            "pipelined handoff write", __FILE__, __LINE__);
+  checkTrue(response.rfind("OK ", 0) == 0, "pipelined handoff write ok", __FILE__, __LINE__);
+  checkTrue(client.readLine(response, 3000), "the pipelined command after the body is parsed",
+            __FILE__, __LINE__);
+  checkEqualString(response, "PONG", "pipelined PING answered", __FILE__, __LINE__);
+  client.close();
+
+  StreamClient oversize;
+  checkTrue(authenticateMutual(oversize, fixture.port, response), "oversize handoff auth",
+            __FILE__, __LINE__);
+  checkTrue(oversize.send("HANDOFF_WRITE 7f3a9c1e04b25d68 brief 65537\n" +
+                          repeatString('x', 4096)) &&
+                oversize.readLine(response, 3000),
+            "oversize handoff write", __FILE__, __LINE__);
+  checkContains(response, "ERR handoff size must be between 1 and 65536", __FILE__, __LINE__);
+  checkFalse(oversize.readLine(response, 500),
+             "the daemon closes the connection instead of parsing the body as commands", __FILE__,
+             __LINE__);
+  oversize.close();
+
+  StreamClient limited;
+  checkTrue(authenticateMutual(limited, fixture.port, response), "rate limited handoff auth",
+            __FILE__, __LINE__);
+  int accepted = 0;
+  std::string rejection;
+  for (int attempt = 0; attempt < 10; ++attempt) {
+    if (!limited.send("HANDOFF_WRITE 0011223344556600 brief 2\n{}")) {
+      break;
+    }
+    if (!limited.readLine(response, 3000)) {
+      break;
+    }
+    if (response.rfind("OK ", 0) == 0) {
+      accepted += 1;
+      continue;
+    }
+    rejection = response;
+    break;
+  }
+  checkTrue(accepted >= 1, "the first handoff write is accepted", __FILE__, __LINE__);
+  checkTrue(accepted <= 6, "the handoff burst is capped", __FILE__, __LINE__);
+  checkEqualString(rejection, "ERR handoff rate limit exceeded",
+                   "handoff spam is throttled with a clean message", __FILE__, __LINE__);
+  limited.close();
+}
+
+void testLiveShowQr(LiveFixture& fixture) {
+  gCurrentTest = "LiveShowQr";
+  std::string response;
+
+  StreamClient subscriber;
+  checkTrue(authenticate(subscriber, fixture.port, kTestToken, response), "show_qr subscriber",
+            __FILE__, __LINE__);
+  checkTrue(subscriber.send("SUBSCRIBE\n") && subscriber.readLine(response, 3000),
+            "show_qr subscribe", __FILE__, __LINE__);
+  checkEqualString(response, "OK", "show_qr subscribe ok", __FILE__, __LINE__);
+
+  StreamClient bridge;
+  checkTrue(bridge.connectUnix(fixture.bridgePath), "show_qr bridge connect", __FILE__, __LINE__);
+  checkTrue(bridge.send("{\"cmd\":\"show_qr\",\"mode\":\"brief\","
+                        "\"payload\":\"PKD1:ABCDEFGHIJKLMNOP\",\"title\":\"pockd to mac\","
+                        "\"expires_sec\":45}\n") &&
+                bridge.readLine(response, 3000),
+            "show_qr emit", __FILE__, __LINE__);
+  checkContains(response, "\"ok\":true", __FILE__, __LINE__);
+  checkTrue(subscriber.readLine(response, 3000), "show_qr event delivered", __FILE__, __LINE__);
+  checkContains(response, "\"event\":\"show_qr\"", __FILE__, __LINE__);
+  checkContains(response, "\"payload\":\"PKD1:ABCDEFGHIJKLMNOP\"", __FILE__, __LINE__);
+  checkContains(response, "\"mode\":\"brief\"", __FILE__, __LINE__);
+  checkContains(response, "\"title\":\"pockd to mac\"", __FILE__, __LINE__);
+  checkContains(response, "\"expires_sec\":45", __FILE__, __LINE__);
+
+  int accepted = 1;
+  std::string rejection;
+  for (int attempt = 0; attempt < 6; ++attempt) {
+    if (!bridge.send("{\"cmd\":\"show_qr\",\"mode\":\"brief\","
+                     "\"payload\":\"PKD1:ABCDEFGHIJKLMNOP\"}\n")) {
+      break;
+    }
+    if (!bridge.readLine(response, 3000)) {
+      break;
+    }
+    if (response.find("\"ok\":true") != std::string::npos) {
+      accepted += 1;
+      continue;
+    }
+    rejection = response;
+    break;
+  }
+  checkTrue(accepted <= 3, "the show_qr burst is capped at two", __FILE__, __LINE__);
+  checkEqualString(rejection, "{\"ok\":false,\"error\":\"rate limit exceeded\"}",
+                   "show_qr spam is throttled", __FILE__, __LINE__);
+
+  checkTrue(bridge.send("{\"cmd\":\"notify\",\"title\":\"still funded\"}\n") &&
+                bridge.readLine(response, 3000),
+            "notify after a show_qr flood", __FILE__, __LINE__);
+  checkContains(response, "\"ok\":true", __FILE__, __LINE__);
+  checkTrue(bridge.send("{\"cmd\":\"keep_awake\",\"action\":\"status\"}\n") &&
+                bridge.readLine(response, 3000),
+            "keep_awake after a show_qr flood", __FILE__, __LINE__);
+  checkContains(response, "\"ok\":true", __FILE__, __LINE__);
+  bridge.close();
+  subscriber.close();
+}
+
 void testBridgeRateLimit(LiveFixture& fixture) {
   gCurrentTest = "BridgeRateLimit";
   StreamClient bridge;
@@ -1976,6 +2698,30 @@ void testBridgeRateLimit(LiveFixture& fixture) {
   checkTrue(rejected >= 4, "sustained open_url spam is throttled", __FILE__, __LINE__);
   checkEqualString(rejection, "{\"ok\":false,\"error\":\"rate limit exceeded\"}",
                    "rate limit rejection is clean json", __FILE__, __LINE__);
+
+  int progressRejected = 0;
+  for (int attempt = 0; attempt < 16; ++attempt) {
+    if (!bridge.send(
+            "{\"cmd\":\"notify\",\"title\":\"Claude Code\",\"body\":\"{\\\"v\\\":1}\","
+            "\"tag\":\"pockd-kit:progress:claude-code\"}\n")) {
+      break;
+    }
+    if (!bridge.readLine(response, 3000)) {
+      break;
+    }
+    if (response.find("\"ok\":false") != std::string::npos) {
+      progressRejected += 1;
+    }
+  }
+  checkTrue(progressRejected >= 4, "kit progress spam eventually hits its own bucket", __FILE__,
+            __LINE__);
+  checkTrue(bridge.send(
+                "{\"cmd\":\"notify\",\"title\":\"Claude Code ready\",\"body\":\"ok\","
+                "\"tag\":\"pockd-kit:done:claude-code\"}\n"),
+            "send kit done notify right after progress burst", __FILE__, __LINE__);
+  checkTrue(bridge.readLine(response, 3000), "read kit done notify response", __FILE__, __LINE__);
+  checkTrue(response.find("\"ok\":true") != std::string::npos,
+            "kit progress burst does not starve kit done notify bucket", __FILE__, __LINE__);
   bridge.close();
 }
 
@@ -2014,7 +2760,7 @@ void testDuplicateDaemonLock() {
   std::string error;
   checkTrue(live->initialize(error), "the first daemon initializes", __FILE__, __LINE__);
   const int livePort = live->boundTcpPort();
-  std::thread worker([&live]() { live->run(); });
+  std::thread worker([&live]() { std::ignore = live->run(); });
 
   checkTrue(::access(unixPath.c_str(), F_OK) == 0, "live unix socket exists", __FILE__, __LINE__);
   checkTrue(::access(bridgePath.c_str(), F_OK) == 0, "live bridge socket exists", __FILE__,
@@ -2112,12 +2858,14 @@ void testResizeSerialization() {
   config.runtime.e2fsckPath = slowFsck;
   config.runtime.resize2fsPath = mockResize;
   config.authTimeoutMilliseconds = 1500;
+  checkTrue(configureFakeUsbRoots(config.runtime, workDir + "/fake-sys", 0),
+            "build the serialization usb tree", __FILE__, __LINE__);
 
   auto daemon = std::make_unique<pockd::Daemon>(config);
   std::string error;
   checkTrue(daemon->initialize(error), "the serialization daemon initializes", __FILE__, __LINE__);
   const int port = daemon->boundTcpPort();
-  std::thread worker([&daemon]() { daemon->run(); });
+  std::thread worker([&daemon]() { std::ignore = daemon->run(); });
 
   std::string response;
   StreamClient first;
@@ -2137,6 +2885,22 @@ void testResizeSerialization() {
             __FILE__, __LINE__);
   checkEqualString(response, "ERR another operation is in progress",
                    "START is refused during a resize", __FILE__, __LINE__);
+
+  StreamClient usbDuringResize;
+  checkTrue(authenticateMutual(usbDuringResize, port, response), "usb client auth during a resize",
+            __FILE__, __LINE__);
+  checkTrue(usbDuringResize.send("USB_GRANT {\"id\":\"1-1\",\"fingerprint\":\"" +
+                                 repeatString('0', 32) +
+                                 "\",\"kind\":\"tty\",\"node\":\"ttyUSB0\"}\n") &&
+                usbDuringResize.readLine(response, 3000),
+            "usb grant during a resize answered", __FILE__, __LINE__);
+  checkEqualString(response, "ERR another operation is in progress",
+                   "a usb grant cannot interleave with a resize", __FILE__, __LINE__);
+  checkTrue(usbDuringResize.send("USB_LIST\n") && usbDuringResize.readLine(response, 3000),
+            "usb list during a resize answered", __FILE__, __LINE__);
+  checkTrue(response.rfind("OK ", 0) == 0, "USB_LIST is read only and never serialized", __FILE__,
+            __LINE__);
+  usbDuringResize.close();
   checkTrue(second.send("STATUS\n") && second.readLine(response, 3000), "status during a resize",
             __FILE__, __LINE__);
   checkTrue(response.rfind("OK ", 0) == 0, "STATUS stays responsive during a resize", __FILE__,
@@ -2546,6 +3310,14 @@ std::string findEd25519Openssl(const std::string& workDir) {
   return std::string();
 }
 
+std::size_t fileSize(const std::string& path) {
+  struct stat info {};
+  if (::stat(path.c_str(), &info) != 0 || info.st_size < 0) {
+    return 0;
+  }
+  return static_cast<std::size_t>(info.st_size);
+}
+
 bool readWholeFile(const std::string& path, std::string& out) {
   out.clear();
   const int fd = ::open(path.c_str(), O_RDONLY);
@@ -2821,6 +3593,10 @@ void testLiveSelfUpdate() {
                                         "--host-pty",
                                         "--host-shell",
                                         "/bin/sh",
+                                        "--log-file",
+                                        logPath,
+                                        "--log-max-bytes",
+                                        "65536",
                                         "--update-pubkey-file",
                                         pubKeyPath};
   pockd::ExecSpec spec;
@@ -3007,6 +3783,21 @@ void testLiveSelfUpdate() {
 
     checkEqualInt(::kill(daemonPid, 0), 0, "the daemon process survived the update", __FILE__,
                   __LINE__);
+    struct stat logInfo {};
+    checkTrue(::lstat(logPath.c_str(), &logInfo) == 0 && S_ISREG(logInfo.st_mode),
+              "the daemon owned log file is still a regular file after the restart", __FILE__,
+              __LINE__);
+    std::string restartedLog;
+    readWholeFile(logPath, restartedLog);
+    std::size_t listenLines = 0;
+    std::size_t cursor = restartedLog.find("pockd: listening tcp");
+    while (cursor != std::string::npos) {
+      listenLines += 1;
+      cursor = restartedLog.find("pockd: listening tcp", cursor + 1);
+    }
+    checkTrue(listenLines >= 2,
+              "the re-executed daemon reopens and appends to the same --log-file", __FILE__,
+              __LINE__);
     checkEqualInt(runCapturedCommand({livePath, "--version"}, commandOutput), 0,
                   "the installed binary answers --version", __FILE__, __LINE__);
     checkEqualString(std::string(pockd::trimAscii(commandOutput)), "pockd 9.9.9",
@@ -3032,7 +3823,7 @@ void testLiveSelfUpdate() {
   int status = 0;
   if (!pockd::ContainerRuntime::reapChildBounded(daemonPid, status, 5000)) {
     ::kill(daemonPid, SIGKILL);
-    pockd::ContainerRuntime::reapChildBounded(daemonPid, status, 2000);
+    std::ignore = pockd::ContainerRuntime::reapChildBounded(daemonPid, status, 2000);
   }
   removeTree(workDir);
 }
@@ -3050,6 +3841,104 @@ void testTimezoneValidation() {
              __FILE__, __LINE__);
   checkFalse(pockd::ContainerRuntime::isSafeTimezone("Asia/Tokyo;id"), "semicolon rejected",
              __FILE__, __LINE__);
+}
+
+std::string readWholeFile(const std::string& path) {
+  std::string out;
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) {
+    return out;
+  }
+  char buffer[4096];
+  while (true) {
+    const ssize_t received = ::read(fd, buffer, sizeof(buffer));
+    if (received <= 0) {
+      break;
+    }
+    out.append(buffer, static_cast<std::size_t>(received));
+  }
+  ::close(fd);
+  return out;
+}
+
+void testContextOptOut(const std::string& workDir) {
+  gCurrentTest = "ContextOptOut";
+  using pockd::ContainerRuntime;
+
+  checkEqualInt(static_cast<long long>(ContainerRuntime::kRelativeContextTargetCount), 6,
+                "six managed context targets", __FILE__, __LINE__);
+  bool sawCodex = false;
+  for (const char* relative : ContainerRuntime::kRelativeContextTargets) {
+    if (std::string(relative) == ".codex/AGENTS.md") {
+      sawCodex = true;
+    }
+  }
+  checkTrue(sawCodex, ".codex/AGENTS.md is a managed target", __FILE__, __LINE__);
+
+  pockd::RuntimeConfig config;
+  config.hostPtyMode = true;
+  config.contextHomePath = workDir + "/optout-home";
+  checkTrue(pockd::ensureDirectory(config.contextHomePath + "/.codex", 0755),
+            "create the opt-out fixture", __FILE__, __LINE__);
+  const std::string optedOut = config.contextHomePath + "/.codex/AGENTS.md";
+  const std::string optedOutText = "<!-- pockd-context:off -->\nmine only\n";
+  checkTrue(writeTextFile(optedOut, optedOutText, 0644), "write the opted-out file", __FILE__,
+            __LINE__);
+
+  ContainerRuntime runtime(config);
+  std::string error;
+  checkTrue(runtime.syncContext("managed v4", error), "syncContext skips the opted-out target",
+            __FILE__, __LINE__);
+  checkEqualString(readWholeFile(optedOut), optedOutText,
+                   "the opted-out file is byte identical", __FILE__, __LINE__);
+  checkContains(readWholeFile(config.contextHomePath + "/.claude/CLAUDE.md"), "managed v4",
+                __FILE__, __LINE__);
+  checkContains(readWholeFile(config.contextHomePath + "/AGENTS.md"), "managed v4", __FILE__,
+                __LINE__);
+
+  checkTrue(runtime.syncContext("", error), "clearing skips the opted-out target", __FILE__,
+            __LINE__);
+  checkEqualString(readWholeFile(optedOut), optedOutText,
+                   "an opted-out file is never unlinked", __FILE__, __LINE__);
+  checkTrue(::access((config.contextHomePath + "/.claude/CLAUDE.md").c_str(), F_OK) != 0,
+            "the other targets were still cleared", __FILE__, __LINE__);
+
+  pockd::RuntimeConfig codexDirConfig;
+  codexDirConfig.hostPtyMode = true;
+  codexDirConfig.contextHomePath = workDir + "/codex-symlink-home";
+  checkTrue(pockd::ensureDirectory(codexDirConfig.contextHomePath, 0755),
+            "create the codex symlink home", __FILE__, __LINE__);
+  const std::string outsideCodex = workDir + "/outside-codex";
+  checkTrue(pockd::ensureDirectory(outsideCodex, 0755), "create the outside codex dir", __FILE__,
+            __LINE__);
+  checkEqualInt(::symlink(outsideCodex.c_str(),
+                          (codexDirConfig.contextHomePath + "/.codex").c_str()),
+                0, "symlink .codex outside the home", __FILE__, __LINE__);
+  ContainerRuntime codexDirRuntime(codexDirConfig);
+  checkFalse(codexDirRuntime.syncContext("injected", error),
+             "a symlinked .codex directory is refused", __FILE__, __LINE__);
+  checkTrue(::access((outsideCodex + "/AGENTS.md").c_str(), F_OK) != 0,
+            "the outside directory stays empty", __FILE__, __LINE__);
+
+  pockd::RuntimeConfig codexFileConfig;
+  codexFileConfig.hostPtyMode = true;
+  codexFileConfig.contextHomePath = workDir + "/codex-file-home";
+  checkTrue(pockd::ensureDirectory(codexFileConfig.contextHomePath + "/.codex", 0755),
+            "create the codex file home", __FILE__, __LINE__);
+  const std::string codexVictim = workDir + "/codex-victim.txt";
+  checkTrue(writeTextFile(codexVictim, "secret\n", 0600), "write the codex victim", __FILE__,
+            __LINE__);
+  checkEqualInt(::symlink(codexVictim.c_str(),
+                          (codexFileConfig.contextHomePath + "/.codex/AGENTS.md").c_str()),
+                0, "symlink the codex target file", __FILE__, __LINE__);
+  ContainerRuntime codexFileRuntime(codexFileConfig);
+  checkFalse(codexFileRuntime.syncContext("injected", error),
+             "a symlinked .codex/AGENTS.md is refused", __FILE__, __LINE__);
+  checkContains(error, "non-regular", __FILE__, __LINE__);
+  checkEqualString(readWholeFile(codexVictim), "secret\n", "the codex victim is untouched",
+                   __FILE__, __LINE__);
+  checkTrue(::access((codexFileConfig.contextHomePath + "/.claude/CLAUDE.md").c_str(), F_OK) != 0,
+            "no other target was written after the refusal", __FILE__, __LINE__);
 }
 
 void testManagedContextMerge(const std::string& workDir) {
@@ -3078,10 +3967,43 @@ void testManagedContextMerge(const std::string& workDir) {
   checkEqualString(cleared, "# Local notes\nkeep me\n", "clearing strips only managed block",
                    __FILE__, __LINE__);
 
+  const std::string surrounded =
+      "# head\nkeep\n<!-- pockd-context:start -->\nold v3\n<!-- pockd-context:end -->\n"
+      "# tail\nkeep2\n";
+  checkEqualString(ContainerRuntime::mergeManagedBlock(surrounded, "new v4"),
+                   "# head\nkeep\n<!-- pockd-context:start -->\nnew v4\n"
+                   "<!-- pockd-context:end -->\n# tail\nkeep2\n",
+                   "text before and after the block is preserved byte for byte", __FILE__,
+                   __LINE__);
+
+  const std::string crlf =
+      "# notes\r\nkeep\r\n<!-- pockd-context:start -->\nv3\n<!-- pockd-context:end -->\n";
+  checkEqualString(ContainerRuntime::mergeManagedBlock(crlf, "v4"),
+                   "# notes\r\nkeep\r\n<!-- pockd-context:start -->\nv4\n"
+                   "<!-- pockd-context:end -->\n",
+                   "crlf user bytes are not normalised", __FILE__, __LINE__);
+
+  const std::string noTrailingNewline =
+      "# notes\n<!-- pockd-context:start -->\nv3\n<!-- pockd-context:end -->";
+  checkEqualString(ContainerRuntime::mergeManagedBlock(noTrailingNewline, "v4"),
+                   "# notes\n<!-- pockd-context:start -->\nv4\n<!-- pockd-context:end -->\n",
+                   "a block at end of file loses no bytes and is not duplicated", __FILE__,
+                   __LINE__);
+
+  const std::string orphanStart = "<!-- pockd-context:start -->\nhalf written\n";
+  const std::string orphanMerged = ContainerRuntime::mergeManagedBlock(orphanStart, "v4");
+  checkContains(orphanMerged, "half written", __FILE__, __LINE__);
+  checkEqualString(orphanMerged,
+                   "<!-- pockd-context:start -->\nv4\n<!-- pockd-context:end -->\n\n"
+                   "<!-- pockd-context:start -->\nhalf written\n",
+                   "a start marker with no end marker falls through to prepend", __FILE__,
+                   __LINE__);
+
   pockd::RuntimeConfig runtimeConfig;
   runtimeConfig.hostPtyMode = true;
   runtimeConfig.contextHomePath = workDir + "/symlink-home";
-  pockd::ensureDirectory(runtimeConfig.contextHomePath, 0755);
+  checkTrue(pockd::ensureDirectory(runtimeConfig.contextHomePath, 0755),
+            "create the symlink context home", __FILE__, __LINE__);
   const std::string victim = workDir + "/victim.txt";
   writeTextFile(victim, "secret\n", 0600);
   checkEqualInt(::symlink(victim.c_str(), (runtimeConfig.contextHomePath + "/AGENTS.md").c_str()),
@@ -3094,9 +4016,11 @@ void testManagedContextMerge(const std::string& workDir) {
   pockd::RuntimeConfig dirSymlinkConfig;
   dirSymlinkConfig.hostPtyMode = true;
   dirSymlinkConfig.contextHomePath = workDir + "/symlink-dir-home";
-  pockd::ensureDirectory(dirSymlinkConfig.contextHomePath, 0755);
+  checkTrue(pockd::ensureDirectory(dirSymlinkConfig.contextHomePath, 0755),
+            "create the symlink dir context home", __FILE__, __LINE__);
   const std::string outsideDir = workDir + "/outside-dir";
-  pockd::ensureDirectory(outsideDir, 0755);
+  checkTrue(pockd::ensureDirectory(outsideDir, 0755), "create the outside dir", __FILE__,
+            __LINE__);
   checkEqualInt(::symlink(outsideDir.c_str(), (dirSymlinkConfig.contextHomePath + "/.claude").c_str()),
                 0, "create symlink dir", __FILE__, __LINE__);
   ContainerRuntime dirSymlinkRuntime(dirSymlinkConfig);
@@ -3108,7 +4032,8 @@ void testManagedContextMerge(const std::string& workDir) {
   pockd::RuntimeConfig tmpSymlinkConfig;
   tmpSymlinkConfig.hostPtyMode = true;
   tmpSymlinkConfig.contextHomePath = workDir + "/symlink-tmp-home";
-  pockd::ensureDirectory(tmpSymlinkConfig.contextHomePath, 0755);
+  checkTrue(pockd::ensureDirectory(tmpSymlinkConfig.contextHomePath, 0755),
+            "create the symlink tmp context home", __FILE__, __LINE__);
   const std::string tmpVictim = workDir + "/tmp-victim.txt";
   writeTextFile(tmpVictim, "intact\n", 0600);
   checkEqualInt(
@@ -3343,13 +4268,12 @@ void testSelfUpdateSupport(const std::string& workDir) {
              "a regular file is not a state directory", __FILE__, __LINE__);
 
   std::string stagedPath;
-  int stagedFd = -1;
+  pockd::UniqueFd stagedFd;
   std::string error;
   checkTrue(SelfUpdate::createStagedFile(stageDir, stagedPath, stagedFd, error),
             "stage a file inside the state directory", __FILE__, __LINE__);
-  if (stagedFd >= 0) {
-    ::close(stagedFd);
-  }
+  checkTrue(stagedFd.valid(), "the staged file descriptor is open", __FILE__, __LINE__);
+  stagedFd.reset();
   checkContains(stagedPath, stageDir + "/pockd.update.", __FILE__, __LINE__);
   struct stat stagedInfo {};
   checkTrue(::stat(stagedPath.c_str(), &stagedInfo) == 0, "the staged file exists", __FILE__,
@@ -3710,6 +4634,447 @@ void testResizeRootfs(const std::string& workDir) {
   }
 }
 
+void testLogRotation(const std::string& workDir) {
+  gCurrentTest = "LogRotation";
+
+  const std::string base = workDir + "/logs";
+  checkTrue(pockd::ensureDirectory(base, 0700), "create the log work directory", __FILE__,
+            __LINE__);
+
+  checkEqualInt(static_cast<long long>(pockd::LogSink::clampMaxBytes(1)),
+                static_cast<long long>(pockd::LogSink::kMinMaxBytes),
+                "clampMaxBytes raises a tiny cap", __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(pockd::LogSink::clampMaxBytes(99999999999ULL)),
+                static_cast<long long>(pockd::LogSink::kMaxMaxBytes),
+                "clampMaxBytes lowers an oversize cap", __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(pockd::LogSink::clampMaxBytes(0)), 0,
+                "a zero cap stays zero", __FILE__, __LINE__);
+  checkEqualInt(pockd::LogSink::clampKeep(0), 1, "clampKeep raises zero", __FILE__, __LINE__);
+  checkEqualInt(pockd::LogSink::clampKeep(9), pockd::LogSink::kMaxKeep, "clampKeep lowers nine",
+                __FILE__, __LINE__);
+
+  std::string collision;
+  checkTrue(pockd::LogSink::pathCollides(base + "/run/pockd.log", base + "/run", base + "/token",
+                                         base + "/rootfs.img", collision),
+            "a log path inside the bridge runtime directory is refused", __FILE__, __LINE__);
+  checkContains(collision, "bridge runtime directory", __FILE__, __LINE__);
+  collision.clear();
+  checkTrue(pockd::LogSink::pathCollides(base + "/token", base + "/run", base + "/token",
+                                         base + "/rootfs.img", collision),
+            "a log path equal to the token file is refused", __FILE__, __LINE__);
+  collision.clear();
+  checkTrue(pockd::LogSink::pathCollides(base + "/rootfs.img", base + "/run", base + "/token",
+                                         base + "/rootfs.img", collision),
+            "a log path equal to the rootfs is refused", __FILE__, __LINE__);
+  collision.clear();
+  checkFalse(pockd::LogSink::pathCollides(base + "/pockd.log", base + "/run", base + "/token",
+                                          base + "/rootfs.img", collision),
+             "a sibling log path is accepted", __FILE__, __LINE__);
+
+  const std::size_t cap = pockd::LogSink::kMinMaxBytes;
+  const std::string chunk(cap + 16384u, 'x');
+  const std::string symlinkPath = base + "/symlinked.log";
+  const std::string fifoPath = base + "/fifo.log";
+  const std::string plainPath = base + "/plain.log";
+  const std::string cappedPath = base + "/capped.log";
+  const std::string keep3Path = base + "/keep3.log";
+  const std::string uncappedPath = base + "/uncapped.log";
+  const std::string throttlePath = base + "/throttle.log";
+  const std::string legacyPath = base + "/legacy.log";
+  const std::string oversizedGenerationPath = base + "/oversized.log";
+  checkTrue(::symlink("/tmp/pockd-log-sink-target", symlinkPath.c_str()) == 0,
+            "stage a symlinked log path", __FILE__, __LINE__);
+  checkTrue(::mkfifo(fifoPath.c_str(), 0600) == 0, "stage a fifo log path", __FILE__, __LINE__);
+
+  const int savedOut = ::dup(STDOUT_FILENO);
+  const int savedErr = ::dup(STDERR_FILENO);
+
+  std::string symlinkError;
+  std::string fifoError;
+  std::string plainError;
+  bool symlinkOpened = false;
+  bool fifoOpened = false;
+  bool plainOpened = false;
+  bool plainIsCloexec = false;
+  bool stdoutIsCloexec = true;
+  bool stderrIsCloexec = true;
+  std::size_t smallSize = 0;
+  bool smallRotated = false;
+  bool smallHasGeneration = false;
+  bool cappedRotated = false;
+  std::string cappedGenerationBody;
+  std::size_t cappedFreshSize = 0;
+  int boundedGenerations = 0;
+  bool boundedOverflow = false;
+  std::size_t boundedLive = 0;
+  std::size_t boundedFirst = 0;
+  bool keep3First = false;
+  bool keep3Second = false;
+  bool keep3Third = false;
+  bool keep3Fourth = false;
+  bool uncappedRotated = false;
+  std::size_t uncappedSize = 0;
+  int throttledRotations = 0;
+  bool legacyOpened = false;
+  std::size_t legacyLiveSize = 0;
+  bool legacyPromoted = false;
+  bool oversizedOpened = false;
+  bool oversizedGenerationKept = false;
+  bool oversizedFreshGenerationKept = false;
+  bool sinkFdAboveStderr = false;
+
+  {
+    pockd::LogSink sink;
+    symlinkOpened = sink.open(symlinkPath, cap, 1, symlinkError);
+    fifoOpened = sink.open(fifoPath, cap, 1, fifoError);
+
+    plainOpened = sink.open(plainPath, cap, 1, plainError);
+    if (plainOpened) {
+      std::fprintf(stderr, "pockd: log sink smoke line\n");
+      std::fflush(stderr);
+      const int sinkFlags = ::fcntl(sink.descriptor(), F_GETFD, 0);
+      plainIsCloexec = sinkFlags >= 0 && (sinkFlags & FD_CLOEXEC) != 0;
+      const int outFlags = ::fcntl(STDOUT_FILENO, F_GETFD, 0);
+      const int errFlags = ::fcntl(STDERR_FILENO, F_GETFD, 0);
+      stdoutIsCloexec = outFlags < 0 || (outFlags & FD_CLOEXEC) != 0;
+      stderrIsCloexec = errFlags < 0 || (errFlags & FD_CLOEXEC) != 0;
+      std::fprintf(stderr, "%s", std::string(1024, 'a').c_str());
+      std::fflush(stderr);
+      smallRotated = sink.maybeRotate(true);
+      smallSize = fileSize(plainPath);
+      smallHasGeneration = ::access((plainPath + ".1").c_str(), F_OK) == 0;
+    }
+    sink.close();
+  }
+
+  {
+    pockd::LogSink sink;
+    std::string error;
+    if (sink.open(cappedPath, cap, 1, error)) {
+      std::fprintf(stderr, "%s", chunk.c_str());
+      std::fflush(stderr);
+      cappedRotated = sink.maybeRotate(true);
+      readWholeFile(cappedPath + ".1", cappedGenerationBody);
+      cappedFreshSize = fileSize(cappedPath);
+      for (int round = 0; round < 20; ++round) {
+        std::fprintf(stderr, "%s", chunk.c_str());
+        std::fflush(stderr);
+        std::ignore = sink.maybeRotate(true);
+      }
+      boundedLive = fileSize(cappedPath);
+      boundedFirst = fileSize(cappedPath + ".1");
+      boundedGenerations = ::access((cappedPath + ".1").c_str(), F_OK) == 0 ? 1 : 0;
+      boundedOverflow = ::access((cappedPath + ".2").c_str(), F_OK) == 0;
+    }
+    sink.close();
+  }
+
+  {
+    pockd::LogSink sink;
+    std::string error;
+    if (sink.open(throttlePath, cap, 1, error)) {
+      std::fprintf(stderr, "%s", chunk.c_str());
+      std::fflush(stderr);
+      if (sink.maybeRotate(false)) {
+        throttledRotations += 1;
+      }
+      std::fprintf(stderr, "%s", chunk.c_str());
+      std::fflush(stderr);
+      if (sink.maybeRotate(false)) {
+        throttledRotations += 1;
+      }
+    }
+    sink.close();
+  }
+
+  {
+    pockd::LogSink sink;
+    std::string error;
+    if (sink.open(keep3Path, cap, 3, error)) {
+      for (int round = 0; round < 3; ++round) {
+        std::fprintf(stderr, "%s", chunk.c_str());
+        std::fflush(stderr);
+        std::ignore = sink.maybeRotate(true);
+      }
+      keep3First = ::access((keep3Path + ".1").c_str(), F_OK) == 0;
+      keep3Second = ::access((keep3Path + ".2").c_str(), F_OK) == 0;
+      keep3Third = ::access((keep3Path + ".3").c_str(), F_OK) == 0;
+      keep3Fourth = ::access((keep3Path + ".4").c_str(), F_OK) == 0;
+    }
+    sink.close();
+  }
+
+  {
+    pockd::LogSink sink;
+    std::string error;
+    if (sink.open(uncappedPath, 0, 1, error)) {
+      std::fprintf(stderr, "%s", chunk.c_str());
+      std::fflush(stderr);
+      uncappedRotated = sink.maybeRotate(true);
+      uncappedSize = fileSize(uncappedPath);
+    }
+    sink.close();
+  }
+
+  {
+    writeTextFile(legacyPath, std::string(cap * 4u, 'L'), 0600);
+    writeTextFile(legacyPath + ".1", std::string(cap * 4u, 'G'), 0600);
+    pockd::LogSink sink;
+    std::string error;
+    legacyOpened = sink.open(legacyPath, cap, 1, error);
+    if (legacyOpened) {
+      sinkFdAboveStderr = sink.descriptor() > STDERR_FILENO;
+      legacyLiveSize = fileSize(legacyPath);
+      std::ignore = sink.maybeRotate(true);
+      legacyPromoted = ::access((legacyPath + ".1").c_str(), F_OK) == 0;
+    }
+    sink.close();
+  }
+
+  {
+    writeTextFile(oversizedGenerationPath + ".1", std::string(cap * 4u, 'O'), 0600);
+    pockd::LogSink sink;
+    std::string error;
+    oversizedOpened = sink.open(oversizedGenerationPath, cap, 1, error);
+    if (oversizedOpened) {
+      oversizedGenerationKept = ::access((oversizedGenerationPath + ".1").c_str(), F_OK) == 0;
+      std::fprintf(stderr, "%s", chunk.c_str());
+      std::fflush(stderr);
+      std::ignore = sink.maybeRotate(true);
+      oversizedFreshGenerationKept =
+          ::access((oversizedGenerationPath + ".1").c_str(), F_OK) == 0;
+    }
+    sink.close();
+  }
+
+  ::dup2(savedOut, STDOUT_FILENO);
+  ::dup2(savedErr, STDERR_FILENO);
+  ::close(savedOut);
+  ::close(savedErr);
+
+  checkFalse(symlinkOpened, "a symlinked log path is refused", __FILE__, __LINE__);
+  checkContains(symlinkError, symlinkPath, __FILE__, __LINE__);
+  checkFalse(fifoOpened, "a fifo log path is refused without blocking", __FILE__, __LINE__);
+  checkContains(fifoError, fifoPath, __FILE__, __LINE__);
+
+  checkTrue(plainOpened, "a regular log path opens", __FILE__, __LINE__);
+  std::string plainBody;
+  readWholeFile(plainPath, plainBody);
+  checkContains(plainBody, "pockd: log sink smoke line", __FILE__, __LINE__);
+  checkTrue(plainIsCloexec, "the sink keeps its own descriptor close-on-exec", __FILE__, __LINE__);
+  checkFalse(stdoutIsCloexec, "stdout survives exec", __FILE__, __LINE__);
+  checkFalse(stderrIsCloexec, "stderr survives exec", __FILE__, __LINE__);
+  checkFalse(smallRotated, "a log below the cap does not rotate", __FILE__, __LINE__);
+  checkFalse(smallHasGeneration, "no generation file appears below the cap", __FILE__, __LINE__);
+  checkTrue(smallSize > 1024, "the log keeps growing below the cap", __FILE__, __LINE__);
+
+  checkTrue(cappedRotated, "a log above the cap rotates once", __FILE__, __LINE__);
+  checkTrue(cappedGenerationBody.size() >= chunk.size(),
+            "the rotated generation keeps the bytes that overflowed", __FILE__, __LINE__);
+  checkTrue(cappedFreshSize > 0 && cappedFreshSize < cap,
+            "the live log is small and fresh after a rotation", __FILE__, __LINE__);
+  checkEqualInt(boundedGenerations, 1, "keep = 1 retains exactly one generation", __FILE__,
+                __LINE__);
+  checkFalse(boundedOverflow, "keep = 1 never creates a second generation", __FILE__, __LINE__);
+  checkTrue(boundedLive < 2 * cap, "the live log stays under twice the cap", __FILE__, __LINE__);
+  checkTrue(boundedFirst < 2 * cap, "the generation stays under twice the cap", __FILE__,
+            __LINE__);
+  checkEqualInt(throttledRotations, 1, "the rotate check is throttled to one pass per interval",
+                __FILE__, __LINE__);
+
+  checkTrue(keep3First, "keep = 3 retains the first generation", __FILE__, __LINE__);
+  checkTrue(keep3Second, "keep = 3 retains the second generation", __FILE__, __LINE__);
+  checkTrue(keep3Third, "keep = 3 retains the third generation", __FILE__, __LINE__);
+  checkFalse(keep3Fourth, "keep = 3 never creates a fourth generation", __FILE__, __LINE__);
+
+  checkFalse(uncappedRotated, "a zero cap disables rotation", __FILE__, __LINE__);
+  checkTrue(uncappedSize >= chunk.size(), "a zero cap lets the log grow past any threshold",
+            __FILE__, __LINE__);
+  checkTrue(::access((uncappedPath + ".1").c_str(), F_OK) != 0,
+            "a zero cap never creates a generation", __FILE__, __LINE__);
+
+  checkTrue(legacyOpened, "a legacy oversized log opens", __FILE__, __LINE__);
+  checkTrue(sinkFdAboveStderr, "the sink descriptor never aliases a standard descriptor",
+            __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(legacyLiveSize), 0,
+                "a legacy log past the disk bound is recycled at open instead of promoted",
+                __FILE__, __LINE__);
+  checkFalse(legacyPromoted,
+             "a legacy oversized generation is never kept as the retained generation", __FILE__,
+             __LINE__);
+
+  checkTrue(oversizedOpened, "a log with an oversized generation opens", __FILE__, __LINE__);
+  checkFalse(oversizedGenerationKept, "an oversized generation is unlinked at open", __FILE__,
+             __LINE__);
+  checkTrue(oversizedFreshGenerationKept,
+            "an ordinary overflow generation is still retained after a rotation", __FILE__,
+            __LINE__);
+
+  std::string nestedCollision;
+  checkTrue(pockd::ensureDirectory(base + "/nested", 0700), "create a nested log directory",
+            __FILE__, __LINE__);
+  checkTrue(pockd::LogSink::pathCollides(base + "/nested/../nested/pockd.log", base + "/nested",
+                                         base + "/token", base + "/rootfs.img", nestedCollision),
+            "a non-canonical path inside the bridge runtime directory is refused", __FILE__,
+            __LINE__);
+  nestedCollision.clear();
+  checkTrue(pockd::LogSink::pathCollides(base + "/nested//pockd.log", base + "/nested",
+                                         base + "/token", base + "/rootfs.img", nestedCollision),
+            "a doubled slash cannot defeat the bridge runtime directory check", __FILE__,
+            __LINE__);
+  nestedCollision.clear();
+  checkTrue(pockd::LogSink::pathCollides(base + "/nested/pockd.log", base + "/nested/../nested",
+                                         base + "/token", base + "/rootfs.img", nestedCollision),
+            "a non-canonical runtime directory still contains the log file", __FILE__, __LINE__);
+  nestedCollision.clear();
+  checkFalse(pockd::LogSink::pathCollides(base + "/nested/pockd.log", base + "/run",
+                                          base + "/token", base + "/rootfs.img", nestedCollision),
+             "an unrelated nested log path is accepted", __FILE__, __LINE__);
+
+  checkEqualInt(static_cast<long long>(pockd::LogSink::diskBoundFor(cap, 1)),
+                static_cast<long long>(cap) * 2, "the disk bound is (keep + 1) times the cap",
+                __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(pockd::LogSink::diskBoundFor(0, 1)), 0,
+                "a zero cap has no disk bound", __FILE__, __LINE__);
+}
+
+void testContainerInitStdioFailsClosed(const std::string& workDir) {
+  gCurrentTest = "ContainerInitStdioFailsClosed";
+  using pockd::ContainerRuntime;
+
+  const std::string probePath = workDir + "/stdio-probe";
+  checkTrue(pockd::ensureDirectory(probePath, 0700), "create the stdio probe directory", __FILE__,
+            __LINE__);
+  const std::string closedReport = probePath + "/closed.txt";
+  const std::string nullReport = probePath + "/null.txt";
+
+  struct stat nullInfo {};
+  checkTrue(::stat("/dev/null", &nullInfo) == 0, "the host exposes /dev/null", __FILE__, __LINE__);
+
+  const pid_t closedChild = ::fork();
+  checkTrue(closedChild >= 0, "fork the fail-closed probe", __FILE__, __LINE__);
+  if (closedChild == 0) {
+    const int report = ::open(closedReport.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (report < 0) {
+      ::_exit(90);
+    }
+    ContainerRuntime::replaceStandardDescriptors(-1);
+    int open = 0;
+    for (int fd = 0; fd <= STDERR_FILENO; ++fd) {
+      if (::fcntl(fd, F_GETFD, 0) >= 0) {
+        open += 1;
+      }
+    }
+    const std::string line = "open=" + std::to_string(open) + "\n";
+    (void)::write(report, line.c_str(), line.size());
+    ::close(report);
+    ::_exit(0);
+  }
+  int closedStatus = 0;
+  ::waitpid(closedChild, &closedStatus, 0);
+  checkTrue(WIFEXITED(closedStatus) && WEXITSTATUS(closedStatus) == 0,
+            "the fail-closed probe exits cleanly", __FILE__, __LINE__);
+  std::string closedBody;
+  readWholeFile(closedReport, closedBody);
+  checkEqualString(closedBody, "open=0\n",
+                   "a missing /dev/null leaves no standard descriptor mapped to the host log",
+                   __FILE__, __LINE__);
+
+  const pid_t nullChild = ::fork();
+  checkTrue(nullChild >= 0, "fork the /dev/null probe", __FILE__, __LINE__);
+  if (nullChild == 0) {
+    const int report = ::open(nullReport.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (report < 0) {
+      ::_exit(90);
+    }
+    ContainerRuntime::replaceStandardDescriptors(::open("/dev/null", O_RDWR | O_CLOEXEC));
+    int matched = 0;
+    for (int fd = 0; fd <= STDERR_FILENO; ++fd) {
+      struct stat info {};
+      if (::fstat(fd, &info) == 0 && S_ISCHR(info.st_mode) && info.st_rdev == nullInfo.st_rdev) {
+        matched += 1;
+      }
+    }
+    const std::string line = "matched=" + std::to_string(matched) + "\n";
+    (void)::write(report, line.c_str(), line.size());
+    ::close(report);
+    ::_exit(0);
+  }
+  int nullStatus = 0;
+  ::waitpid(nullChild, &nullStatus, 0);
+  checkTrue(WIFEXITED(nullStatus) && WEXITSTATUS(nullStatus) == 0,
+            "the /dev/null probe exits cleanly", __FILE__, __LINE__);
+  std::string nullBody;
+  readWholeFile(nullReport, nullBody);
+  checkEqualString(nullBody, "matched=3\n",
+                   "every standard descriptor is redirected to /dev/null when it opens", __FILE__,
+                   __LINE__);
+}
+
+void testUniqueFd() {
+  gCurrentTest = "UniqueFd";
+  using pockd::UniqueFd;
+
+  const UniqueFd empty;
+  checkFalse(empty.valid(), "a default UniqueFd is invalid", __FILE__, __LINE__);
+  checkEqualInt(empty.get(), -1, "a default UniqueFd holds -1", __FILE__, __LINE__);
+  checkFalse(static_cast<bool>(empty), "a default UniqueFd is falsy", __FILE__, __LINE__);
+
+  int pipeFds[2] = {-1, -1};
+  checkEqualInt(::pipe(pipeFds), 0, "create the probe pipe", __FILE__, __LINE__);
+  const int readEnd = pipeFds[0];
+  const int writeEnd = pipeFds[1];
+
+  {
+    UniqueFd owner(writeEnd);
+    checkTrue(owner.valid(), "an adopted descriptor is valid", __FILE__, __LINE__);
+    checkTrue(static_cast<bool>(owner), "an adopted descriptor is truthy", __FILE__, __LINE__);
+    checkEqualInt(owner.get(), writeEnd, "get returns the adopted descriptor", __FILE__,
+                  __LINE__);
+
+    UniqueFd moved(std::move(owner));
+    checkEqualInt(moved.get(), writeEnd, "the move constructor transfers the descriptor",
+                  __FILE__, __LINE__);
+    checkFalse(owner.valid(), "the moved from descriptor is released", __FILE__, __LINE__);
+
+    UniqueFd target;
+    target = std::move(moved);
+    checkEqualInt(target.get(), writeEnd, "move assignment transfers the descriptor", __FILE__,
+                  __LINE__);
+    checkFalse(moved.valid(), "move assignment releases the source", __FILE__, __LINE__);
+
+    UniqueFd& alias = target;
+    alias = std::move(target);
+    checkEqualInt(target.get(), writeEnd, "self move keeps the descriptor", __FILE__, __LINE__);
+    checkEqualInt(::fcntl(target.get(), F_GETFD), 0, "self move does not close the descriptor",
+                  __FILE__, __LINE__);
+
+    const int released = target.release();
+    checkEqualInt(released, writeEnd, "release hands back the descriptor", __FILE__, __LINE__);
+    checkFalse(target.valid(), "release clears the wrapper", __FILE__, __LINE__);
+    checkEqualInt(::fcntl(released, F_GETFD), 0, "a released descriptor stays open", __FILE__,
+                  __LINE__);
+    target.reset(released);
+    checkEqualInt(target.get(), writeEnd, "reset adopts the descriptor again", __FILE__,
+                  __LINE__);
+    target.reset(released);
+    checkEqualInt(::fcntl(released, F_GETFD), 0, "resetting to the same descriptor keeps it open",
+                  __FILE__, __LINE__);
+  }
+
+  checkEqualInt(::fcntl(writeEnd, F_GETFD), -1,
+                "leaving the scope closes the owned descriptor", __FILE__, __LINE__);
+  char scratch[4] = {0};
+  checkEqualInt(static_cast<long long>(::read(readEnd, scratch, sizeof(scratch))), 0,
+                "the pipe read end sees end of file after the writer closes", __FILE__, __LINE__);
+
+  UniqueFd keeper(readEnd);
+  keeper.reset();
+  checkFalse(keeper.valid(), "reset without an argument clears the wrapper", __FILE__, __LINE__);
+  checkEqualInt(::fcntl(readEnd, F_GETFD), -1, "reset closes the previous descriptor", __FILE__,
+                __LINE__);
+}
+
 void testSanitizeDiagnostic() {
   gCurrentTest = "SanitizeDiagnostic";
   using pockd::ContainerRuntime;
@@ -3857,9 +5222,10 @@ void testEd25519() {
 
   unsigned char malleableKey[pockd::kEd25519PublicKeySize] = {0};
   unsigned char malleable[pockd::kEd25519SignatureSize] = {0};
-  pockd::SelfUpdate::decodeHexLower("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af"
-                                    "4660c",
-                                    malleableKey, sizeof(malleableKey));
+  checkTrue(pockd::SelfUpdate::decodeHexLower(
+                "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c", malleableKey,
+                sizeof(malleableKey)),
+            "decode the malleable public key", __FILE__, __LINE__);
   checkTrue(pockd::SelfUpdate::decodeHexLower(
                 "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69daf52db7415978abc6"
                 "1b2c2eb6aeebfca0387b2eaeb4302aeeb00d291612bb0c10",
@@ -3907,6 +5273,426 @@ void testEd25519() {
             "pinned release key is a valid curve point", __FILE__, __LINE__);
 }
 
+void testKitProbeReply() {
+  gCurrentTest = "KitProbeReply";
+  using pockd::BridgeValidator;
+  std::string payload;
+  std::string error;
+
+  const std::string sample =
+      "{\"schema\":1,\"helper_version\":1,\"catalog_version\":1,\"distro\":\"debian\","
+      "\"libc\":\"glibc\",\"node_major\":20,\"npm_prefix\":\"/home/pockd/.local\","
+      "\"free_bytes\":4123456789,\"free_inodes\":120344,\"sudo_usable\":true,"
+      "\"kits\":[{\"id\":\"codex\",\"installed\":false}]}";
+  checkTrue(BridgeValidator::parseKitProbeReply(sample + "\n", payload, error),
+            "a single json line is accepted", __FILE__, __LINE__);
+  checkEqualString(payload, sample, "the trimmed payload is passed through", __FILE__, __LINE__);
+
+  checkFalse(BridgeValidator::parseKitProbeReply("", payload, error), "empty output is refused",
+             __FILE__, __LINE__);
+  checkFalse(BridgeValidator::parseKitProbeReply("   \n\t ", payload, error),
+             "whitespace only output is refused", __FILE__, __LINE__);
+  checkFalse(BridgeValidator::parseKitProbeReply(sample + "\nOK {\"schema\":1}", payload, error),
+            "a smuggled second reply line is refused", __FILE__, __LINE__);
+  checkContains(error, "single json line", __FILE__, __LINE__);
+  checkFalse(BridgeValidator::parseKitProbeReply("[1,2,3]", payload, error),
+             "a json array is refused", __FILE__, __LINE__);
+  checkFalse(BridgeValidator::parseKitProbeReply("{\"kits\":[]}", payload, error),
+             "a reply without schema is refused", __FILE__, __LINE__);
+  checkFalse(BridgeValidator::parseKitProbeReply("not json at all", payload, error),
+             "non json output is refused", __FILE__, __LINE__);
+  const std::string oversized =
+      "{\"schema\":1,\"pad\":\"" + repeatString('a', 20000) + "\"}";
+  checkFalse(BridgeValidator::parseKitProbeReply(oversized, payload, error),
+             "an oversized reply is refused", __FILE__, __LINE__);
+  checkContains(error, "exceeds", __FILE__, __LINE__);
+}
+
+void testKitHelperEmbedded() {
+  gCurrentTest = "KitHelperEmbedded";
+  checkTrue(pockd::kKitHelperVersion >= 1, "the embedded helper declares a version", __FILE__,
+            __LINE__);
+  checkEqualInt(pockd::ContainerRuntime::parseKitHelperVersion(pockd::kKitHelperScript),
+                pockd::kKitHelperVersion, "the embedded script header matches the constant",
+                __FILE__, __LINE__);
+  checkEqualString(pockd::sha256Hex(pockd::kKitHelperScript), pockd::kKitHelperSha256,
+                   "the generated sha256 matches the embedded script", __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(std::string(pockd::kKitHelperScript).size()),
+                static_cast<long long>(pockd::kKitHelperScriptBytes), "embedded byte count",
+                __FILE__, __LINE__);
+  checkEqualInt(pockd::ContainerRuntime::parseKitHelperVersion("nothing here"), -1,
+                "a script without the version marker reports -1", __FILE__, __LINE__);
+  checkEqualInt(pockd::ContainerRuntime::parseKitHelperVersion("X = HELPER_VERSION = 9\n"), -1,
+                "an indented or embedded marker is ignored", __FILE__, __LINE__);
+  checkEqualInt(pockd::ContainerRuntime::parseKitHelperVersion("a=1\nHELPER_VERSION = 42\nb=2\n"),
+                42, "the marker is parsed at line start", __FILE__, __LINE__);
+
+  const char* repoPath = std::getenv("POCKD_TEST_KIT_HELPER");
+  checkTrue(repoPath != nullptr && repoPath[0] != '\0',
+            "POCKD_TEST_KIT_HELPER points at rootfs/bin/pockd-kit", __FILE__, __LINE__);
+  if (repoPath == nullptr || repoPath[0] == '\0') {
+    return;
+  }
+  std::string onDisk;
+  const int fd = ::open(repoPath, O_RDONLY);
+  checkTrue(fd >= 0, "the repository helper script is readable", __FILE__, __LINE__);
+  if (fd < 0) {
+    return;
+  }
+  char buffer[4096];
+  while (true) {
+    const ssize_t received = ::read(fd, buffer, sizeof(buffer));
+    if (received <= 0) {
+      break;
+    }
+    onDisk.append(buffer, static_cast<std::size_t>(received));
+  }
+  ::close(fd);
+  checkEqualString(pockd::sha256Hex(onDisk), pockd::kKitHelperSha256,
+                   "the committed header is not stale against rootfs/bin/pockd-kit", __FILE__,
+                   __LINE__);
+}
+
+void testKitHelperInstall(const std::string& workDir) {
+  gCurrentTest = "KitHelperInstall";
+  using pockd::ContainerRuntime;
+
+  pockd::RuntimeConfig config;
+  config.hostPtyMode = false;
+  config.mount.mountPoint = workDir + "/kit-rootfs";
+  checkTrue(pockd::ensureDirectory(config.mount.mountPoint, 0755), "create the fixture rootfs",
+            __FILE__, __LINE__);
+  ContainerRuntime runtime(config);
+  std::string error;
+
+  checkEqualInt(runtime.installedKitHelperVersion(), -1, "a fresh rootfs has no helper", __FILE__,
+                __LINE__);
+  checkTrue(runtime.installKitHelper(error), "installKitHelper writes the helper", __FILE__,
+            __LINE__);
+  const std::string helperPath = config.mount.mountPoint + "/usr/local/bin/pockd-kit";
+  struct stat info {};
+  checkTrue(::lstat(helperPath.c_str(), &info) == 0 && S_ISREG(info.st_mode),
+            "the helper is a regular file", __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(info.st_mode & 0777), 0755, "the helper mode is 0755",
+                __FILE__, __LINE__);
+  checkEqualInt(runtime.installedKitHelperVersion(), pockd::kKitHelperVersion,
+                "the installed helper reports the embedded version", __FILE__, __LINE__);
+  checkTrue(runtime.installKitHelper(error), "an equal version is left alone", __FILE__, __LINE__);
+
+  checkTrue(writeTextFile(helperPath, "HELPER_VERSION = 0\n", 0755), "downgrade the helper",
+            __FILE__, __LINE__);
+  checkEqualInt(runtime.installedKitHelperVersion(), 0, "the downgraded helper is detected",
+                __FILE__, __LINE__);
+  checkTrue(runtime.installKitHelper(error), "a lower version is upgraded", __FILE__, __LINE__);
+  checkEqualInt(runtime.installedKitHelperVersion(), pockd::kKitHelperVersion,
+                "the upgrade restored the embedded version", __FILE__, __LINE__);
+
+  pockd::RuntimeConfig symlinkConfig;
+  symlinkConfig.hostPtyMode = false;
+  symlinkConfig.mount.mountPoint = workDir + "/kit-symlink-rootfs";
+  checkTrue(pockd::ensureDirectory(symlinkConfig.mount.mountPoint + "/usr/local/bin", 0755),
+            "create the symlink fixture tree", __FILE__, __LINE__);
+  const std::string victim = workDir + "/kit-victim.txt";
+  checkTrue(writeTextFile(victim, "intact\n", 0600), "write the victim file", __FILE__, __LINE__);
+  checkEqualInt(::symlink(victim.c_str(),
+                          (symlinkConfig.mount.mountPoint + "/usr/local/bin/pockd-kit").c_str()),
+                0, "plant a symlink at the helper path", __FILE__, __LINE__);
+  ContainerRuntime symlinkRuntime(symlinkConfig);
+  checkFalse(symlinkRuntime.installKitHelper(error), "a planted symlink is refused", __FILE__,
+             __LINE__);
+  std::string victimContent;
+  const int vfd = ::open(victim.c_str(), O_RDONLY);
+  if (vfd >= 0) {
+    char vbuf[64] = {0};
+    const ssize_t vn = ::read(vfd, vbuf, sizeof(vbuf) - 1);
+    ::close(vfd);
+    if (vn > 0) {
+      victimContent.assign(vbuf, static_cast<std::size_t>(vn));
+    }
+  }
+  checkEqualString(victimContent, "intact\n", "the symlink target is untouched", __FILE__,
+                   __LINE__);
+
+  pockd::RuntimeConfig hostConfig;
+  hostConfig.hostPtyMode = true;
+  ContainerRuntime hostRuntime(hostConfig);
+  checkTrue(hostRuntime.installKitHelper(error), "host-pty mode installs nothing and succeeds",
+            __FILE__, __LINE__);
+  std::string probeOutput;
+  checkFalse(hostRuntime.runKitProbe(false, probeOutput, error),
+             "runKitProbe refuses host-pty mode", __FILE__, __LINE__);
+  checkContains(error, "host-pty", __FILE__, __LINE__);
+}
+
+void testHandoffHelperInstall(const std::string& workDir) {
+  gCurrentTest = "HandoffHelperInstall";
+  using pockd::ContainerRuntime;
+
+  const std::string_view embedded(reinterpret_cast<const char*>(pockd::kHandoffHelperData),
+                                  pockd::kHandoffHelperBytes);
+  checkTrue(pockd::kHandoffHelperBytes > 4096, "embedded handoff bundle is non-trivial", __FILE__,
+            __LINE__);
+  checkEqualString(pockd::sha256Hex(embedded), pockd::kHandoffHelperSha256,
+                   "embedded handoff sha256 matches bytes", __FILE__, __LINE__);
+
+  pockd::RuntimeConfig config;
+  config.hostPtyMode = false;
+  config.mount.mountPoint = workDir + "/handoff-rootfs";
+  checkTrue(pockd::ensureDirectory(config.mount.mountPoint, 0755),
+            "create the handoff fixture rootfs", __FILE__, __LINE__);
+  ContainerRuntime runtime(config);
+  std::string error;
+
+  checkFalse(runtime.handoffHelperMatches(), "fresh rootfs lacks handoff helper", __FILE__,
+             __LINE__);
+  checkTrue(runtime.installHandoffHelper(error), "installHandoffHelper writes the zipapp",
+            __FILE__, __LINE__);
+  const std::string helperPath = config.mount.mountPoint + "/usr/local/bin/pockd-handoff";
+  struct stat info {};
+  checkTrue(::lstat(helperPath.c_str(), &info) == 0 && S_ISREG(info.st_mode),
+            "handoff helper is a regular file", __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(info.st_mode & 0777), 0755,
+                "handoff helper mode is 0755", __FILE__, __LINE__);
+  checkTrue(runtime.handoffHelperMatches(), "installed handoff helper matches sha256", __FILE__,
+            __LINE__);
+  checkTrue(runtime.installHandoffHelper(error), "matching handoff helper is left alone", __FILE__,
+            __LINE__);
+
+  checkTrue(writeTextFile(helperPath, "#!/usr/bin/env python3\nprint('stale')\n", 0755),
+            "plant stale handoff script", __FILE__, __LINE__);
+  checkFalse(runtime.handoffHelperMatches(), "stale handoff script is detected", __FILE__,
+             __LINE__);
+  checkTrue(runtime.installHandoffHelper(error), "stale handoff script is upgraded", __FILE__,
+            __LINE__);
+  checkTrue(runtime.handoffHelperMatches(), "upgraded handoff helper matches sha256", __FILE__,
+            __LINE__);
+
+  pockd::RuntimeConfig symlinkConfig;
+  symlinkConfig.hostPtyMode = false;
+  symlinkConfig.mount.mountPoint = workDir + "/handoff-symlink-rootfs";
+  checkTrue(pockd::ensureDirectory(symlinkConfig.mount.mountPoint + "/usr/local/bin", 0755),
+            "create handoff symlink fixture tree", __FILE__, __LINE__);
+  const std::string victim = workDir + "/handoff-victim.txt";
+  checkTrue(writeTextFile(victim, "untouched\n", 0600), "write handoff victim file", __FILE__,
+            __LINE__);
+  checkEqualInt(::symlink(victim.c_str(),
+                          (symlinkConfig.mount.mountPoint + "/usr/local/bin/pockd-handoff").c_str()),
+                0, "plant symlink at handoff helper path", __FILE__, __LINE__);
+  ContainerRuntime symlinkRuntime(symlinkConfig);
+  checkFalse(symlinkRuntime.installHandoffHelper(error), "planted handoff symlink is refused",
+             __FILE__, __LINE__);
+
+  pockd::RuntimeConfig hostConfig;
+  hostConfig.hostPtyMode = true;
+  ContainerRuntime hostRuntime(hostConfig);
+  checkTrue(hostRuntime.installHandoffHelper(error), "host-pty mode skips handoff helper",
+            __FILE__, __LINE__);
+}
+
+void testBridgeHelpersInstall(const std::string& workDir) {
+  gCurrentTest = "BridgeHelpersInstall";
+  using pockd::ContainerRuntime;
+
+  checkEqualInt(static_cast<long long>(pockd::kBridgeHelperCount), 6,
+                "six embedded bridge helpers", __FILE__, __LINE__);
+
+  const char* repoBinDir = std::getenv("POCKD_TEST_ROOTFS_BIN");
+  checkTrue(repoBinDir != nullptr && repoBinDir[0] != '\0',
+            "POCKD_TEST_ROOTFS_BIN points at rootfs/bin", __FILE__, __LINE__);
+
+  bool sawBridgePy = false;
+  bool sawOpenUrl = false;
+  bool sawNotify = false;
+  bool sawAsk = false;
+  bool sawKeepAwake = false;
+  bool sawXdgOpen = false;
+  for (std::size_t index = 0; index < pockd::kBridgeHelperCount; ++index) {
+    const pockd::BridgeHelperSpec& spec = pockd::kBridgeHelpers[index];
+    const std::string name(spec.fileName);
+    const std::string_view embedded(spec.data, spec.size);
+    checkTrue(spec.size > 0 && spec.size <= pockd::kBridgeHelperMaxBytes,
+              "embedded bridge helper size within max", __FILE__, __LINE__);
+    checkEqualInt(static_cast<long long>(std::strlen(spec.data)),
+                  static_cast<long long>(spec.size),
+                  "embedded bridge helper byte count matches string length", __FILE__, __LINE__);
+    checkEqualString(pockd::sha256Hex(embedded), spec.sha256,
+                     "embedded bridge helper sha256 matches bytes", __FILE__, __LINE__);
+    if (name == "pockd_bridge.py") {
+      sawBridgePy = true;
+      checkEqualInt(static_cast<long long>(spec.mode), 0644,
+                    "pockd_bridge.py mode is 0644", __FILE__, __LINE__);
+      checkContains(std::string(embedded), "/run/pockd/bridge.sock", __FILE__, __LINE__);
+      checkTrue(embedded.find("/run/mindone/bridge.sock") == std::string_view::npos,
+                "pockd_bridge.py does not reference pre-rename socket", __FILE__, __LINE__);
+    } else {
+      checkEqualInt(static_cast<long long>(spec.mode), 0755,
+                    "bridge helper executable mode is 0755", __FILE__, __LINE__);
+      if (name == "open-url") {
+        sawOpenUrl = true;
+      } else if (name == "notify-android") {
+        sawNotify = true;
+      } else if (name == "ask-android") {
+        sawAsk = true;
+      } else if (name == "keep-awake") {
+        sawKeepAwake = true;
+      } else if (name == "xdg-open") {
+        sawXdgOpen = true;
+      }
+    }
+    if (repoBinDir != nullptr && repoBinDir[0] != '\0') {
+      const std::string onDisk = readWholeFile(std::string(repoBinDir) + "/" + name);
+      checkEqualString(pockd::sha256Hex(onDisk), spec.sha256,
+                       "committed bridge header is not stale against rootfs/bin", __FILE__,
+                       __LINE__);
+    }
+  }
+  checkTrue(sawBridgePy && sawOpenUrl && sawNotify && sawAsk && sawKeepAwake && sawXdgOpen,
+            "all six bridge helper filenames are embedded", __FILE__, __LINE__);
+
+  pockd::RuntimeConfig config;
+  config.hostPtyMode = false;
+  config.mount.mountPoint = workDir + "/bridge-rootfs";
+  checkTrue(pockd::ensureDirectory(config.mount.mountPoint, 0755),
+            "create the bridge fixture rootfs", __FILE__, __LINE__);
+  ContainerRuntime runtime(config);
+  std::string error;
+
+  checkFalse(runtime.bridgeHelpersMatch(), "fresh rootfs lacks bridge helpers", __FILE__,
+             __LINE__);
+  checkTrue(runtime.installBridgeHelpers(error), "installBridgeHelpers writes all helpers",
+            __FILE__, __LINE__);
+  ino_t initialInodes[pockd::kBridgeHelperCount] = {};
+  for (std::size_t index = 0; index < pockd::kBridgeHelperCount; ++index) {
+    const pockd::BridgeHelperSpec& spec = pockd::kBridgeHelpers[index];
+    const std::string helperPath =
+        config.mount.mountPoint + "/usr/local/bin/" + std::string(spec.fileName);
+    struct stat info {};
+    checkTrue(::lstat(helperPath.c_str(), &info) == 0 && S_ISREG(info.st_mode),
+              "installed bridge helper is a regular file", __FILE__, __LINE__);
+    checkEqualInt(static_cast<long long>(info.st_mode & 0777), static_cast<long long>(spec.mode),
+                  "installed bridge helper mode matches spec", __FILE__, __LINE__);
+    initialInodes[index] = info.st_ino;
+  }
+  checkTrue(runtime.bridgeHelpersMatch(), "installed bridge helpers match sha256 and modes",
+            __FILE__, __LINE__);
+
+  checkTrue(runtime.installBridgeHelpers(error), "matching bridge helpers are left alone",
+            __FILE__, __LINE__);
+  for (std::size_t index = 0; index < pockd::kBridgeHelperCount; ++index) {
+    const pockd::BridgeHelperSpec& spec = pockd::kBridgeHelpers[index];
+    const std::string helperPath =
+        config.mount.mountPoint + "/usr/local/bin/" + std::string(spec.fileName);
+    struct stat info {};
+    checkEqualInt(::lstat(helperPath.c_str(), &info), 0, "matching helper remains readable",
+                  __FILE__, __LINE__);
+    checkEqualInt(static_cast<long long>(info.st_ino), static_cast<long long>(initialInodes[index]),
+                  "matching bridge helper inode is unchanged", __FILE__, __LINE__);
+  }
+
+  const std::string bridgeLibPath = config.mount.mountPoint + "/usr/local/bin/pockd_bridge.py";
+  const std::string openUrlPath = config.mount.mountPoint + "/usr/local/bin/open-url";
+  const std::string xdgOpenPath = config.mount.mountPoint + "/usr/local/bin/xdg-open";
+  struct stat xdgBefore {};
+  checkEqualInt(::lstat(xdgOpenPath.c_str(), &xdgBefore), 0, "stat xdg-open before upgrade",
+                __FILE__, __LINE__);
+  checkTrue(writeTextFile(bridgeLibPath, "DEFAULT_SOCKET = \"/run/mindone/bridge.sock\"\n", 0644),
+            "plant stale pre-rename pockd_bridge.py", __FILE__, __LINE__);
+  checkTrue(writeTextFile(openUrlPath,
+                          "#!/usr/bin/env python3\nDEFAULT_SOCKET = '/run/mindone/bridge.sock'\n",
+                          0755),
+            "plant stale pre-rename open-url", __FILE__, __LINE__);
+  checkFalse(runtime.bridgeHelpersMatch(), "stale pre-rename bridge helpers are detected",
+             __FILE__, __LINE__);
+  checkTrue(runtime.installBridgeHelpers(error), "stale pre-rename bridge helpers are upgraded",
+            __FILE__, __LINE__);
+  checkTrue(runtime.bridgeHelpersMatch(), "upgraded bridge helpers match sha256", __FILE__,
+            __LINE__);
+  const std::string upgradedBridgeLib = readWholeFile(bridgeLibPath);
+  checkContains(upgradedBridgeLib, "/run/pockd/bridge.sock", __FILE__, __LINE__);
+  checkTrue(upgradedBridgeLib.find("/run/mindone/bridge.sock") == std::string::npos,
+            "upgraded pockd_bridge.py no longer points to /run/mindone/bridge.sock", __FILE__,
+            __LINE__);
+  const std::string upgradedOpenUrl = readWholeFile(openUrlPath);
+  checkContains(upgradedOpenUrl, "pockd_bridge", __FILE__, __LINE__);
+  checkTrue(upgradedOpenUrl.find("/run/mindone/bridge.sock") == std::string::npos,
+            "upgraded open-url no longer points to /run/mindone/bridge.sock", __FILE__, __LINE__);
+  struct stat xdgAfter {};
+  checkEqualInt(::lstat(xdgOpenPath.c_str(), &xdgAfter), 0, "stat xdg-open after upgrade",
+                __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(xdgAfter.st_ino), static_cast<long long>(xdgBefore.st_ino),
+                "already-matching sibling xdg-open is untouched during partial upgrade", __FILE__,
+                __LINE__);
+
+  checkEqualInt(::chmod(openUrlPath.c_str(), 0644), 0, "strip execute bit from open-url", __FILE__,
+                __LINE__);
+  checkFalse(runtime.bridgeHelpersMatch(), "mode drift on bridge helper is detected", __FILE__,
+             __LINE__);
+  checkTrue(runtime.installBridgeHelpers(error), "mode drift on bridge helper is repaired",
+            __FILE__, __LINE__);
+  struct stat repairedInfo {};
+  checkEqualInt(::lstat(openUrlPath.c_str(), &repairedInfo), 0, "stat repaired open-url", __FILE__,
+                __LINE__);
+  checkEqualInt(static_cast<long long>(repairedInfo.st_mode & 0777), 0755,
+                "repaired open-url mode is 0755", __FILE__, __LINE__);
+  checkTrue(runtime.bridgeHelpersMatch(), "repaired bridge helpers match", __FILE__, __LINE__);
+
+  for (std::size_t index = 0; index < pockd::kBridgeHelperCount; ++index) {
+    const pockd::BridgeHelperSpec& spec = pockd::kBridgeHelpers[index];
+    pockd::RuntimeConfig symlinkConfig;
+    symlinkConfig.hostPtyMode = false;
+    symlinkConfig.mount.mountPoint = workDir + "/bridge-symlink-rootfs-" + std::to_string(index);
+    const std::string binDir = symlinkConfig.mount.mountPoint + "/usr/local/bin";
+    checkTrue(pockd::ensureDirectory(binDir, 0755), "create bridge symlink fixture tree", __FILE__,
+              __LINE__);
+    const std::string victim = workDir + "/bridge-victim-" + std::to_string(index) + ".txt";
+    checkTrue(writeTextFile(victim, "untouched\n", 0600), "write bridge symlink victim file",
+              __FILE__, __LINE__);
+    checkEqualInt(::symlink(victim.c_str(), (binDir + "/" + std::string(spec.fileName)).c_str()),
+                  0, "plant symlink at bridge helper path", __FILE__, __LINE__);
+    ContainerRuntime symlinkRuntime(symlinkConfig);
+    checkFalse(symlinkRuntime.bridgeHelpersMatch(), "planted bridge symlink does not match",
+               __FILE__, __LINE__);
+    checkFalse(symlinkRuntime.installBridgeHelpers(error), "planted bridge symlink is refused",
+               __FILE__, __LINE__);
+    checkEqualString(readWholeFile(victim), "untouched\n", "bridge symlink victim is untouched",
+                     __FILE__, __LINE__);
+    const std::size_t siblingIndex = (index + 1) % pockd::kBridgeHelperCount;
+    const std::string siblingPath =
+        binDir + "/" + std::string(pockd::kBridgeHelpers[siblingIndex].fileName);
+    checkTrue(::access(siblingPath.c_str(), F_OK) != 0,
+              "no sibling bridge helper is written after symlink refusal", __FILE__, __LINE__);
+  }
+
+  pockd::RuntimeConfig dirSymlinkConfig;
+  dirSymlinkConfig.hostPtyMode = false;
+  dirSymlinkConfig.mount.mountPoint = workDir + "/bridge-dir-symlink-rootfs";
+  const std::string outsideBin = workDir + "/bridge-outside-bin";
+  checkTrue(pockd::ensureDirectory(dirSymlinkConfig.mount.mountPoint + "/usr/local", 0755),
+            "create dir-symlink fixture parent", __FILE__, __LINE__);
+  checkTrue(pockd::ensureDirectory(outsideBin, 0755), "create outside bin dir", __FILE__,
+            __LINE__);
+  checkEqualInt(::symlink(outsideBin.c_str(),
+                          (dirSymlinkConfig.mount.mountPoint + "/usr/local/bin").c_str()),
+                0, "plant symlink at usr/local/bin", __FILE__, __LINE__);
+  ContainerRuntime dirSymlinkRuntime(dirSymlinkConfig);
+  checkFalse(dirSymlinkRuntime.installBridgeHelpers(error),
+             "symlinked usr/local/bin directory is refused", __FILE__, __LINE__);
+  checkTrue(::access((outsideBin + "/pockd_bridge.py").c_str(), F_OK) != 0,
+            "outside bin directory stays untouched", __FILE__, __LINE__);
+
+  pockd::RuntimeConfig hostConfig;
+  hostConfig.hostPtyMode = true;
+  hostConfig.mount.mountPoint = workDir + "/bridge-host-pty";
+  checkTrue(pockd::ensureDirectory(hostConfig.mount.mountPoint, 0755),
+            "create host-pty mount point fixture", __FILE__, __LINE__);
+  ContainerRuntime hostRuntime(hostConfig);
+  checkTrue(hostRuntime.installBridgeHelpers(error), "host-pty mode skips bridge helpers",
+            __FILE__, __LINE__);
+  checkTrue(::access((hostConfig.mount.mountPoint + "/usr/local/bin/pockd_bridge.py").c_str(),
+                     F_OK) != 0,
+            "host-pty mode creates no bridge helper files", __FILE__, __LINE__);
+}
+
 void testEventBusBackpressure() {
   gCurrentTest = "EventBus";
   pockd::EventBus bus;
@@ -3932,6 +5718,1160 @@ void testEventBusBackpressure() {
 
 }
 
+void testUsbPolicy() {
+  gCurrentTest = "UsbPolicy";
+  using pockd::UsbDeviceInfo;
+  using pockd::UsbEligibility;
+  using pockd::UsbGrantRequest;
+  using pockd::UsbInterfaceInfo;
+  using pockd::UsbKind;
+  using pockd::UsbPolicy;
+  using pockd::UsbPolicyMode;
+  using pockd::UsbRevokeRequest;
+  using pockd::UsbTtyInfo;
+
+  checkTrue(UsbPolicy::isValidSysname("1-1"), "1-1 is a sysname", __FILE__, __LINE__);
+  checkTrue(UsbPolicy::isValidSysname("1-1.2"), "1-1.2 is a sysname", __FILE__, __LINE__);
+  checkTrue(UsbPolicy::isValidSysname("2-1.4.3.2"), "2-1.4.3.2 is a sysname", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::isValidSysname("usb1"), "usb1 is not a sysname", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::isValidSysname("1-1:1.0"), "an interface is not a sysname", __FILE__,
+             __LINE__);
+  checkFalse(UsbPolicy::isValidSysname("../1-1"), "a parent reference is not a sysname", __FILE__,
+             __LINE__);
+  checkFalse(UsbPolicy::isValidSysname("1-1/x"), "a slash is not a sysname", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::isValidSysname(repeatString('1', 40)), "a 40 byte name is refused",
+             __FILE__, __LINE__);
+  checkFalse(UsbPolicy::isValidSysname(""), "an empty name is refused", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::isValidSysname("1-1.2.3.4.5.6.7"), "depth above five is refused", __FILE__,
+             __LINE__);
+  checkFalse(UsbPolicy::isValidSysname("1234-1"), "a four digit bus is refused", __FILE__,
+             __LINE__);
+
+  checkTrue(UsbPolicy::isValidTtyName("ttyUSB0"), "ttyUSB0 is a tty name", __FILE__, __LINE__);
+  checkTrue(UsbPolicy::isValidTtyName("ttyACM11"), "ttyACM11 is a tty name", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::isValidTtyName("ttyS0"), "ttyS0 is refused", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::isValidTtyName("tty"), "tty is refused", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::isValidTtyName("ttyUSB"), "a tty without an index is refused", __FILE__,
+             __LINE__);
+  checkFalse(UsbPolicy::isValidTtyName("ttyUSB9999"), "a four digit tty index is refused", __FILE__,
+             __LINE__);
+  checkFalse(UsbPolicy::isValidTtyName("ttyUSB0/../x"), "a traversing tty name is refused",
+             __FILE__, __LINE__);
+
+  checkTrue(UsbPolicy::isValidFingerprint(repeatString('a', 32)), "32 lower hex is a fingerprint",
+            __FILE__, __LINE__);
+  checkFalse(UsbPolicy::isValidFingerprint(repeatString('a', 31)), "31 hex is refused", __FILE__,
+             __LINE__);
+  checkFalse(UsbPolicy::isValidFingerprint(repeatString('A', 32)), "upper hex is refused", __FILE__,
+             __LINE__);
+  checkTrue(UsbPolicy::isHexQuad("1a86"), "1a86 is a hex quad", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::isHexQuad("1A86"), "upper hex quad is refused", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::isHexQuad("1a8"), "a short hex quad is refused", __FILE__, __LINE__);
+
+  unsigned int parsed = 0;
+  checkTrue(UsbPolicy::parseBoundedDecimal("9", 999u, parsed) && parsed == 9u,
+            "a bare decimal parses", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::parseBoundedDecimal("01", 999u, parsed), "a leading zero is refused",
+             __FILE__, __LINE__);
+  checkFalse(UsbPolicy::parseBoundedDecimal("1 ", 999u, parsed), "trailing space is refused",
+             __FILE__, __LINE__);
+  checkFalse(UsbPolicy::parseBoundedDecimal("1000", 999u, parsed), "four digits are refused",
+             __FILE__, __LINE__);
+  checkFalse(UsbPolicy::parseBoundedDecimal("256", 255u, parsed), "above the bus cap is refused",
+             __FILE__, __LINE__);
+  checkFalse(UsbPolicy::parseBoundedDecimal("", 999u, parsed), "an empty decimal is refused",
+             __FILE__, __LINE__);
+
+  const auto makeDevice = [](const char* sysname, unsigned int deviceClass,
+                             std::vector<UsbInterfaceInfo> interfaces) {
+    UsbDeviceInfo device;
+    device.sysname = sysname;
+    device.idVendor = "1a86";
+    device.idProduct = "7523";
+    device.busnum = 1;
+    device.devnum = 9;
+    device.deviceClass = deviceClass;
+    device.interfaces = std::move(interfaces);
+    return device;
+  };
+  const auto iface = [](unsigned int classCode, unsigned int subClass, unsigned int protocol,
+                        const char* driver = "") {
+    UsbInterfaceInfo info;
+    info.classCode = classCode;
+    info.subClass = subClass;
+    info.protocol = protocol;
+    info.driver = driver;
+    return info;
+  };
+
+  checkEqualString(
+      UsbPolicy::eligibilityName(UsbPolicy::classify(makeDevice("usb1", 0x09u, {}))), "root-hub",
+      "a root hub is refused", __FILE__, __LINE__);
+  checkEqualString(
+      UsbPolicy::eligibilityName(UsbPolicy::classify(makeDevice("1-1", 0x09u, {}))), "hub",
+      "device class 09 is a hub", __FILE__, __LINE__);
+  checkEqualString(UsbPolicy::eligibilityName(
+                       UsbPolicy::classify(makeDevice("1-1", 0x00u, {iface(0x08u, 0x06u, 0x50u)}))),
+                   "storage", "interface class 08 is storage", __FILE__, __LINE__);
+  checkEqualString(UsbPolicy::eligibilityName(
+                       UsbPolicy::classify(makeDevice("1-1", 0x00u, {iface(0x03u, 0x01u, 0x01u)}))),
+                   "input-boot", "a boot keyboard is refused", __FILE__, __LINE__);
+  checkEqualString(UsbPolicy::eligibilityName(
+                       UsbPolicy::classify(makeDevice("1-1", 0x00u, {iface(0x03u, 0x01u, 0x02u)}))),
+                   "input-boot", "a boot mouse is refused", __FILE__, __LINE__);
+  checkEqualString(UsbPolicy::eligibilityName(
+                       UsbPolicy::classify(makeDevice("1-1", 0x00u, {iface(0x03u, 0x00u, 0x00u)}))),
+                   "allowed", "a non boot HID probe is allowed", __FILE__, __LINE__);
+  checkEqualString(UsbPolicy::eligibilityName(
+                       UsbPolicy::classify(makeDevice("1-1", 0x00u, {iface(0x03u, 0x00u, 0x01u)}))),
+                   "input-boot", "a keyboard protocol with subclass zero is refused", __FILE__,
+                   __LINE__);
+  checkEqualString(UsbPolicy::eligibilityName(
+                       UsbPolicy::classify(makeDevice("1-1", 0x00u, {iface(0x03u, 0x00u, 0x02u)}))),
+                   "input-boot", "a mouse protocol with subclass zero is refused", __FILE__,
+                   __LINE__);
+  checkEqualString(UsbPolicy::eligibilityName(
+                       UsbPolicy::classify(makeDevice("1-1", 0x00u, {iface(0x03u, 0x07u, 0x02u)}))),
+                   "input-boot", "a mouse protocol with any subclass is refused", __FILE__,
+                   __LINE__);
+  {
+    UsbInterfaceInfo hidWithInput = iface(0x03u, 0x00u, 0x00u, "usbhid");
+    hidWithInput.hasInputChild = true;
+    checkEqualString(
+        UsbPolicy::eligibilityName(UsbPolicy::classify(makeDevice("1-1", 0x00u, {hidWithInput}))),
+        "input-boot", "a HID interface with an input child is refused", __FILE__, __LINE__);
+    UsbInterfaceInfo vendorWithInput = iface(0xFFu, 0x00u, 0x00u);
+    vendorWithInput.hasInputChild = true;
+    checkEqualString(
+        UsbPolicy::eligibilityName(
+            UsbPolicy::classify(makeDevice("1-1", 0x00u, {vendorWithInput}))),
+        "allowed", "an input child outside class 03 does not block a vendor probe", __FILE__,
+        __LINE__);
+  }
+  checkTrue(UsbPolicy::isInputChildName("input"), "input is an input child", __FILE__, __LINE__);
+  checkTrue(UsbPolicy::isInputChildName("input0"), "input0 is an input child", __FILE__, __LINE__);
+  checkTrue(UsbPolicy::isInputChildName("input42"), "input42 is an input child", __FILE__,
+            __LINE__);
+  checkFalse(UsbPolicy::isInputChildName("inputx"), "inputx is not an input child", __FILE__,
+             __LINE__);
+  checkFalse(UsbPolicy::isInputChildName("in"), "in is not an input child", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::isInputChildName("ttyUSB0"), "a tty is not an input child", __FILE__,
+             __LINE__);
+
+  checkTrue(pockd::ContainerRuntime::isPinnedUsbMajor(189u), "usbfs major is pinned", __FILE__,
+            __LINE__);
+  checkTrue(pockd::ContainerRuntime::isPinnedUsbMajor(166u), "cdc-acm major is pinned", __FILE__,
+            __LINE__);
+  checkTrue(pockd::ContainerRuntime::isPinnedUsbMajor(188u), "usb-serial major is pinned",
+            __FILE__, __LINE__);
+  for (const unsigned int rejected : {0u, 1u, 3u, 10u, 187u, 190u, 254u, 999u}) {
+    checkFalse(pockd::ContainerRuntime::isPinnedUsbMajor(rejected),
+               "a non usb major is not pinned", __FILE__, __LINE__);
+  }
+  checkEqualString(UsbPolicy::eligibilityName(
+                       UsbPolicy::classify(makeDevice("1-1", 0x00u, {iface(0x02u, 0x06u, 0x00u)}))),
+                   "network", "CDC ethernet is refused", __FILE__, __LINE__);
+  checkEqualString(
+      UsbPolicy::eligibilityName(UsbPolicy::classify(
+          makeDevice("1-1", 0x00u, {iface(0x02u, 0x02u, 0x01u), iface(0x0Au, 0x00u, 0x00u)}))),
+      "allowed", "a CDC ACM pair is allowed", __FILE__, __LINE__);
+  checkEqualString(UsbPolicy::eligibilityName(
+                       UsbPolicy::classify(makeDevice("1-1", 0x00u, {iface(0xE0u, 0x01u, 0x01u)}))),
+                   "wireless", "bluetooth is refused", __FILE__, __LINE__);
+  checkEqualString(UsbPolicy::eligibilityName(
+                       UsbPolicy::classify(makeDevice("1-1", 0x00u, {iface(0x01u, 0x01u, 0x00u)}))),
+                   "audio-video", "audio is refused", __FILE__, __LINE__);
+  checkEqualString(UsbPolicy::eligibilityName(
+                       UsbPolicy::classify(makeDevice("1-1", 0x00u, {iface(0x0Eu, 0x01u, 0x00u)}))),
+                   "audio-video", "video is refused", __FILE__, __LINE__);
+  checkEqualString(UsbPolicy::eligibilityName(
+                       UsbPolicy::classify(makeDevice("1-1", 0x00u, {iface(0xFFu, 0x42u, 0x01u)}))),
+                   "debug-bridge", "an adb interface is refused", __FILE__, __LINE__);
+  checkEqualString(UsbPolicy::eligibilityName(
+                       UsbPolicy::classify(makeDevice("1-1", 0x00u, {iface(0xFFu, 0x00u, 0x00u)}))),
+                   "allowed", "a vendor interface is allowed", __FILE__, __LINE__);
+  checkEqualString(UsbPolicy::eligibilityName(
+                       UsbPolicy::classify(makeDevice("1-1", 0x00u, {iface(0x0Bu, 0x00u, 0x00u)}))),
+                   "allowed", "a smartcard interface is allowed", __FILE__, __LINE__);
+  checkEqualString(
+      UsbPolicy::eligibilityName(UsbPolicy::classify(
+          makeDevice("1-1", 0xEFu, {iface(0xFFu, 0x00u, 0x00u), iface(0x08u, 0x06u, 0x50u)}))),
+      "storage", "a misc device with a storage interface is refused", __FILE__, __LINE__);
+  checkEqualString(UsbPolicy::eligibilityName(UsbPolicy::classify(makeDevice("1-1", 0x00u, {}))),
+                   "class-not-allowed", "a device without interfaces is not allowed", __FILE__,
+                   __LINE__);
+  {
+    UsbDeviceInfo uasDevice = makeDevice("1-1", 0x00u, {iface(0xFFu, 0x00u, 0x00u, "uas")});
+    checkEqualString(UsbPolicy::eligibilityName(UsbPolicy::classify(uasDevice)), "storage",
+                     "the uas driver is refused", __FILE__, __LINE__);
+    UsbDeviceInfo nicDevice = makeDevice("1-1", 0xFFu, {});
+    nicDevice.driver = "r8152";
+    checkEqualString(UsbPolicy::eligibilityName(UsbPolicy::classify(nicDevice)), "network",
+                     "the r8152 driver is refused", __FILE__, __LINE__);
+  }
+  checkTrue(UsbPolicy::isDenyListed(UsbEligibility::kStorage), "storage is deny listed", __FILE__,
+            __LINE__);
+  checkFalse(UsbPolicy::isDenyListed(UsbEligibility::kClassNotAllowed),
+             "class-not-allowed is not deny listed", __FILE__, __LINE__);
+
+  checkFalse(UsbPolicy::allowsKind(UsbPolicyMode::kOff, UsbKind::kTty),
+             "off refuses a tty grant", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::allowsKind(UsbPolicyMode::kOff, UsbKind::kUsbfs),
+             "off refuses a raw grant", __FILE__, __LINE__);
+  checkTrue(UsbPolicy::allowsKind(UsbPolicyMode::kSerialOnly, UsbKind::kTty),
+            "lockdown allows a tty grant", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::allowsKind(UsbPolicyMode::kSerialOnly, UsbKind::kUsbfs),
+             "lockdown refuses a raw grant", __FILE__, __LINE__);
+  checkTrue(UsbPolicy::allowsKind(UsbPolicyMode::kFull, UsbKind::kTty),
+            "full allows a tty grant", __FILE__, __LINE__);
+  checkTrue(UsbPolicy::allowsKind(UsbPolicyMode::kFull, UsbKind::kUsbfs),
+            "full allows a raw grant", __FILE__, __LINE__);
+  checkEqualString(UsbPolicy::policyName(UsbPolicyMode::kSerialOnly), "serial",
+                   "the lockdown policy is named serial", __FILE__, __LINE__);
+
+  const auto nodeStat = [](mode_t mode, unsigned int majorNumber, unsigned int minorNumber) {
+    struct stat info {};
+    info.st_mode = mode;
+    info.st_rdev = makedev(majorNumber, minorNumber);
+    return info;
+  };
+  std::string nodeError;
+  checkTrue(UsbPolicy::isAcceptableNode(nodeStat(S_IFCHR | 0660, 189u, 4u), 189u, 4u,
+                                        UsbKind::kUsbfs, 0u, nodeError),
+            "a usbfs node is accepted", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::isAcceptableNode(nodeStat(S_IFCHR | 0660, 188u, 0u), 188u, 0u,
+                                         UsbKind::kUsbfs, 0u, nodeError),
+             "a tty major is refused for a raw grant", __FILE__, __LINE__);
+  checkEqualString(nodeError, "usb node major 188 is not a usb device node",
+                   "the refusal names the major", __FILE__, __LINE__);
+  checkTrue(UsbPolicy::isAcceptableNode(nodeStat(S_IFCHR | 0660, 188u, 0u), 188u, 0u,
+                                        UsbKind::kTty, 0u, nodeError),
+            "a ttyUSB node is accepted", __FILE__, __LINE__);
+  checkTrue(UsbPolicy::isAcceptableNode(nodeStat(S_IFCHR | 0660, 166u, 1u), 166u, 1u,
+                                        UsbKind::kTty, 0u, nodeError),
+            "a ttyACM node is accepted", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::isAcceptableNode(nodeStat(S_IFCHR | 0660, 4u, 64u), 4u, 64u, UsbKind::kTty,
+                                         0u, nodeError),
+             "a platform uart major is refused", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::isAcceptableNode(nodeStat(S_IFREG | 0660, 189u, 4u), 189u, 4u,
+                                         UsbKind::kUsbfs, 0u, nodeError),
+             "a regular file is refused", __FILE__, __LINE__);
+  checkEqualString(nodeError, "usb node is not a character device",
+                   "the refusal names the file type", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::isAcceptableNode(nodeStat(S_IFIFO | 0660, 189u, 4u), 189u, 4u,
+                                         UsbKind::kUsbfs, 0u, nodeError),
+             "a fifo is refused", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::isAcceptableNode(nodeStat(S_IFCHR | 0660, 189u, 5u), 189u, 4u,
+                                         UsbKind::kUsbfs, 0u, nodeError),
+             "a minor mismatch against sysfs is refused", __FILE__, __LINE__);
+  checkEqualString(nodeError, "usb node does not belong to this device",
+                   "the refusal names the identity mismatch", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::isAcceptableNode(nodeStat(S_IFCHR | 0660, 190u, 4u), 189u, 4u,
+                                         UsbKind::kUsbfs, 0u, nodeError),
+             "a major mismatch against sysfs is refused", __FILE__, __LINE__);
+  checkTrue(UsbPolicy::isAcceptableNode(nodeStat(S_IFCHR | 0660, 1u, 3u), 1u, 3u, UsbKind::kUsbfs,
+                                        1u, nodeError),
+            "the fixture major override accepts exactly one extra major", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::isAcceptableNode(nodeStat(S_IFCHR | 0660, 2u, 3u), 2u, 3u, UsbKind::kUsbfs,
+                                         1u, nodeError),
+             "the fixture major override does not widen to other majors", __FILE__, __LINE__);
+
+  UsbDeviceInfo fingerprinted = makeDevice("1-1", 0xFFu, {iface(0xFFu, 0x00u, 0x00u)});
+  UsbTtyInfo tty;
+  tty.name = "ttyUSB0";
+  tty.majorNumber = 188;
+  tty.minorNumber = 0;
+  fingerprinted.ttys.push_back(tty);
+  const std::string baseline = UsbPolicy::fingerprint(fingerprinted);
+  checkEqualInt(static_cast<long long>(baseline.size()), 32, "a fingerprint is 32 hex", __FILE__,
+                __LINE__);
+  checkTrue(UsbPolicy::isValidFingerprint(baseline), "a fingerprint is lower hex", __FILE__,
+            __LINE__);
+  checkEqualString(UsbPolicy::fingerprint(fingerprinted), baseline, "a fingerprint is stable",
+                   __FILE__, __LINE__);
+  {
+    UsbDeviceInfo mutated = fingerprinted;
+    mutated.sysname = "1-2";
+    checkFalse(UsbPolicy::fingerprint(mutated) == baseline, "sysname changes the fingerprint",
+               __FILE__, __LINE__);
+    mutated = fingerprinted;
+    mutated.idVendor = "1a87";
+    checkFalse(UsbPolicy::fingerprint(mutated) == baseline, "vid changes the fingerprint", __FILE__,
+               __LINE__);
+    mutated = fingerprinted;
+    mutated.idProduct = "7524";
+    checkFalse(UsbPolicy::fingerprint(mutated) == baseline, "pid changes the fingerprint", __FILE__,
+               __LINE__);
+    mutated = fingerprinted;
+    mutated.busnum = 2;
+    checkFalse(UsbPolicy::fingerprint(mutated) == baseline, "busnum changes the fingerprint",
+               __FILE__, __LINE__);
+    mutated = fingerprinted;
+    mutated.devnum = 10;
+    checkFalse(UsbPolicy::fingerprint(mutated) == baseline, "devnum changes the fingerprint",
+               __FILE__, __LINE__);
+    mutated = fingerprinted;
+    mutated.serial = "A1";
+    checkFalse(UsbPolicy::fingerprint(mutated) == baseline, "serial changes the fingerprint",
+               __FILE__, __LINE__);
+    mutated = fingerprinted;
+    mutated.deviceClass = 0xFEu;
+    checkFalse(UsbPolicy::fingerprint(mutated) == baseline, "device class changes the fingerprint",
+               __FILE__, __LINE__);
+    mutated = fingerprinted;
+    mutated.ttys.front().name = "ttyUSB1";
+    checkFalse(UsbPolicy::fingerprint(mutated) == baseline, "a tty name changes the fingerprint",
+               __FILE__, __LINE__);
+  }
+
+  checkEqualString(UsbPolicy::sanitizeText("ST-Link"), "ST-Link", "printable text survives",
+                   __FILE__, __LINE__);
+  checkEqualString(UsbPolicy::sanitizeText("  spaced   out  "), "spaced out",
+                   "spaces are collapsed and trimmed", __FILE__, __LINE__);
+  checkEqualString(UsbPolicy::sanitizeText("a\x1b[31mb"), "a [31mb", "an escape becomes a space",
+                   __FILE__, __LINE__);
+  checkEqualString(UsbPolicy::sanitizeText("a\nb"), "a b", "a newline becomes a space", __FILE__,
+                   __LINE__);
+  checkEqualString(UsbPolicy::sanitizeText("a\xe2\x80\xae" "b"), "a b",
+                   "a bidi override becomes a space", __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(UsbPolicy::sanitizeText(repeatString('x', 4096)).size()), 64,
+                "descriptor text is capped at 64 bytes", __FILE__, __LINE__);
+  {
+    const std::string clamped = UsbPolicy::sanitizeText(std::string(4096, '\xC3'));
+    checkEqualInt(static_cast<long long>(clamped.size()), 0,
+                  "a non ascii run cannot leave a partial sequence", __FILE__, __LINE__);
+  }
+
+  std::vector<std::pair<std::string, std::string>> pairs;
+  checkTrue(UsbPolicy::parseUeventBlob(
+                nulJoin({"MAJOR=189", "MINOR=9", "DEVNAME=bus/usb/001/009", "DEVPATH=/devices/x"}),
+                pairs),
+            "a nul separated blob parses", __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(pairs.size()), 4, "four uevent pairs parse", __FILE__,
+                __LINE__);
+  std::string ueventValue;
+  checkTrue(UsbPolicy::ueventValue(pairs, "MAJOR", ueventValue) && ueventValue == "189",
+            "MAJOR is extracted", __FILE__, __LINE__);
+  checkTrue(UsbPolicy::ueventValue(pairs, "MINOR", ueventValue) && ueventValue == "9",
+            "MINOR is extracted", __FILE__, __LINE__);
+  checkTrue(UsbPolicy::ueventValue(pairs, "DEVNAME", ueventValue) &&
+                ueventValue == "bus/usb/001/009",
+            "DEVNAME is extracted", __FILE__, __LINE__);
+  checkTrue(UsbPolicy::ueventValue(pairs, "DEVPATH", ueventValue) && ueventValue == "/devices/x",
+            "DEVPATH is extracted", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::ueventValue(pairs, "DRIVER", ueventValue), "a missing key is reported",
+             __FILE__, __LINE__);
+  checkFalse(UsbPolicy::parseUeventBlob("MAJOR189\n", pairs), "a pair without = is refused",
+             __FILE__, __LINE__);
+  checkFalse(UsbPolicy::parseUeventBlob("=189\n", pairs), "an empty key is refused", __FILE__,
+             __LINE__);
+  checkFalse(UsbPolicy::parseUeventBlob("MAJOR=189", pairs), "an unterminated tail is refused",
+             __FILE__, __LINE__);
+  checkFalse(UsbPolicy::parseUeventBlob(std::string(70000, 'a'), pairs),
+             "a blob above 64 KiB is refused", __FILE__, __LINE__);
+  checkTrue(UsbPolicy::parseUeventBlob("", pairs) && pairs.empty(), "an empty blob parses",
+            __FILE__, __LINE__);
+
+  UsbGrantRequest grantRequest;
+  std::string grantError;
+  const std::string goodFingerprint = repeatString('9', 32);
+  checkTrue(UsbPolicy::parseGrantRequest(
+                "{\"id\":\"1-1.2\",\"fingerprint\":\"" + goodFingerprint +
+                    "\",\"kind\":\"tty\",\"node\":\"ttyUSB0\"}",
+                grantRequest, grantError),
+            "a tty grant request parses", __FILE__, __LINE__);
+  checkEqualString(grantRequest.sysname, "1-1.2", "the grant id parses", __FILE__, __LINE__);
+  checkEqualString(grantRequest.node, "ttyUSB0", "the grant node parses", __FILE__, __LINE__);
+  checkTrue(grantRequest.kind == UsbKind::kTty, "the grant kind parses", __FILE__, __LINE__);
+  checkTrue(UsbPolicy::parseGrantRequest(
+                "{\"id\":\"1-3\",\"fingerprint\":\"" + goodFingerprint + "\",\"kind\":\"usbfs\"}",
+                grantRequest, grantError),
+            "a raw grant request parses", __FILE__, __LINE__);
+  checkTrue(grantRequest.kind == UsbKind::kUsbfs, "the raw grant kind parses", __FILE__, __LINE__);
+  checkTrue(grantRequest.node.empty(), "a raw grant carries no node", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::parseGrantRequest("{\"id\":\"1-1\",\"kind\":\"usbfs\"}", grantRequest,
+                                          grantError),
+             "a missing fingerprint is refused", __FILE__, __LINE__);
+  checkEqualString(grantError, "usb device changed since it was listed",
+                   "a missing fingerprint names the contract error", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::parseGrantRequest("{\"id\":\"1-1\",\"fingerprint\":\"" +
+                                              repeatString('9', 31) + "\",\"kind\":\"usbfs\"}",
+                                          grantRequest, grantError),
+             "a short fingerprint is refused", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::parseGrantRequest("{\"id\":\"1-1\",\"fingerprint\":\"" +
+                                              repeatString('A', 32) + "\",\"kind\":\"usbfs\"}",
+                                          grantRequest, grantError),
+             "an upper case fingerprint is refused", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::parseGrantRequest("{\"id\":\"1-1\",\"fingerprint\":\"" + goodFingerprint +
+                                              "\",\"kind\":\"usbfs\",\"extra\":1}",
+                                          grantRequest, grantError),
+             "an unknown key is refused", __FILE__, __LINE__);
+  checkEqualString(grantError, "unknown field extra in usb request",
+                   "the unknown key is named", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::parseGrantRequest("{\"id\":\"1-1\",\"fingerprint\":\"" + goodFingerprint +
+                                              "\",\"kind\":\"block\"}",
+                                          grantRequest, grantError),
+             "an unknown kind is refused", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::parseGrantRequest("{\"id\":\"1-1\",\"fingerprint\":\"" + goodFingerprint +
+                                              "\",\"kind\":\"tty\"}",
+                                          grantRequest, grantError),
+             "a tty grant without a node is refused", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::parseGrantRequest("{\"id\":\"1-1\",\"fingerprint\":\"" + goodFingerprint +
+                                              "\",\"kind\":\"usbfs\",\"node\":\"ttyUSB0\"}",
+                                          grantRequest, grantError),
+             "a raw grant with a node is refused", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::parseGrantRequest("{\"id\":\"1-1\",\"id\":\"1-2\",\"fingerprint\":\"" +
+                                              goodFingerprint + "\",\"kind\":\"usbfs\"}",
+                                          grantRequest, grantError),
+             "a duplicate key is refused", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::parseGrantRequest("{\"id\":\"1-1\",\"fingerprint\":\"" + goodFingerprint +
+                                              "\",\"kind\":\"usbfs\"} trailing",
+                                          grantRequest, grantError),
+             "trailing data is refused", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::parseGrantRequest("{\"id\":\"1-1\",\"fingerprint\":\"" + goodFingerprint +
+                                              "\",\"kind\":\"tty\",\"node\":\"ttyS0\"}",
+                                          grantRequest, grantError),
+             "a node outside the tty regex is refused", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::parseGrantRequest("[]", grantRequest, grantError),
+             "a json array is refused", __FILE__, __LINE__);
+
+  UsbRevokeRequest revokeRequest;
+  std::string revokeError;
+  checkTrue(UsbPolicy::parseRevokeRequest("{\"id\":\"1-1.2\"}", revokeRequest, revokeError),
+            "a revoke by id parses", __FILE__, __LINE__);
+  checkEqualString(revokeRequest.sysname, "1-1.2", "the revoke id parses", __FILE__, __LINE__);
+  checkFalse(revokeRequest.all, "a revoke by id is not a revoke all", __FILE__, __LINE__);
+  checkTrue(UsbPolicy::parseRevokeRequest("{\"all\":true}", revokeRequest, revokeError),
+            "a revoke all parses", __FILE__, __LINE__);
+  checkTrue(revokeRequest.all, "the revoke all flag parses", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::parseRevokeRequest("{\"id\":\"1-1\",\"all\":true}", revokeRequest,
+                                           revokeError),
+             "id and all together are refused", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::parseRevokeRequest("{}", revokeRequest, revokeError),
+             "an empty revoke is refused", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::parseRevokeRequest("{\"all\":false}", revokeRequest, revokeError),
+             "all false is refused", __FILE__, __LINE__);
+
+  pockd::UsbInventory inventory;
+  inventory.supported = true;
+  inventory.policy = UsbPolicyMode::kFull;
+  inventory.revision = 7;
+  inventory.hidden = 2;
+  UsbDeviceInfo hostile = makeDevice("1-1.2", 0xFFu, {iface(0xFFu, 0x00u, 0x00u)});
+  hostile.product = std::string("USB\x1b[31m\xe2\x80\xae Serial\n");
+  hostile.manufacturer = "QinHeng";
+  hostile.speed = "12";
+  hostile.driver = "ch341";
+  hostile.ttys.push_back(tty);
+  inventory.devices.push_back(hostile);
+  pockd::UsbGrant grant;
+  grant.sysname = "1-3";
+  grant.kind = UsbKind::kUsbfs;
+  grant.containerNode = "bus/usb/001/011";
+  grant.idVendor = "0483";
+  grant.idProduct = "374b";
+  grant.label = "usb_device";
+  grant.sinceMonotonicMs = 212000;
+  inventory.grants.push_back(grant);
+  const std::string serialized = UsbPolicy::serializeInventory(inventory);
+  checkContains(serialized, "{\"supported\":true,\"policy\":\"full\",\"revision\":7,\"hidden\":2,",
+                __FILE__, __LINE__);
+  checkContains(serialized, "\"kinds\":[\"usbfs\",\"tty\"]", __FILE__, __LINE__);
+  checkContains(serialized, "\"tty\":[{\"name\":\"ttyUSB0\",\"major\":188,\"minor\":0,", __FILE__,
+                __LINE__);
+  checkContains(serialized, "\"product\":\"USB [31m Serial\"", __FILE__, __LINE__);
+  checkContains(serialized, "\"granted\":false", __FILE__, __LINE__);
+  checkContains(serialized,
+                "\"grants\":[{\"id\":\"1-3\",\"kind\":\"usbfs\",\"node\":\"bus/usb/001/011\"",
+                __FILE__, __LINE__);
+  checkContains(serialized, "\"since_sec\":212,\"label\":\"usb_device\"", __FILE__, __LINE__);
+  for (const char raw : serialized) {
+    const auto byte = static_cast<unsigned char>(raw);
+    if (byte < 0x20u || byte > 0x7Eu) {
+      checkTrue(false, "the inventory is printable ascii only", __FILE__, __LINE__);
+      break;
+    }
+  }
+  checkEqualInt(static_cast<long long>(serialized.find("\x1b")), -1,
+                "no escape byte survives serialization", __FILE__, __LINE__);
+
+  pockd::UsbGrant ttyGrant;
+  ttyGrant.sysname = "1-1.2";
+  ttyGrant.kind = UsbKind::kTty;
+  ttyGrant.containerNode = "ttyUSB0";
+  ttyGrant.majorNumber = 188;
+  ttyGrant.minorNumber = 0;
+  ttyGrant.label = "usb_device";
+  checkEqualString(
+      UsbPolicy::serializeGrant(ttyGrant, 8, 6500, 6500),
+      "{\"revision\":8,\"granted\":{\"id\":\"1-1.2\",\"kind\":\"tty\",\"node\":\"ttyUSB0\","
+      "\"major\":188,\"minor\":0,\"path\":\"/dev/ttyUSB0\",\"uid\":6500,\"gid\":6500,"
+      "\"mode\":\"0660\",\"label\":\"usb_device\"}}",
+      "a grant reply serializes exactly", __FILE__, __LINE__);
+  checkEqualString(UsbPolicy::serializeRevoke(9, 2, {1234, 1235}),
+                   "{\"revision\":9,\"revoked\":2,\"holders\":[1234,1235]}",
+                   "a revoke reply serializes exactly", __FILE__, __LINE__);
+  checkEqualString(UsbPolicy::containerNodePath(UsbKind::kUsbfs, 1, 9, ""), "bus/usb/001/009",
+                   "a usbfs container node is zero padded", __FILE__, __LINE__);
+  checkEqualString(UsbPolicy::containerNodePath(UsbKind::kTty, 1, 9, "ttyACM0"), "ttyACM0",
+                   "a tty container node is the device name", __FILE__, __LINE__);
+
+  pockd::UsbUevent event;
+  checkTrue(pockd::UsbUeventMonitor::parseMessage(
+                nulJoin({"remove@/devices/fake/usb1/1-1", "ACTION=remove", "SUBSYSTEM=usb",
+                         "DEVPATH=/devices/fake/usb1/1-1", "MAJOR=189", "MINOR=9"}),
+                event),
+            "a netlink remove message parses", __FILE__, __LINE__);
+  checkEqualString(event.action, "remove", "the netlink action parses", __FILE__, __LINE__);
+  checkEqualString(event.devpath, "/devices/fake/usb1/1-1", "the netlink devpath parses", __FILE__,
+                   __LINE__);
+  checkTrue(event.hasNode && event.majorNumber == 189u && event.minorNumber == 9u,
+            "the netlink node numbers parse", __FILE__, __LINE__);
+  checkFalse(pockd::UsbUeventMonitor::parseMessage("no-header", event),
+             "a message without a nul header is refused", __FILE__, __LINE__);
+  checkFalse(pockd::UsbUeventMonitor::parseMessage(nulJoin({"x", "SUBSYSTEM=usb"}), event),
+             "a message without ACTION is refused", __FILE__, __LINE__);
+}
+
+void testUsbEnumerationFakeSysfs(const std::string& workDir) {
+  gCurrentTest = "UsbEnumeration";
+  using pockd::UsbDeviceInfo;
+  using pockd::UsbKind;
+  using pockd::UsbPolicy;
+  using pockd::UsbSysfs;
+
+  const std::string sysRoot = workDir + "/usb-sys";
+  const std::string devRoot = workDir + "/usb-dev";
+  checkTrue(buildFakeUsbTree(sysRoot, 189u, 9u, 188u, 0u, 0), "build the fake sysfs tree",
+            __FILE__, __LINE__);
+  checkTrue(pockd::ensureDirectory(devRoot + "/bus/usb/001", 0755), "create the fake dev tree",
+            __FILE__, __LINE__);
+  checkTrue(writeTextFile(devRoot + "/bus/usb/001/009", "", 0660), "create the fake usbfs node",
+            __FILE__, __LINE__);
+  checkTrue(writeTextFile(devRoot + "/ttyUSB0", "", 0660), "create the fake tty node", __FILE__,
+            __LINE__);
+
+#ifdef __linux__
+  {
+    const auto buildMessage = [](struct sockaddr_nl& source, socklen_t& sourceLength,
+                                 struct msghdr& message, char* control, std::size_t controlSize,
+                                 const struct ucred* credentials) {
+      sourceLength = sizeof(source);
+      std::memset(&message, 0, sizeof(message));
+      message.msg_name = &source;
+      message.msg_namelen = sourceLength;
+      if (credentials == nullptr) {
+        message.msg_control = nullptr;
+        message.msg_controllen = 0;
+        return;
+      }
+      std::memset(control, 0, controlSize);
+      message.msg_control = control;
+      message.msg_controllen = CMSG_SPACE(sizeof(struct ucred));
+      struct cmsghdr* header = CMSG_FIRSTHDR(&message);
+      header->cmsg_level = SOL_SOCKET;
+      header->cmsg_type = SCM_CREDENTIALS;
+      header->cmsg_len = CMSG_LEN(sizeof(struct ucred));
+      std::memcpy(CMSG_DATA(header), credentials, sizeof(struct ucred));
+    };
+
+    char control[CMSG_SPACE(sizeof(struct ucred))];
+    struct sockaddr_nl source {};
+    socklen_t sourceLength = 0;
+    struct msghdr message {};
+    struct ucred kernel {};
+    kernel.pid = 0;
+    kernel.uid = 0;
+    kernel.gid = 0;
+
+    source.nl_family = AF_NETLINK;
+    source.nl_pid = 0;
+    source.nl_groups = pockd::kUsbNetlinkKernelGroup;
+    buildMessage(source, sourceLength, message, control, sizeof(control), &kernel);
+    checkTrue(pockd::UsbUeventMonitor::isKernelSender(source, sourceLength, message),
+              "a kernel broadcast with root credentials is accepted", __FILE__, __LINE__);
+
+    struct ucred container {};
+    container.pid = 4812;
+    container.uid = 6500;
+    container.gid = 6500;
+    buildMessage(source, sourceLength, message, control, sizeof(control), &container);
+    checkFalse(pockd::UsbUeventMonitor::isKernelSender(source, sourceLength, message),
+               "a container uid unicast is refused", __FILE__, __LINE__);
+
+    struct ucred rootUser {};
+    rootUser.pid = 991;
+    rootUser.uid = 0;
+    rootUser.gid = 0;
+    buildMessage(source, sourceLength, message, control, sizeof(control), &rootUser);
+    checkFalse(pockd::UsbUeventMonitor::isKernelSender(source, sourceLength, message),
+               "a root userspace sender is refused", __FILE__, __LINE__);
+
+    buildMessage(source, sourceLength, message, control, sizeof(control), nullptr);
+    checkFalse(pockd::UsbUeventMonitor::isKernelSender(source, sourceLength, message),
+               "a datagram without credentials is refused", __FILE__, __LINE__);
+
+    source.nl_pid = 4812;
+    buildMessage(source, sourceLength, message, control, sizeof(control), &kernel);
+    checkFalse(pockd::UsbUeventMonitor::isKernelSender(source, sourceLength, message),
+               "a non zero source port is refused", __FILE__, __LINE__);
+
+    source.nl_pid = 0;
+    source.nl_groups = 0;
+    buildMessage(source, sourceLength, message, control, sizeof(control), &kernel);
+    checkFalse(pockd::UsbUeventMonitor::isKernelSender(source, sourceLength, message),
+               "a unicast outside the kernel group is refused", __FILE__, __LINE__);
+
+    source.nl_groups = pockd::kUsbNetlinkKernelGroup;
+    buildMessage(source, sourceLength, message, control, sizeof(control), &kernel);
+    message.msg_flags |= MSG_CTRUNC;
+    checkFalse(pockd::UsbUeventMonitor::isKernelSender(source, sourceLength, message),
+               "a truncated control message is refused", __FILE__, __LINE__);
+
+    buildMessage(source, sourceLength, message, control, sizeof(control), &kernel);
+    checkFalse(pockd::UsbUeventMonitor::isKernelSender(source, sourceLength - 1, message),
+               "a short source address is refused", __FILE__, __LINE__);
+  }
+#endif
+
+  const UsbSysfs sysfs(sysRoot, devRoot, false, "");
+  checkTrue(sysfs.supported(), "the fake bus is supported", __FILE__, __LINE__);
+  const UsbSysfs missing(workDir + "/usb-absent", devRoot, false, "");
+  checkFalse(missing.supported(), "a missing bus is not supported", __FILE__, __LINE__);
+
+  std::vector<UsbDeviceInfo> devices;
+  std::size_t hidden = 0;
+  std::string error;
+  checkTrue(sysfs.enumerate(devices, hidden, error), "the fake tree enumerates", __FILE__,
+            __LINE__);
+  checkEqualInt(static_cast<long long>(devices.size()), 2, "two devices are grantable", __FILE__,
+                __LINE__);
+  checkEqualInt(static_cast<long long>(hidden), 3, "three devices are hidden by policy", __FILE__,
+                __LINE__);
+  if (devices.size() == 2) {
+    checkEqualString(devices[0].sysname, "1-1", "devices are sorted by sysname", __FILE__,
+                     __LINE__);
+    checkEqualString(devices[1].sysname, "1-3", "the second device is the probe", __FILE__,
+                     __LINE__);
+    checkEqualString(devices[0].idVendor, "1a86", "the vid is read", __FILE__, __LINE__);
+    checkEqualString(devices[0].idProduct, "7523", "the pid is read", __FILE__, __LINE__);
+    checkEqualInt(devices[0].busnum, 1, "the busnum is read", __FILE__, __LINE__);
+    checkEqualInt(devices[0].devnum, 9, "the devnum is read", __FILE__, __LINE__);
+    checkEqualInt(devices[0].deviceClass, 0xFF, "the device class is read as hex", __FILE__,
+                  __LINE__);
+    checkEqualInt(devices[0].majorNumber, 189, "the node major is read from uevent", __FILE__,
+                  __LINE__);
+    checkEqualInt(devices[0].minorNumber, 9, "the node minor is read from uevent", __FILE__,
+                  __LINE__);
+    checkEqualString(devices[0].devpath, "/devices/fake/1-1", "the devpath is read from uevent",
+                     __FILE__, __LINE__);
+    checkEqualString(devices[0].driver, "usb", "the driver symlink basename is read", __FILE__,
+                     __LINE__);
+    checkEqualInt(static_cast<long long>(devices[0].ttys.size()), 1,
+                  "the usb serial child is discovered", __FILE__, __LINE__);
+    if (!devices[0].ttys.empty()) {
+      checkEqualString(devices[0].ttys[0].name, "ttyUSB0", "the tty name is read", __FILE__,
+                       __LINE__);
+      checkEqualInt(devices[0].ttys[0].majorNumber, 188, "the tty major is read", __FILE__,
+                    __LINE__);
+      checkEqualInt(devices[0].ttys[0].minorNumber, 0, "the tty minor is read", __FILE__, __LINE__);
+      checkEqualString(devices[0].ttys[0].driver, "ch341", "the tty driver is the interface driver",
+                       __FILE__, __LINE__);
+    }
+    checkTrue(devices[1].ttys.empty(), "a device without a serial driver reports no tty", __FILE__,
+              __LINE__);
+    checkEqualInt(static_cast<long long>(devices[1].product.size()), 64,
+                  "a 4 KiB product attribute is clamped to 64 bytes", __FILE__, __LINE__);
+    const std::string listed = UsbPolicy::serializeInventory([&devices]() {
+      pockd::UsbInventory snapshot;
+      snapshot.supported = true;
+      snapshot.devices = devices;
+      return snapshot;
+    }());
+    checkContains(listed, "\"kinds\":[\"usbfs\",\"tty\"]", __FILE__, __LINE__);
+    checkContains(listed, "\"id\":\"1-3\",\"vid\":\"0483\",\"pid\":\"374b\"", __FILE__, __LINE__);
+  }
+
+  UsbDeviceInfo single;
+  checkTrue(sysfs.readDevice("1-1", single, error), "a single device reads back", __FILE__,
+            __LINE__);
+  checkEqualString(UsbPolicy::fingerprint(single), UsbPolicy::fingerprint(devices.front()),
+                   "a direct read matches the enumerated fingerprint", __FILE__, __LINE__);
+  checkFalse(sysfs.readDevice("1-9", single, error), "an absent device is refused", __FILE__,
+             __LINE__);
+  checkEqualString(error, "unknown usb device", "an absent device names the contract error",
+                   __FILE__, __LINE__);
+  checkFalse(sysfs.readDevice("usb1", single, error), "a root hub name is refused", __FILE__,
+             __LINE__);
+  checkFalse(sysfs.readDevice("../1-1", single, error), "a traversing id is refused", __FILE__,
+             __LINE__);
+
+  struct stat nodeInfo {};
+  std::string resolvedPath;
+  std::string nodeError;
+  checkTrue(sysfs.statHostNode(devices.front(), UsbKind::kUsbfs, "", nodeInfo, resolvedPath,
+                               nodeError),
+            "the fake usbfs node stats", __FILE__, __LINE__);
+  checkEqualString(resolvedPath, devRoot + "/bus/usb/001/009",
+                   "the usbfs host path is built from sysfs integers", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::isAcceptableNode(nodeInfo, devices.front().majorNumber,
+                                         devices.front().minorNumber, UsbKind::kUsbfs, 0u,
+                                         nodeError),
+             "a regular file posing as a usb node is refused", __FILE__, __LINE__);
+  checkEqualString(nodeError, "usb node is not a character device",
+                   "the fake node refusal names the file type", __FILE__, __LINE__);
+  checkTrue(sysfs.statHostNode(devices.front(), UsbKind::kTty, "ttyUSB0", nodeInfo, resolvedPath,
+                               nodeError),
+            "the fake tty node stats", __FILE__, __LINE__);
+  checkEqualString(resolvedPath, devRoot + "/ttyUSB0", "the tty host path is the device name",
+                   __FILE__, __LINE__);
+  checkFalse(sysfs.statHostNode(devices.front(), UsbKind::kTty, "ttyUSB7", nodeInfo, resolvedPath,
+                                nodeError),
+             "a missing tty node is refused", __FILE__, __LINE__);
+
+  const std::string acmRoot = workDir + "/usb-acm";
+  checkTrue(pockd::ensureDirectory(acmRoot + "/bus/usb/devices", 0755) &&
+                pockd::ensureDirectory(acmRoot + "/devices/fake", 0755),
+            "create the acm tree", __FILE__, __LINE__);
+  FakeUsbDevice acm;
+  acm.sysname = "2-1";
+  acm.vid = "2341";
+  acm.pid = "0043";
+  acm.busnum = 2;
+  acm.devnum = 3;
+  acm.deviceClass = "02";
+  acm.deviceSubClass = "02";
+  acm.interfaceClass = "02";
+  acm.interfaceSubClass = "02";
+  acm.interfaceProtocol = "01";
+  acm.interfaceDriver = "cdc_acm";
+  acm.ttyNames = {"ttyACM0"};
+  acm.ttyUnderTtyDirectory = true;
+  checkTrue(createFakeUsbDevice(acmRoot, acm, 189u, 3u, 166u, 0u), "create the acm device",
+            __FILE__, __LINE__);
+  const UsbSysfs acmSysfs(acmRoot, devRoot, false, "");
+  std::vector<UsbDeviceInfo> acmDevices;
+  std::size_t acmHidden = 0;
+  checkTrue(acmSysfs.enumerate(acmDevices, acmHidden, error), "the acm tree enumerates", __FILE__,
+            __LINE__);
+  checkEqualInt(static_cast<long long>(acmDevices.size()), 1, "the acm device is grantable",
+                __FILE__, __LINE__);
+  if (!acmDevices.empty()) {
+    checkEqualInt(static_cast<long long>(acmDevices[0].ttys.size()), 1,
+                  "the cdc_acm tty subdirectory is discovered", __FILE__, __LINE__);
+    if (!acmDevices[0].ttys.empty()) {
+      checkEqualString(acmDevices[0].ttys[0].name, "ttyACM0", "the acm tty name is read", __FILE__,
+                       __LINE__);
+      checkEqualInt(acmDevices[0].ttys[0].majorNumber, 166, "the acm tty major is read", __FILE__,
+                    __LINE__);
+    }
+  }
+
+  const std::string escapeRoot = workDir + "/usb-escape";
+  checkTrue(pockd::ensureDirectory(escapeRoot + "/bus/usb/devices", 0755) &&
+                pockd::ensureDirectory(escapeRoot + "/devices/fake", 0755) &&
+                pockd::ensureDirectory(workDir + "/usb-outside", 0755),
+            "create the escape tree", __FILE__, __LINE__);
+  checkTrue(writeFakeAttribute(workDir + "/usb-outside", "idVendor", "dead"),
+            "seed the outside device", __FILE__, __LINE__);
+  checkEqualInt(::symlink("../../../../usb-outside",
+                          (escapeRoot + "/bus/usb/devices/3-1").c_str()),
+                0, "link a device outside the sysfs root", __FILE__, __LINE__);
+  const UsbSysfs escapeSysfs(escapeRoot, devRoot, false, "");
+  std::vector<UsbDeviceInfo> escapeDevices;
+  std::size_t escapeHidden = 0;
+  checkTrue(escapeSysfs.enumerate(escapeDevices, escapeHidden, error), "the escape tree enumerates",
+            __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(escapeDevices.size()), 0,
+                "a symlink outside the sysfs root is not listed", __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(escapeHidden), 1,
+                "a symlink outside the sysfs root counts as hidden", __FILE__, __LINE__);
+  UsbDeviceInfo escaped;
+  checkFalse(escapeSysfs.readDevice("3-1", escaped, error),
+             "a symlink outside the sysfs root cannot be read directly", __FILE__, __LINE__);
+
+  const std::string capRoot = workDir + "/usb-cap";
+  checkTrue(pockd::ensureDirectory(capRoot + "/bus/usb/devices", 0755) &&
+                pockd::ensureDirectory(capRoot + "/devices/fake", 0755),
+            "create the cap tree", __FILE__, __LINE__);
+  bool capBuilt = true;
+  for (unsigned int index = 0; index < 200u && capBuilt; ++index) {
+    FakeUsbDevice crowd;
+    crowd.sysname = "1-" + std::to_string(index % 200u + 1u) + "." +
+                    std::to_string(index / 200u + 1u);
+    crowd.devnum = index % 200u + 1u;
+    crowd.deviceClass = "ff";
+    crowd.interfaceClass = "ff";
+    capBuilt = createFakeUsbDevice(capRoot, crowd, 189u, crowd.devnum, 188u, 0u);
+  }
+  checkTrue(capBuilt, "create 200 fake devices", __FILE__, __LINE__);
+  const UsbSysfs capSysfs(capRoot, devRoot, false, "");
+  std::vector<UsbDeviceInfo> capDevices;
+  std::size_t capHidden = 0;
+  checkTrue(capSysfs.enumerate(capDevices, capHidden, error), "the cap tree enumerates", __FILE__,
+            __LINE__);
+  checkEqualInt(static_cast<long long>(capDevices.size()),
+                static_cast<long long>(pockd::kUsbMaxDevices),
+                "the device list is truncated at the cap", __FILE__, __LINE__);
+
+  const std::string ttyCapRoot = workDir + "/usb-ttycap";
+  checkTrue(pockd::ensureDirectory(ttyCapRoot + "/bus/usb/devices", 0755) &&
+                pockd::ensureDirectory(ttyCapRoot + "/devices/fake", 0755),
+            "create the tty cap tree", __FILE__, __LINE__);
+  FakeUsbDevice crowded;
+  crowded.sysname = "4-1";
+  crowded.busnum = 4;
+  crowded.devnum = 2;
+  crowded.deviceClass = "ff";
+  crowded.interfaceClass = "ff";
+  crowded.interfaceDriver = "ch341";
+  for (unsigned int index = 0; index < 20u; ++index) {
+    crowded.ttyNames.push_back("ttyUSB" + std::to_string(100u + index));
+  }
+  checkTrue(createFakeUsbDevice(ttyCapRoot, crowded, 189u, 2u, 188u, 0u),
+            "create a device with 20 tty children", __FILE__, __LINE__);
+  const UsbSysfs ttyCapSysfs(ttyCapRoot, devRoot, false, "");
+  std::vector<UsbDeviceInfo> ttyCapDevices;
+  std::size_t ttyCapHidden = 0;
+  checkTrue(ttyCapSysfs.enumerate(ttyCapDevices, ttyCapHidden, error),
+            "the tty cap tree enumerates", __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(ttyCapDevices.size()), 1, "the crowded device is grantable",
+                __FILE__, __LINE__);
+  if (!ttyCapDevices.empty()) {
+    checkEqualInt(static_cast<long long>(ttyCapDevices[0].ttys.size()),
+                  static_cast<long long>(pockd::kUsbMaxTtyPerDevice),
+                  "the tty list is truncated at eight", __FILE__, __LINE__);
+  }
+}
+
+void testUsbNodeCreation(const std::string& workDir) {
+  gCurrentTest = "UsbNodeCreation";
+  if (::geteuid() != 0) {
+    std::fprintf(stdout, "SKIP testUsbNodeCreation requires root\n");
+    std::fflush(stdout);
+    return;
+  }
+  using pockd::UsbKind;
+  using pockd::UsbPolicy;
+  using pockd::UsbSysfs;
+
+  const std::string sysRoot = workDir + "/usb-root-sys";
+  const std::string devRoot = workDir + "/usb-root-dev";
+  checkTrue(buildFakeUsbTree(sysRoot, 189u, 4u, 188u, 0u, 0), "build the privileged sysfs tree",
+            __FILE__, __LINE__);
+  checkTrue(pockd::ensureDirectory(devRoot + "/bus/usb/001", 0755),
+            "create the privileged dev tree", __FILE__, __LINE__);
+  const std::string usbfsNode = devRoot + "/bus/usb/001/009";
+  const std::string ttyNode = devRoot + "/ttyUSB0";
+  checkEqualInt(::mknod(usbfsNode.c_str(), S_IFCHR | 0660, makedev(189, 4)), 0,
+                "create a real usbfs char node", __FILE__, __LINE__);
+  checkEqualInt(::mknod(ttyNode.c_str(), S_IFCHR | 0660, makedev(188, 0)), 0,
+                "create a real tty char node", __FILE__, __LINE__);
+
+  const UsbSysfs sysfs(sysRoot, devRoot, false, "");
+  std::vector<pockd::UsbDeviceInfo> devices;
+  std::size_t hidden = 0;
+  std::string error;
+  checkTrue(sysfs.enumerate(devices, hidden, error), "the privileged tree enumerates", __FILE__,
+            __LINE__);
+  checkTrue(!devices.empty(), "the privileged tree lists the serial device", __FILE__, __LINE__);
+  if (devices.empty()) {
+    return;
+  }
+  struct stat nodeInfo {};
+  std::string resolvedPath;
+  std::string nodeError;
+  checkTrue(sysfs.statHostNode(devices.front(), UsbKind::kUsbfs, "", nodeInfo, resolvedPath,
+                               nodeError),
+            "the real usbfs node stats", __FILE__, __LINE__);
+  checkTrue(UsbPolicy::isAcceptableNode(nodeInfo, 189u, 4u, UsbKind::kUsbfs, 0u, nodeError),
+            "a real 189:4 node passes the production node rules", __FILE__, __LINE__);
+  checkTrue(sysfs.statHostNode(devices.front(), UsbKind::kTty, "ttyUSB0", nodeInfo, resolvedPath,
+                               nodeError),
+            "the real tty node stats", __FILE__, __LINE__);
+  checkTrue(UsbPolicy::isAcceptableNode(nodeInfo, 188u, 0u, UsbKind::kTty, 0u, nodeError),
+            "a real 188:0 node passes the production node rules", __FILE__, __LINE__);
+  checkFalse(UsbPolicy::isAcceptableNode(nodeInfo, 188u, 0u, UsbKind::kUsbfs, 0u, nodeError),
+             "a real tty node is still refused for a raw grant", __FILE__, __LINE__);
+
+  pockd::RuntimeConfig hostConfig;
+  hostConfig.hostPtyMode = true;
+  pockd::ContainerRuntime hostRuntime(hostConfig);
+  pockd::UsbNodeSpec spec;
+  spec.kind = UsbKind::kTty;
+  spec.ttyName = "ttyUSB0";
+  spec.majorNumber = 188;
+  spec.minorNumber = 0;
+  std::string label;
+  checkTrue(hostRuntime.createUsbNode(spec, label, error),
+            "host-pty mode records a grant without a node", __FILE__, __LINE__);
+  checkEqualString(label, "host-pty", "host-pty mode reports its own label", __FILE__, __LINE__);
+  spec.ttyName = "ttyS0";
+  checkFalse(hostRuntime.createUsbNode(spec, label, error),
+             "a node outside the tty regex is refused before any syscall", __FILE__, __LINE__);
+  ::unlink(usbfsNode.c_str());
+  ::unlink(ttyNode.c_str());
+}
+
+void testLiveUsb(LiveFixture& fixture) {
+  gCurrentTest = "LiveUsb";
+  std::string response;
+
+  StreamClient legacy;
+  checkTrue(authenticate(legacy, fixture.port, kTestToken, response), "legacy usb client auth",
+            __FILE__, __LINE__);
+  checkTrue(legacy.send("USB_LIST\n") && legacy.readLine(response, 3000),
+            "USB_LIST on a legacy session", __FILE__, __LINE__);
+  checkTrue(response.rfind("OK {\"supported\":true,", 0) == 0,
+            "USB_LIST answers on either handshake", __FILE__, __LINE__);
+  checkContains(response, "\"policy\":\"full\"", __FILE__, __LINE__);
+  checkContains(response, "\"hidden\":3", __FILE__, __LINE__);
+  checkContains(response, "\"revision\":", __FILE__, __LINE__);
+  checkContains(response, "\"id\":\"1-1\"", __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(response.find("\"id\":\"1-2\"")), -1,
+                "a storage device is never listed", __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(response.find("\"id\":\"1-4\"")), -1,
+                "a boot keyboard is never listed", __FILE__, __LINE__);
+
+  const std::size_t fingerprintAt = response.find("\"fingerprint\":\"");
+  std::string serialFingerprint;
+  if (checkTrue(fingerprintAt != std::string::npos, "the inventory carries a fingerprint", __FILE__,
+                __LINE__)) {
+    serialFingerprint = response.substr(fingerprintAt + 15, 32);
+  }
+  checkTrue(pockd::UsbPolicy::isValidFingerprint(serialFingerprint),
+            "the listed fingerprint is 32 lower hex", __FILE__, __LINE__);
+
+  const std::string grantLine = "USB_GRANT {\"id\":\"1-1\",\"fingerprint\":\"" + serialFingerprint +
+                                "\",\"kind\":\"tty\",\"node\":\"ttyUSB0\"}";
+  checkTrue(legacy.send(grantLine + "\n") && legacy.readLine(response, 3000),
+            "USB_GRANT on a legacy session", __FILE__, __LINE__);
+  checkEqualString(response, "ERR mutual authentication required for usb grants",
+                   "a bearer token session cannot grant", __FILE__, __LINE__);
+  checkTrue(legacy.send("USB_REVOKE {\"all\":true}\n") && legacy.readLine(response, 3000),
+            "USB_REVOKE on a legacy session", __FILE__, __LINE__);
+  checkEqualString(response, "ERR mutual authentication required for usb grants",
+                   "a bearer token session cannot revoke", __FILE__, __LINE__);
+  legacy.close();
+
+  StreamClient client;
+  checkTrue(authenticateMutual(client, fixture.port, response), "mutual usb client auth", __FILE__,
+            __LINE__);
+  checkEqualString(response, "OK", "the usb client completed mutual auth", __FILE__, __LINE__);
+
+  checkTrue(client.send("USB_LIST extra\n") && client.readLine(response, 3000),
+            "USB_LIST with an argument", __FILE__, __LINE__);
+  checkEqualString(response, "ERR USB_LIST takes no argument", "USB_LIST takes no argument",
+                   __FILE__, __LINE__);
+  checkTrue(client.send("USB_GRANT\n") && client.readLine(response, 3000),
+            "USB_GRANT without an argument", __FILE__, __LINE__);
+  checkEqualString(response, "ERR expected USB_GRANT <json>", "USB_GRANT needs json", __FILE__,
+                   __LINE__);
+  checkTrue(client.send("USB_REVOKE\n") && client.readLine(response, 3000),
+            "USB_REVOKE without an argument", __FILE__, __LINE__);
+  checkEqualString(response, "ERR expected USB_REVOKE <json>", "USB_REVOKE needs json", __FILE__,
+                   __LINE__);
+
+  checkTrue(client.send("USB_GRANT {\"id\":\"1-1\",\"fingerprint\":\"" + repeatString('0', 32) +
+                        "\",\"kind\":\"tty\",\"node\":\"ttyUSB0\"}\n") &&
+                client.readLine(response, 3000),
+            "USB_GRANT with a stale fingerprint", __FILE__, __LINE__);
+  checkEqualString(response, "ERR usb device changed since it was listed",
+                   "a stale fingerprint is refused", __FILE__, __LINE__);
+  checkTrue(client.send("USB_GRANT {\"id\":\"1-2\",\"fingerprint\":\"" + serialFingerprint +
+                        "\",\"kind\":\"usbfs\"}\n") &&
+                client.readLine(response, 3000),
+            "USB_GRANT on a storage device", __FILE__, __LINE__);
+  checkEqualString(response, "ERR unknown usb device",
+                   "a device hidden by policy is unknown to the client", __FILE__, __LINE__);
+  checkTrue(client.send("USB_GRANT {\"id\":\"1-7\",\"fingerprint\":\"" + serialFingerprint +
+                        "\",\"kind\":\"usbfs\"}\n") &&
+                client.readLine(response, 3000),
+            "USB_GRANT on an absent device", __FILE__, __LINE__);
+  checkEqualString(response, "ERR unknown usb device", "an absent device is unknown", __FILE__,
+                   __LINE__);
+  checkTrue(client.send("USB_GRANT {\"id\":\"1-1\",\"fingerprint\":\"" + serialFingerprint +
+                        "\",\"kind\":\"tty\",\"node\":\"ttyUSB3\"}\n") &&
+                client.readLine(response, 3000),
+            "USB_GRANT with a foreign tty node", __FILE__, __LINE__);
+  checkEqualString(response, "ERR usb node does not belong to this device",
+                   "a tty node from another device is refused", __FILE__, __LINE__);
+
+  StreamClient subscriber;
+  checkTrue(authenticate(subscriber, fixture.port, kTestToken, response), "usb subscriber auth",
+            __FILE__, __LINE__);
+  checkTrue(subscriber.send("SUBSCRIBE\n") && subscriber.readLine(response, 3000),
+            "usb subscriber subscribes", __FILE__, __LINE__);
+  checkEqualString(response, "OK", "usb subscriber accepted", __FILE__, __LINE__);
+
+  checkTrue(client.send(grantLine + "\n") && client.readLine(response, 5000),
+            "USB_GRANT on the serial port", __FILE__, __LINE__);
+  checkTrue(response.rfind("OK {\"revision\":", 0) == 0, "the serial grant succeeds", __FILE__,
+            __LINE__);
+  checkContains(response, "\"granted\":{\"id\":\"1-1\",\"kind\":\"tty\",\"node\":\"ttyUSB0\"",
+                __FILE__, __LINE__);
+  checkContains(response, "\"uid\":6500,\"gid\":6500,\"mode\":\"0660\"", __FILE__, __LINE__);
+  checkContains(response, "\"label\":\"host-pty\"", __FILE__, __LINE__);
+
+  std::string grantedEvent;
+  bool sawGranted = false;
+  for (int attempt = 0; attempt < 8 && !sawGranted; ++attempt) {
+    if (!subscriber.readLine(grantedEvent, 3000)) {
+      break;
+    }
+    sawGranted = grantedEvent.find("\"event\":\"usb\"") != std::string::npos &&
+                 grantedEvent.find("\"action\":\"granted\"") != std::string::npos;
+  }
+  checkTrue(sawGranted, "a usb granted event reaches the subscriber", __FILE__, __LINE__);
+  checkContains(grantedEvent, "\"id\":\"1-1\",\"kind\":\"tty\"", __FILE__, __LINE__);
+  checkContains(grantedEvent, "\"revision\":", __FILE__, __LINE__);
+
+  checkTrue(client.send(grantLine + "\n") && client.readLine(response, 3000),
+            "USB_GRANT twice on one device", __FILE__, __LINE__);
+  checkEqualString(response, "ERR usb device is already granted",
+                   "a second grant on one device is refused", __FILE__, __LINE__);
+
+  StreamClient statusClient;
+  checkTrue(authenticate(statusClient, fixture.port, kTestToken, response), "usb status auth",
+            __FILE__, __LINE__);
+  checkTrue(statusClient.send("STATUS\n") && statusClient.readLine(response, 3000),
+            "STATUS with a live grant", __FILE__, __LINE__);
+  checkContains(response, "\"usb_supported\":true", __FILE__, __LINE__);
+  checkContains(response, "\"usb_policy\":\"full\"", __FILE__, __LINE__);
+  checkContains(response, "\"usb_grants\":1", __FILE__, __LINE__);
+  checkContains(response, "\"usb_revision\":", __FILE__, __LINE__);
+
+  checkTrue(client.send("USB_LIST\n") && client.readLine(response, 3000),
+            "USB_LIST with a live grant", __FILE__, __LINE__);
+  checkContains(response, "\"granted\":true", __FILE__, __LINE__);
+  checkContains(response, "\"grants\":[{\"id\":\"1-1\",\"kind\":\"tty\",\"node\":\"ttyUSB0\"",
+                __FILE__, __LINE__);
+
+  checkTrue(client.send("USB_REVOKE {\"id\":\"1-6\"}\n") && client.readLine(response, 3000),
+            "USB_REVOKE on an unknown id", __FILE__, __LINE__);
+  checkContains(response, "\"revoked\":0", __FILE__, __LINE__);
+  checkContains(response, "\"holders\":[]", __FILE__, __LINE__);
+
+  checkTrue(client.send("USB_REVOKE {\"id\":\"1-1\"}\n") && client.readLine(response, 3000),
+            "USB_REVOKE on the serial port", __FILE__, __LINE__);
+  checkContains(response, "\"revoked\":1", __FILE__, __LINE__);
+
+  std::string revokedEvent;
+  bool sawRevoked = false;
+  for (int attempt = 0; attempt < 8 && !sawRevoked; ++attempt) {
+    if (!subscriber.readLine(revokedEvent, 3000)) {
+      break;
+    }
+    sawRevoked = revokedEvent.find("\"event\":\"usb\"") != std::string::npos &&
+                 revokedEvent.find("\"action\":\"revoked\"") != std::string::npos;
+  }
+  checkTrue(sawRevoked, "a usb revoked event reaches the subscriber", __FILE__, __LINE__);
+  subscriber.close();
+
+  checkTrue(statusClient.send("STATUS\n") && statusClient.readLine(response, 3000),
+            "STATUS after the revoke", __FILE__, __LINE__);
+  checkContains(response, "\"usb_grants\":0", __FILE__, __LINE__);
+  checkContains(response, "\"usb_uevents\":", __FILE__, __LINE__);
+
+  checkTrue(client.send("USB_LIST\n") && client.readLine(response, 3000), "USB_LIST for the cap",
+            __FILE__, __LINE__);
+  std::vector<std::string> ids;
+  std::vector<std::string> fingerprints;
+  std::size_t cursor = 0;
+  while (true) {
+    const std::size_t idAt = response.find("{\"id\":\"", cursor);
+    if (idAt == std::string::npos) {
+      break;
+    }
+    const std::size_t idEnd = response.find('"', idAt + 7);
+    const std::size_t fingerprintAtNext = response.find("\"fingerprint\":\"", idAt);
+    if (idEnd == std::string::npos || fingerprintAtNext == std::string::npos) {
+      break;
+    }
+    ids.push_back(response.substr(idAt + 7, idEnd - idAt - 7));
+    fingerprints.push_back(response.substr(fingerprintAtNext + 15, 32));
+    cursor = fingerprintAtNext + 15 + 32;
+  }
+  checkTrue(ids.size() >= pockd::kUsbMaxGrants + 1,
+            "the fixture lists more devices than the grant cap", __FILE__, __LINE__);
+  checkEqualInt(static_cast<long long>(ids.size()), static_cast<long long>(fingerprints.size()),
+                "every listed device carries a fingerprint", __FILE__, __LINE__);
+
+  std::size_t accepted = 0;
+  std::string capResponse;
+  for (std::size_t index = 0; index < ids.size(); ++index) {
+    const std::string line = "USB_GRANT {\"id\":\"" + ids[index] + "\",\"fingerprint\":\"" +
+                             fingerprints[index] + "\",\"kind\":\"usbfs\"}";
+    if (!client.send(line + "\n") || !client.readLine(capResponse, 3000)) {
+      break;
+    }
+    if (capResponse.rfind("OK ", 0) == 0) {
+      accepted += 1;
+      continue;
+    }
+    break;
+  }
+  checkEqualInt(static_cast<long long>(accepted), static_cast<long long>(pockd::kUsbMaxGrants),
+                "exactly the grant cap is accepted", __FILE__, __LINE__);
+  checkEqualString(capResponse, "ERR too many usb grants, revoke one first",
+                   "the grant above the cap is refused", __FILE__, __LINE__);
+
+  checkTrue(statusClient.send("STATUS\n") && statusClient.readLine(response, 3000),
+            "STATUS at the grant cap", __FILE__, __LINE__);
+  checkContains(response, "\"usb_grants\":8", __FILE__, __LINE__);
+
+  const std::size_t revisionBefore = currentUsbRevision(statusClient);
+  checkTrue(client.send("USB_REVOKE {\"all\":true}\n") && client.readLine(response, 5000),
+            "USB_REVOKE all", __FILE__, __LINE__);
+  checkContains(response, "\"revoked\":8", __FILE__, __LINE__);
+  const std::size_t revisionAfter = currentUsbRevision(statusClient);
+  checkTrue(revisionAfter > revisionBefore, "the revision strictly increases across a revoke all",
+            __FILE__, __LINE__);
+  checkTrue(statusClient.send("STATUS\n") && statusClient.readLine(response, 3000),
+            "STATUS after revoke all", __FILE__, __LINE__);
+  checkContains(response, "\"usb_grants\":0", __FILE__, __LINE__);
+
+  StreamClient sudoClient;
+  checkTrue(authenticate(sudoClient, fixture.port, kTestToken, response), "lockdown client auth",
+            __FILE__, __LINE__);
+  checkTrue(sudoClient.send("SET_SUDO off\n") && sudoClient.readLine(response, 3000),
+            "turn lockdown on", __FILE__, __LINE__);
+  checkContains(response, "\"allow_sudo\":false", __FILE__, __LINE__);
+  checkTrue(client.send("USB_LIST\n") && client.readLine(response, 3000), "USB_LIST in lockdown",
+            __FILE__, __LINE__);
+  checkContains(response, "\"policy\":\"serial\"", __FILE__, __LINE__);
+  checkTrue(client.send("USB_GRANT {\"id\":\"1-1\",\"fingerprint\":\"" + serialFingerprint +
+                        "\",\"kind\":\"usbfs\"}\n") &&
+                client.readLine(response, 3000),
+            "USB_GRANT raw in lockdown", __FILE__, __LINE__);
+  checkEqualString(response,
+                   "ERR raw usb access is refused in lockdown mode, grant the serial port instead",
+                   "raw usb is refused in lockdown", __FILE__, __LINE__);
+  checkTrue(client.send(grantLine + "\n") && client.readLine(response, 5000),
+            "USB_GRANT serial in lockdown", __FILE__, __LINE__);
+  checkTrue(response.rfind("OK ", 0) == 0, "a serial grant still works in lockdown", __FILE__,
+            __LINE__);
+  checkTrue(client.send("USB_REVOKE {\"all\":true}\n") && client.readLine(response, 5000),
+            "USB_REVOKE after the lockdown grant", __FILE__, __LINE__);
+  checkContains(response, "\"revoked\":1", __FILE__, __LINE__);
+  checkTrue(sudoClient.send("SET_SUDO on\n") && sudoClient.readLine(response, 3000),
+            "turn lockdown off", __FILE__, __LINE__);
+  checkContains(response, "\"allow_sudo\":true", __FILE__, __LINE__);
+  sudoClient.close();
+
+  StreamClient oversized;
+  checkTrue(authenticateMutual(oversized, fixture.port, response), "oversized usb client auth",
+            __FILE__, __LINE__);
+  checkTrue(oversized.send("USB_GRANT " + repeatString('x', 70000) + "\n"),
+            "send a 70 KiB usb argument", __FILE__, __LINE__);
+  checkFalse(oversized.readLine(response, 1500), "an oversized usb line closes the connection",
+             __FILE__, __LINE__);
+  oversized.close();
+
+  client.close();
+  statusClient.close();
+}
+
 int main() {
   std::signal(SIGPIPE, SIG_IGN);
   const std::string unitWorkDir = makeTemporaryDirectory();
@@ -3942,14 +6882,28 @@ int main() {
   testFsckRunner(unitWorkDir);
   testJson();
   testBridgeValidator();
+  testHandoffValidator();
+  testHandoffWriteFile(unitWorkDir);
   testProtocol();
   testDnsSync();
   testMountPlan();
   testTimezoneValidation();
   testManagedContextMerge(unitWorkDir);
+  testContextOptOut(unitWorkDir);
+  testKitProbeReply();
+  testUsbPolicy();
+  testUsbEnumerationFakeSysfs(unitWorkDir);
+  testUsbNodeCreation(unitWorkDir);
+  testKitHelperEmbedded();
+  testKitHelperInstall(unitWorkDir);
+  testHandoffHelperInstall(unitWorkDir);
+  testBridgeHelpersInstall(unitWorkDir);
   testEventBusBackpressure();
   testUpdateManifest();
+  testContainerInitStdioFailsClosed(unitWorkDir);
+  testUniqueFd();
   testSanitizeDiagnostic();
+  testLogRotation(unitWorkDir);
   testSelfUpdateSupport(unitWorkDir);
   testResizeRootfs(unitWorkDir);
   removeTree(unitWorkDir);
@@ -3963,12 +6917,15 @@ int main() {
   testLiveControl(fixture);
   testLiveMutualAuth(fixture);
   testLiveBridge(fixture);
+  testLiveHandoffWrite(fixture);
+  testLiveShowQr(fixture);
   testBridgeRateLimit(fixture);
   testBridgeSaturation(fixture);
   testLiveAttach(fixture);
   testSlowlorisDeadline(fixture);
   testClientCap(fixture);
   testLiveRootfsStatus(fixture);
+  testLiveUsb(fixture);
   stopLiveDaemon(fixture);
   testDuplicateDaemonLock();
   testResizeSerialization();

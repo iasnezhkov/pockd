@@ -39,7 +39,15 @@ Vendor `daemon/` into your device tree and copy `rom-integration/pockd.rc` next 
 ```bp
 cc_binary {
     name: "pockd",
-    srcs: ["pockd.cpp"],
+    srcs: [
+        "pockd.cpp",
+        "ContainerRuntime.cpp",
+        "ContainerRuntimeFs.cpp",
+        "ContainerRuntimeUsb.cpp",
+        "Server.cpp",
+        "ServerBridge.cpp",
+        "ServerUsb.cpp",
+    ],
     local_include_dirs: ["."],
     system_ext_specific: true,
     compile_multilib: "64",

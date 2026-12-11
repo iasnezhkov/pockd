@@ -40,6 +40,7 @@ class PtySessionController(
     private val scope: CoroutineScope,
     private val clientProvider: () -> DaemonClient,
     private val onClipboardWrite: ((String) -> Unit)? = null,
+    private val onOutputActivity: ((String, Long) -> Unit)? = null,
 ) {
     private val lock = Any()
     private val buffer = TerminalBuffer(DEFAULT_COLS, DEFAULT_ROWS)
@@ -147,6 +148,7 @@ class PtySessionController(
                 flushPendingGeometry(safeCols, safeRows)
                 var lastHeartbeatSent = System.nanoTime() / 1_000_000L
                 var lastReceived = lastHeartbeatSent
+                var lastActivityReported = 0L
                 while (isActive && attachEpoch.get() == myEpoch && attachment === active) {
                     val frame = active.nextFrame()
                     if (attachEpoch.get() != myEpoch || attachment !== active) {
@@ -169,6 +171,10 @@ class PtySessionController(
                         ProtocolFrames.TYPE_DATA -> {
                             if (attachEpoch.get() != myEpoch || attachment !== active) {
                                 break
+                            }
+                            if (now - lastActivityReported >= ACTIVITY_REPORT_INTERVAL_MS) {
+                                lastActivityReported = now
+                                onOutputActivity?.invoke(session, now)
                             }
                             synchronized(lock) { parser.beginFrame() }
                             var offset = 0
@@ -377,6 +383,7 @@ class PtySessionController(
         const val SEND_CHUNK_BYTES: Int = 32768
         const val FEED_CHUNK_BYTES: Int = 8192
         const val OUTBOUND_CAPACITY: Int = 256
+        const val ACTIVITY_REPORT_INTERVAL_MS: Long = 250L
         const val MAX_SCROLL_EVENTS_PER_GESTURE: Int = 8
 
         fun encodeTapInput(

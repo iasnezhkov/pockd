@@ -19,10 +19,20 @@ import dev.nonbiri.pockd.protocol.DaemonEndpoint
 import dev.nonbiri.pockd.protocol.DaemonEvent
 import dev.nonbiri.pockd.protocol.DaemonStatus
 import dev.nonbiri.pockd.protocol.DaemonUpgradeRequiredException
+import dev.nonbiri.pockd.protocol.HandoffCodec
+import dev.nonbiri.pockd.protocol.HandoffCrypto
+import dev.nonbiri.pockd.protocol.HandoffKind
+import dev.nonbiri.pockd.protocol.HandoffLaunch
+import dev.nonbiri.pockd.protocol.HandoffSchema
 import dev.nonbiri.pockd.protocol.KeepAwakeAction
 import dev.nonbiri.pockd.protocol.ProtocolFrames
 import dev.nonbiri.pockd.protocol.TcpStreamFactory
+import dev.nonbiri.pockd.protocol.UsbInventory
 import dev.nonbiri.pockd.service.AgentContext
+import dev.nonbiri.pockd.service.KitCatalog
+import dev.nonbiri.pockd.service.KitInstallPhase
+import dev.nonbiri.pockd.service.KitInstallReducer
+import dev.nonbiri.pockd.service.KitProgressParser
 import dev.nonbiri.pockd.terminal.AnsiParser
 import dev.nonbiri.pockd.terminal.TerminalBuffer
 
@@ -112,12 +122,24 @@ class LiveDaemonIntegrationTest {
                 ".claude/CLAUDE.md",
                 ".gemini/GEMINI.md",
                 ".gemini/config/GEMINI.md",
+                ".codex/AGENTS.md",
                 "AGENTS.md",
             )) {
                 val syncedText = Files.readString(contextHome.resolve(rel))
                 assertTrue(syncedText.contains("Linux Container Environment"))
                 assertTrue(syncedText.contains("Prefer minimal diffs."))
             }
+
+            val kitsInHostPty = client.probeKits()
+            assertTrue("PROBE_KITS must fail in host-pty mode", kitsInHostPty.isFailure)
+            assertEquals(
+                "kits are not available in host-pty mode",
+                kitsInHostPty.exceptionOrNull()?.message,
+            )
+            assertTrue(
+                "the control loop must survive PROBE_KITS",
+                client.status().isSuccess,
+            )
             assertEquals(false, client.keepAwake(KeepAwakeAction.STATUS).getOrThrow())
 
             val subscription = client.openSubscription(SUBSCRIBE_TIMEOUT_MS)
@@ -146,6 +168,31 @@ class LiveDaemonIntegrationTest {
                 assertEquals("line1\nline2", notify.body)
                 assertEquals("http://127.0.0.1:52341/board", notify.url)
                 assertEquals("pockd.demo.web", notify.tag)
+
+                val progressJson = """{"v":1,"s":2,"n":4,"p":"download","l":"Downloading Claude Code","d":160000000,"t":320000000,"r":2500000,"pct":50,"st":"running","m":"v2.1.345"}"""
+                val progressRun = bridgeCli(
+                    bridgeSocket,
+                    "notify-android",
+                    "Claude Code",
+                    "--body=$progressJson",
+                    "--tag",
+                    "pockd-kit:progress:claude-code",
+                    "--quiet",
+                )
+                assertEquals("kit progress notify must be accepted: ${progressRun.second}", 0, progressRun.first)
+                val progressNotify = awaitEvent(subscription) {
+                    it is DaemonEvent.Notify && it.tag == "pockd-kit:progress:claude-code"
+                } as DaemonEvent.Notify
+                val parsedProgress = KitProgressParser.parse(progressNotify.tag, progressNotify.body)
+                assertNotNull(parsedProgress)
+                val kitState = KitInstallReducer.applyProgress(
+                    KitInstallReducer.initial(KitCatalog.byId("claude-code")!!, needsNode22 = false),
+                    parsedProgress!!,
+                )
+                assertEquals(KitInstallPhase.RUNNING, kitState.phase)
+                assertEquals(2, kitState.activeStep)
+                assertEquals(50, kitState.percent)
+                assertEquals("2.1.345", kitState.version)
 
                 val keepAwakeRun = bridgeCli(bridgeSocket, "keep-awake", "on")
                 assertEquals("keep-awake must be accepted: ${keepAwakeRun.second}", 0, keepAwakeRun.first)
@@ -277,6 +324,245 @@ class LiveDaemonIntegrationTest {
             }
             workDir.toFile().deleteRecursively()
         }
+    }
+
+    @Test
+    fun kotlinClientDrivesRealUsbListingAndFailClosedGrantsOverTheWire() {
+        val binary = locateHostBinary() ?: return
+        val workDir = Files.createTempDirectory(Paths.get(TEMP_ROOT), "pockd-usb-e2e")
+        val tokenFile = workDir.resolve("daemon.token")
+        val portFile = workDir.resolve("port")
+        val bridgeSocket = workDir.resolve("bridge.sock")
+        val logFile = workDir.resolve("daemon.log")
+        val sysRoot = workDir.resolve("fake-sys")
+        val devRoot = workDir.resolve("fake-dev")
+
+        Files.write(tokenFile, (TOKEN + "\n").toByteArray(Charsets.UTF_8))
+        Files.setPosixFilePermissions(tokenFile, PosixFilePermissions.fromString("rw-------"))
+        buildFakeUsbTree(sysRoot)
+        Files.createDirectories(devRoot.resolve("bus/usb/001"))
+
+        val process = ProcessBuilder(
+            binary.absolutePath,
+            "--host-pty",
+            "--host-shell",
+            "/bin/sh",
+            "--tcp",
+            "0",
+            "--port-file",
+            portFile.toAbsolutePath().toString(),
+            "--token-file",
+            tokenFile.toAbsolutePath().toString(),
+            "--bridge-socket",
+            bridgeSocket.toAbsolutePath().toString(),
+            "--state-dir",
+            workDir.toAbsolutePath().toString(),
+            "--usb-sysfs-root",
+            sysRoot.toAbsolutePath().toString(),
+            "--usb-dev-root",
+            devRoot.toAbsolutePath().toString(),
+            "--usb-max-grants",
+            "4",
+        )
+            .redirectErrorStream(true)
+            .redirectOutput(logFile.toFile())
+            .start()
+
+        try {
+            val port = awaitPort(portFile, process)
+            val client = DaemonClient(
+                endpoint = DaemonEndpoint.Tcp(DaemonEndpoint.LOOPBACK_HOST, port),
+                tokenProvider = { TOKEN },
+                streamFactory = TcpStreamFactory,
+            )
+            awaitDaemon(client)
+
+            val inventory = client.usbList().getOrThrow()
+            assertTrue(inventory.supported)
+            assertEquals(UsbInventory.POLICY_FULL, inventory.policy)
+            assertEquals(3, inventory.hidden)
+            assertEquals(listOf("1-1", "1-3"), inventory.devices.map { it.id })
+            assertTrue(inventory.grants.isEmpty())
+            val serial = inventory.devices.first()
+            assertEquals("1a86", serial.vendorId)
+            assertEquals("7523", serial.productId)
+            assertEquals("USB Serial", serial.product)
+            assertTrue(serial.supportsSerial)
+            assertEquals("ttyUSB0", serial.ttys.first().name)
+            assertEquals(188, serial.ttys.first().major)
+            assertTrue(ProtocolFrames.isValidUsbFingerprint(serial.fingerprint))
+            val probe = inventory.devices.last()
+            assertFalse(probe.supportsSerial)
+            assertTrue(probe.supportsRaw)
+
+            val status = client.status().getOrThrow()
+            assertTrue(status.usbSupported)
+            assertEquals(UsbInventory.POLICY_FULL, status.usbPolicy)
+            assertEquals(0, status.usbGrants)
+            assertEquals(inventory.revision, status.usbRevision)
+
+            val stale = client.usbGrant(
+                serial.id,
+                "0".repeat(32),
+                ProtocolFrames.USB_KIND_TTY,
+                "ttyUSB0",
+            )
+            assertTrue(stale.isFailure)
+            assertEquals(
+                "usb device changed since it was listed",
+                stale.exceptionOrNull()?.message,
+            )
+
+            val hidden = client.usbGrant(
+                "1-2",
+                serial.fingerprint,
+                ProtocolFrames.USB_KIND_USBFS,
+                null,
+            )
+            assertTrue(hidden.isFailure)
+            assertEquals("unknown usb device", hidden.exceptionOrNull()?.message)
+
+            val plantedFile = client.usbGrant(
+                serial.id,
+                serial.fingerprint,
+                ProtocolFrames.USB_KIND_TTY,
+                "ttyUSB0",
+            )
+            assertTrue("a missing host node must fail closed", plantedFile.isFailure)
+            assertEquals(
+                "usb node does not belong to this device",
+                plantedFile.exceptionOrNull()?.message,
+            )
+
+            Files.write(devRoot.resolve("ttyUSB0"), ByteArray(0))
+            val regularFile = client.usbGrant(
+                serial.id,
+                serial.fingerprint,
+                ProtocolFrames.USB_KIND_TTY,
+                "ttyUSB0",
+            )
+            assertTrue("a planted regular file must fail closed", regularFile.isFailure)
+            assertEquals(
+                "usb node is not a character device",
+                regularFile.exceptionOrNull()?.message,
+            )
+
+            val revoked = client.usbRevoke(null).getOrThrow()
+            assertEquals(0, revoked.revoked)
+            assertTrue(revoked.holders.isEmpty())
+            assertEquals(0, client.usbRevoke(serial.id).getOrThrow().revoked)
+
+            assertFalse(client.setSudo(KeepAwakeAction.OFF).getOrThrow().allowSudo)
+            assertEquals(
+                UsbInventory.POLICY_SERIAL,
+                client.usbList().getOrThrow().policy,
+            )
+            val lockdown = client.usbGrant(
+                probe.id,
+                probe.fingerprint,
+                ProtocolFrames.USB_KIND_USBFS,
+                null,
+            )
+            assertTrue(lockdown.isFailure)
+            assertEquals(
+                "raw usb access is refused in lockdown mode, grant the serial port instead",
+                lockdown.exceptionOrNull()?.message,
+            )
+            assertTrue(client.setSudo(KeepAwakeAction.ON).getOrThrow().allowSudo)
+            assertTrue(client.status().isSuccess)
+        } finally {
+            process.destroy()
+            if (!process.waitFor(3, TimeUnit.SECONDS)) {
+                process.destroyForcibly()
+                process.waitFor(2, TimeUnit.SECONDS)
+            }
+            workDir.toFile().deleteRecursively()
+        }
+    }
+
+    private fun writeUsbAttribute(directory: Path, name: String, value: String) {
+        Files.write(directory.resolve(name), (value + "\n").toByteArray(Charsets.UTF_8))
+    }
+
+    private fun createFakeUsbDevice(
+        sysRoot: Path,
+        sysname: String,
+        vendorId: String,
+        productId: String,
+        devnum: Int,
+        deviceClass: String,
+        interfaceClass: String?,
+        product: String?,
+        interfaceDriver: String?,
+        ttyName: String?,
+        interfaceSubClass: String = "00",
+        interfaceProtocol: String = "00",
+    ) {
+        val deviceDirectory = sysRoot.resolve("devices/fake/$sysname")
+        Files.createDirectories(deviceDirectory)
+        writeUsbAttribute(deviceDirectory, "idVendor", vendorId)
+        writeUsbAttribute(deviceDirectory, "idProduct", productId)
+        writeUsbAttribute(deviceDirectory, "busnum", "1")
+        writeUsbAttribute(deviceDirectory, "devnum", devnum.toString())
+        writeUsbAttribute(deviceDirectory, "bDeviceClass", deviceClass)
+        writeUsbAttribute(deviceDirectory, "bDeviceSubClass", "00")
+        writeUsbAttribute(deviceDirectory, "bDeviceProtocol", "00")
+        writeUsbAttribute(deviceDirectory, "speed", "12")
+        val paddedDevnum = devnum.toString().padStart(3, '0')
+        writeUsbAttribute(
+            deviceDirectory,
+            "uevent",
+            "MAJOR=189\nMINOR=$devnum\nDEVNAME=bus/usb/001/$paddedDevnum" +
+                "\nDEVPATH=/devices/fake/$sysname",
+        )
+        if (product != null) {
+            writeUsbAttribute(deviceDirectory, "product", product)
+        }
+        if (interfaceClass != null) {
+            val interfaceDirectory = deviceDirectory.resolve("$sysname:1.0")
+            Files.createDirectories(interfaceDirectory)
+            writeUsbAttribute(interfaceDirectory, "bInterfaceClass", interfaceClass)
+            writeUsbAttribute(interfaceDirectory, "bInterfaceSubClass", interfaceSubClass)
+            writeUsbAttribute(interfaceDirectory, "bInterfaceProtocol", interfaceProtocol)
+            if (interfaceDriver != null) {
+                Files.createSymbolicLink(
+                    interfaceDirectory.resolve("driver"),
+                    Paths.get("../../../../bus/usb/drivers/$interfaceDriver"),
+                )
+            }
+            if (ttyName != null) {
+                val ttyDirectory = interfaceDirectory.resolve(ttyName)
+                Files.createDirectories(ttyDirectory)
+                writeUsbAttribute(ttyDirectory, "dev", "188:0")
+                writeUsbAttribute(
+                    ttyDirectory,
+                    "uevent",
+                    "MAJOR=188\nMINOR=0\nDEVNAME=$ttyName\nDEVPATH=/class/tty/$ttyName",
+                )
+            }
+        }
+        Files.createSymbolicLink(
+            sysRoot.resolve("bus/usb/devices/$sysname"),
+            Paths.get("../../../devices/fake/$sysname"),
+        )
+    }
+
+    private fun buildFakeUsbTree(sysRoot: Path) {
+        Files.createDirectories(sysRoot.resolve("bus/usb/devices"))
+        Files.createDirectories(sysRoot.resolve("devices/fake"))
+        createFakeUsbDevice(sysRoot, "usb1", "1d6b", "0002", 1, "09", null, null, null, null)
+        createFakeUsbDevice(
+            sysRoot, "1-1", "1a86", "7523", 9, "ff", "ff", "USB Serial", "ch341", "ttyUSB0",
+        )
+        createFakeUsbDevice(
+            sysRoot, "1-2", "0781", "5583", 10, "00", "08", null, "usb-storage", null,
+            interfaceSubClass = "06", interfaceProtocol = "50",
+        )
+        createFakeUsbDevice(sysRoot, "1-3", "0483", "374b", 11, "ff", "ff", "ST-Link", null, null)
+        createFakeUsbDevice(
+            sysRoot, "1-4", "046d", "c31c", 12, "00", "03", null, "usbhid", null,
+            interfaceSubClass = "01", interfaceProtocol = "01",
+        )
     }
 
     @Test
@@ -496,6 +782,270 @@ class LiveDaemonIntegrationTest {
         return out.toString("UTF-8")
     }
 
+    @Test
+    fun kotlinClientWritesAHandoffBriefAppliesABundleAndReceivesShowQr() {
+        val binary = locateHostBinary() ?: return
+        val binDir = locateRootfsBin() ?: return
+        val workDir = Files.createTempDirectory(Paths.get(TEMP_ROOT), "pockd-handoff-e2e")
+        val tokenFile = workDir.resolve("daemon.token")
+        val portFile = workDir.resolve("port")
+        val bridgeSocket = workDir.resolve("bridge.sock")
+        val contextHome = workDir.resolve("home")
+        val logFile = workDir.resolve("daemon.log")
+
+        Files.write(tokenFile, (TOKEN + "\n").toByteArray(Charsets.UTF_8))
+        Files.setPosixFilePermissions(tokenFile, PosixFilePermissions.fromString("rw-------"))
+
+        val process = ProcessBuilder(
+            binary.absolutePath,
+            "--host-pty",
+            "--host-shell",
+            "/bin/sh",
+            "--tcp",
+            "0",
+            "--port-file",
+            portFile.toAbsolutePath().toString(),
+            "--token-file",
+            tokenFile.toAbsolutePath().toString(),
+            "--bridge-socket",
+            bridgeSocket.toAbsolutePath().toString(),
+            "--state-dir",
+            workDir.toAbsolutePath().toString(),
+            "--context-home",
+            contextHome.toAbsolutePath().toString(),
+        )
+            .redirectErrorStream(true)
+            .redirectOutput(logFile.toFile())
+            .start()
+
+        try {
+            val port = awaitPort(portFile, process)
+            val client = DaemonClient(
+                endpoint = DaemonEndpoint.Tcp(DaemonEndpoint.LOOPBACK_HOST, port),
+                tokenProvider = { TOKEN },
+                streamFactory = TcpStreamFactory,
+            )
+            awaitDaemon(client)
+
+            val briefJson = HandoffSchema.reserialize(
+                HandoffSchema.parse(HandoffVectors.BRIEF_JSON),
+            )
+            val briefId = HandoffLaunch.newId()
+            val written = client.handoffWrite(
+                briefId,
+                HandoffKind.BRIEF,
+                briefJson.toByteArray(Charsets.UTF_8),
+            ).getOrThrow()
+            assertEquals(briefJson.toByteArray(Charsets.UTF_8).size.toLong(), written.bytes)
+            assertTrue(written.path.endsWith("/.cache/pockd/handoff/$briefId.json"))
+
+            val briefPath = contextHome.resolve(".cache/pockd/handoff/$briefId.json")
+            assertTrue("the daemon must land the brief on disk", Files.isRegularFile(briefPath))
+            assertEquals(briefJson, Files.readString(briefPath))
+            assertEquals(
+                "rw-------",
+                PosixFilePermissions.toString(Files.getPosixFilePermissions(briefPath)),
+            )
+            assertEquals(
+                "rwx------",
+                PosixFilePermissions.toString(
+                    Files.getPosixFilePermissions(contextHome.resolve(".cache/pockd/handoff")),
+                ),
+            )
+
+            assertTrue(
+                "an oversize body must be refused",
+                client.handoffWrite(
+                    briefId,
+                    HandoffKind.BRIEF,
+                    ByteArray(HandoffKind.BRIEF.maxBytes + 1),
+                ).isFailure,
+            )
+
+            val repo = workDir.resolve("repo")
+            Files.createDirectories(repo)
+            runGit(repo, "init", "--quiet", ".")
+            runGit(repo, "config", "user.email", "tests@pockd.invalid")
+            runGit(repo, "config", "user.name", "pockd tests")
+            Files.writeString(repo.resolve("tracked.txt"), "first\n")
+            runGit(repo, "add", "tracked.txt")
+            runGit(repo, "commit", "--quiet", "-m", "seed")
+            val headCommit = runGit(repo, "rev-parse", "HEAD").trim()
+            Files.writeString(repo.resolve("tracked.txt"), "first\nsecond\n")
+            val patch = runGit(repo, "diff", "--binary", "--full-index", "--no-color", "HEAD")
+            runGit(repo, "checkout", "--quiet", "--", "tracked.txt")
+
+            val manifest = org.json.JSONObject()
+                .put("v", 1)
+                .put("t", "bundle")
+                .put("repo", "repo")
+                .put("branch", "main")
+                .put("commit", headCommit)
+                .put("dirty", false)
+                .put("agent", "shell")
+                .put("created", HandoffVectors.CREATED)
+                .toString()
+            val tar = buildTar(
+                listOf(
+                    "manifest.json" to manifest.toByteArray(Charsets.UTF_8),
+                    "brief.md" to "# pockd handoff\n".toByteArray(Charsets.UTF_8),
+                    "diff/work.patch" to patch.toByteArray(Charsets.UTF_8),
+                ),
+            )
+            val bundleId = HandoffLaunch.newId()
+            val bundleWritten = client.handoffWrite(
+                bundleId,
+                HandoffKind.BUNDLE,
+                HandoffCodec.deflateRaw(tar),
+            ).getOrThrow()
+            assertTrue(bundleWritten.path.endsWith("/.cache/pockd/handoff/$bundleId.pkdz"))
+
+            val applyOutput = runHandoffCli(
+                binDir,
+                contextHome,
+                repo,
+                listOf("apply", bundleId, "--repo-dir", repo.toAbsolutePath().toString()),
+            )
+            assertEquals("pockd-handoff apply failed: $applyOutput", 0, applyOutput.first)
+            assertTrue(applyOutput.second.contains("applied"))
+            assertEquals("first\nsecond\n", Files.readString(repo.resolve("tracked.txt")))
+            assertTrue(
+                Files.isRegularFile(contextHome.resolve(".cache/pockd/handoff/$bundleId.md")),
+            )
+
+            val resumeOutput = runHandoffCli(
+                binDir,
+                contextHome,
+                repo,
+                listOf("resume", briefId, "--agent", "shell"),
+            )
+            assertEquals("pockd-handoff resume failed: $resumeOutput", 0, resumeOutput.first)
+            assertTrue(resumeOutput.second.contains("$briefId.md"))
+
+            val subscription = client.openSubscription(SUBSCRIBE_TIMEOUT_MS)
+            try {
+                val payload = HandoffVectors.BRIEF_QR
+                assertTrue(
+                    client.bridgeEmit(
+                        org.json.JSONObject()
+                            .put("cmd", "show_qr")
+                            .put("mode", "brief")
+                            .put("payload", payload)
+                            .put("title", "pockd to mac")
+                            .put("expires_sec", 45)
+                            .toString(),
+                    ).isSuccess,
+                )
+                val shown = awaitEvent(subscription) { it is DaemonEvent.ShowQr }
+                    as DaemonEvent.ShowQr
+                assertEquals("brief", shown.mode)
+                assertEquals(payload, shown.payload)
+                assertEquals("pockd to mac", shown.title)
+                assertEquals(45, shown.expiresSeconds)
+                val pairKeys = mapOf(
+                    HandoffVectors.KID_HEX to HandoffCrypto.fromHex(HandoffVectors.PAIR_KEY_HEX),
+                )
+                val envelope = HandoffCodec.decodeBriefText(shown.payload, pairKeys)
+                assertTrue(envelope.verified)
+
+                assertTrue(
+                    "a lowercase base45 payload must be refused",
+                    client.bridgeEmit(
+                        "{\"cmd\":\"show_qr\",\"mode\":\"brief\"," +
+                            "\"payload\":\"PKD1:abcdefghijklmnop\"}",
+                    ).isFailure,
+                )
+                assertTrue(
+                    "a pairing payload must never be beamed from the container",
+                    client.bridgeEmit(
+                        "{\"cmd\":\"show_qr\",\"mode\":\"brief\"," +
+                            "\"payload\":\"PKDK1:ABCDEFGHIJKLMNOP\"}",
+                    ).isFailure,
+                )
+            } finally {
+                subscription.close()
+            }
+            writeEvidence(binary)
+        } finally {
+            process.destroy()
+            if (!process.waitFor(3, TimeUnit.SECONDS)) {
+                process.destroyForcibly()
+                process.waitFor(2, TimeUnit.SECONDS)
+            }
+            workDir.toFile().deleteRecursively()
+        }
+    }
+
+    private fun runGit(repo: Path, vararg arguments: String): String {
+        val command = mutableListOf("git", "-C", repo.toAbsolutePath().toString())
+        command.addAll(arguments)
+        val process = ProcessBuilder(command).redirectErrorStream(true).start()
+        val output = process.inputStream.bufferedReader(Charsets.UTF_8).readText()
+        assertTrue("git ${arguments.firstOrNull()} did not finish",
+            process.waitFor(CLI_BUDGET_MS, TimeUnit.MILLISECONDS))
+        assertEquals("git ${arguments.joinToString(" ")} failed: $output", 0, process.exitValue())
+        return output
+    }
+
+    private fun runHandoffCli(
+        binDir: File,
+        home: Path,
+        repo: Path,
+        arguments: List<String>,
+    ): Pair<Int, String> {
+        val command = mutableListOf("python3", File(binDir, "pockd-handoff").absolutePath)
+        command.addAll(arguments)
+        val builder = ProcessBuilder(command)
+            .directory(repo.toFile())
+            .redirectErrorStream(true)
+        builder.environment()["HOME"] = home.toAbsolutePath().toString()
+        builder.environment()["PATH"] = "/usr/bin:/bin:/usr/local/bin"
+        val process = builder.start()
+        val output = process.inputStream.bufferedReader(Charsets.UTF_8).readText()
+        assertTrue("pockd-handoff did not finish in time",
+            process.waitFor(CLI_BUDGET_MS, TimeUnit.MILLISECONDS))
+        return process.exitValue() to output
+    }
+
+    private fun buildTar(entries: List<Pair<String, ByteArray>>): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        for ((name, body) in entries) {
+            val header = ByteArray(512)
+            val nameBytes = name.toByteArray(Charsets.UTF_8)
+            System.arraycopy(nameBytes, 0, header, 0, nameBytes.size)
+            writeTarOctal(header, 100, 8, 0x180L)
+            writeTarOctal(header, 108, 8, 0L)
+            writeTarOctal(header, 116, 8, 0L)
+            writeTarOctal(header, 124, 12, body.size.toLong())
+            writeTarOctal(header, 136, 12, 0L)
+            header[156] = '0'.code.toByte()
+            val magic = "ustar\u000000".toByteArray(Charsets.US_ASCII)
+            System.arraycopy(magic, 0, header, 257, minOf(magic.size, 8))
+            for (index in 148 until 156) {
+                header[index] = ' '.code.toByte()
+            }
+            var checksum = 0
+            for (byte in header) {
+                checksum += byte.toInt() and 0xFF
+            }
+            writeTarOctal(header, 148, 7, checksum.toLong())
+            header[155] = ' '.code.toByte()
+            out.write(header)
+            out.write(body)
+            out.write(ByteArray((512 - body.size % 512) % 512))
+        }
+        out.write(ByteArray(1024))
+        return out.toByteArray()
+    }
+
+    private fun writeTarOctal(target: ByteArray, offset: Int, width: Int, value: Long) {
+        val text = java.lang.Long.toOctalString(value).padStart(width - 1, '0')
+        val bytes = text.toByteArray(Charsets.US_ASCII)
+        System.arraycopy(bytes, maxOf(0, bytes.size - (width - 1)), target, offset,
+            minOf(bytes.size, width - 1))
+        target[offset + width - 1] = 0
+    }
+
     private fun locateHostBinary(): File? {
         val configured = System.getenv("POCKD_HOST_BIN")
         if (!configured.isNullOrBlank()) {
@@ -612,7 +1162,8 @@ class LiveDaemonIntegrationTest {
     }
 
     private companion object {
-        const val TOKEN = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        const val TOKEN = "0123456789abcdef" + "0123456789abcdef" +
+            "0123456789abcdef" + "0123456789abcdef"
         const val BAD_TOKEN = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
         const val TEMP_ROOT = "/tmp"
         const val EVIDENCE_PATH = "build/pockd-live-e2e.ok"

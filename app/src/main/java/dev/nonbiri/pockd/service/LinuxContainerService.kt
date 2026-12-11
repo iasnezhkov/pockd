@@ -9,16 +9,20 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
+import android.os.BatteryManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.RemoteInput
@@ -29,9 +33,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import dev.nonbiri.pockd.LinuxApplication
 import dev.nonbiri.pockd.R
@@ -41,6 +48,18 @@ import dev.nonbiri.pockd.protocol.DaemonStatus
 import dev.nonbiri.pockd.protocol.EventStreamItem
 import dev.nonbiri.pockd.protocol.ProtocolFrames
 import dev.nonbiri.pockd.ui.MainActivity
+
+private data class GuardTrigger(
+    val desired: Boolean,
+    val timeout: KeepAwakeTimeout,
+    val floor: BatteryFloor,
+) {
+    constructor(state: LinuxState) : this(
+        WakeLockPolicy.desired(state),
+        state.keepAwakeTimeout,
+        state.keepAwakeFloor,
+    )
+}
 
 class LinuxContainerService : Service() {
     private val exceptionHandler = CoroutineExceptionHandler { _, _ -> }
@@ -57,20 +76,38 @@ class LinuxContainerService : Service() {
     private var promoted = false
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var batteryReceiver: BroadcastReceiver? = null
+    private var battery = BatteryReading()
+    private var guard = GuardState()
+    private var plan = WakeLockPlan()
+    private var guardJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
         repository = (application as LinuxApplication).repository
+        guard = repository.restoreKeepAwakeGuard(
+            SystemClock.elapsedRealtime(),
+            System.currentTimeMillis(),
+        )
         notifications = NotificationManagerCompat.from(this)
         createChannels()
         registerNetworkDnsCallback()
+        registerBatteryReceiver()
+        scope.launch {
+            repository.state
+                .map { state -> GuardTrigger(state) }
+                .distinctUntilChanged()
+                .collectLatest { evaluateGuard() }
+        }
         scope.launch {
             repository.state.collectLatest { state ->
-                applyWakeLock(WakeLockPolicy.desired(state))
                 if (promoted) {
                     notifications.notifySafely(STATUS_ID, buildStatusNotification(state))
                 }
             }
+        }
+        scope.launch {
+            repository.keepAwakeRearm.drop(1).collectLatest { rearmGuard() }
         }
         scope.launch {
             repository.state
@@ -100,9 +137,7 @@ class LinuxContainerService : Service() {
             return START_NOT_STICKY
         }
         when (intent?.action) {
-            ACTION_TOGGLE_KEEP_AWAKE -> scope.launch {
-                repository.setKeepAwake(!repository.state.value.keepAwake)
-            }
+            ACTION_TOGGLE_KEEP_AWAKE -> handleToggleKeepAwake()
 
             ACTION_REFRESH -> scope.launch { repository.refresh() }
 
@@ -118,6 +153,8 @@ class LinuxContainerService : Service() {
 
     override fun onDestroy() {
         unregisterNetworkDnsCallback()
+        unregisterBatteryReceiver()
+        stopGuardTick()
         clearAskNotifications()
         cancelEventStream()
         applyWakeLock(false)
@@ -154,6 +191,11 @@ class LinuxContainerService : Service() {
     private fun stopEverything() {
         clearAskNotifications()
         cancelEventStream()
+        stopGuardTick()
+        guard = GuardState(armedAtElapsedMs = guard.armedAtElapsedMs)
+        plan = WakeLockPlan()
+        repository.publishKeepAwakeGuard(GuardTrip.NONE, -1, -1)
+        runCatching { notifications.cancel(GUARD_ALERT_ID) }
         applyWakeLock(false)
         repository.controller.detach()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -204,6 +246,18 @@ class LinuxContainerService : Service() {
     }
 
     private fun handleEvent(event: DaemonEvent) {
+        val unpluggedGrantedLabel = if (event is DaemonEvent.Usb &&
+            event.action == ProtocolFrames.USB_ACTION_UNPLUGGED
+        ) {
+            val usb = repository.state.value.usb
+            if (usb.grants.any { it.id == event.id }) {
+                UsbStateRules.deviceLabel(usb, event.id)
+            } else {
+                null
+            }
+        } else {
+            null
+        }
         repository.applyEvent(event)
         when (event) {
             is DaemonEvent.OpenUrl -> handleOpenUrl(event.url)
@@ -211,14 +265,45 @@ class LinuxContainerService : Service() {
             is DaemonEvent.Ask -> handleAsk(event)
             is DaemonEvent.AskClosed -> handleAskClosed(event)
             is DaemonEvent.FocusApp -> bringTerminalToFront()
-            is DaemonEvent.Ping -> {
-                if (WakeLockPolicy.desired(repository.state.value)) {
-                    applyWakeLock(true)
+            is DaemonEvent.ShowQr -> handleShowQr(event)
+            is DaemonEvent.Usb -> {
+                if (unpluggedGrantedLabel != null && !repository.foreground.value) {
+                    handleUsbUnplugged(unpluggedGrantedLabel)
                 }
             }
-
             else -> Unit
         }
+    }
+
+    private fun handleUsbUnplugged(label: String) {
+        val builder = NotificationCompat.Builder(this, CHANNEL_ALERTS)
+            .setSmallIcon(R.drawable.ic_terminal)
+            .setContentTitle(getString(R.string.label_usb))
+            .setContentText(getString(R.string.feedback_usb_unplugged, label))
+            .setContentIntent(activityPendingIntent())
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+        notifications.notifySafely(nextAlertId(), builder.build())
+    }
+
+    private fun handleShowQr(event: DaemonEvent.ShowQr) {
+        repository.onShowQr(event)
+        if (repository.foreground.value) {
+            bringTerminalToFront()
+            return
+        }
+        val builder = NotificationCompat.Builder(this, CHANNEL_ALERTS)
+            .setSmallIcon(R.drawable.ic_terminal)
+            .setContentTitle(getString(R.string.notification_handoff_qr_title))
+            .setContentText(
+                event.title.ifEmpty { getString(R.string.notification_handoff_qr_body) },
+            )
+            .setContentIntent(activityPendingIntent())
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_RECOMMENDATION)
+        notifications.notifySafely(nextAlertId(), builder.build())
     }
 
     private fun bringTerminalToFront() {
@@ -230,6 +315,211 @@ class LinuxContainerService : Service() {
             )
         }
         runCatching { startActivity(intent) }
+    }
+
+    private fun handleToggleKeepAwake() {
+        val latched = guard.trip != GuardTrip.NONE
+        val next = latched || !repository.state.value.keepAwake
+        if (next) {
+            rearmGuard()
+        }
+        scope.launch {
+            repository.setKeepAwake(next).onFailure { error ->
+                postKeepAwakeFailure(error.message)
+            }
+        }
+    }
+
+    private fun rearmGuard() {
+        armGuardAt(SystemClock.elapsedRealtime())
+        runCatching { notifications.cancel(GUARD_ALERT_ID) }
+        evaluateGuard()
+    }
+
+    private fun armGuardAt(nowElapsedMs: Long) {
+        guard = WakeLockPolicy.arm(nowElapsedMs)
+        repository.persistKeepAwakeArm(
+            guard.armedAtElapsedMs,
+            WakeLockPolicy.bootMarkerMs(System.currentTimeMillis(), nowElapsedMs),
+        )
+    }
+
+    private fun registerBatteryReceiver() {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent != null) {
+                    onBatteryIntent(intent)
+                }
+            }
+        }
+        batteryReceiver = receiver
+        val sticky = runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                receiver,
+                IntentFilter(Intent.ACTION_BATTERY_CHANGED),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+        }.getOrNull()
+        if (sticky != null) {
+            onBatteryIntent(sticky)
+        }
+    }
+
+    private fun unregisterBatteryReceiver() {
+        val receiver = batteryReceiver
+        batteryReceiver = null
+        if (receiver != null) {
+            runCatching { unregisterReceiver(receiver) }
+        }
+    }
+
+    private fun onBatteryIntent(intent: Intent) {
+        battery = WakeLockPolicy.reading(
+            level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1),
+            scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1),
+            plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1),
+            status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, 0),
+        )
+        evaluateGuard()
+    }
+
+    private fun evaluateGuard() {
+        val state = repository.state.value
+        val now = SystemClock.elapsedRealtime()
+        val timeout = state.keepAwakeTimeout
+        val floor = state.keepAwakeFloor
+        val wanted = WakeLockPolicy.desired(state)
+
+        if (WakeLockPolicy.selfRearmable(guard, battery, floor)) {
+            armGuardAt(now)
+            runCatching { notifications.cancel(GUARD_ALERT_ID) }
+        }
+        if (wanted && guard.armedAtElapsedMs == 0L) {
+            armGuardAt(now)
+        }
+        if (!wanted && guard.trip == GuardTrip.NONE) {
+            guard = WakeLockPolicy.relax(guard)
+        }
+
+        val evaluated = WakeLockPolicy.evaluate(state, timeout, floor, guard, battery, now)
+        if (evaluated.fired != GuardTrip.NONE) {
+            guard = guard.copy(trip = evaluated.fired, trippedAtPercent = battery.percent)
+            applyWakeLock(false)
+            postGuardAlert(evaluated.fired, timeout, guard.trippedAtPercent)
+            scope.launch { repository.setKeepAwake(false) }
+        } else if (evaluated.hold) {
+            if (WakeLockPolicy.leaseDueForRenewal(guard, now)) {
+                guard = guard.copy(leaseExpiresElapsedMs = WakeLockPolicy.leaseDeadlineMs(now))
+            }
+            applyWakeLock(true)
+        } else {
+            applyWakeLock(false)
+            if (WakeLockPolicy.blocked(state, guard, evaluated) &&
+                WakeLockPolicy.shouldEchoRefusal(guard, now)
+            ) {
+                guard = WakeLockPolicy.noteRefusal(guard, now)
+                postBlockedAlert(battery.percent)
+                scope.launch { repository.setKeepAwake(false) }
+            }
+        }
+        plan = evaluated
+        startOrStopGuardTick(evaluated.hold)
+        repository.publishKeepAwakeGuard(
+            trip = guard.trip,
+            remainingMinutes = WakeLockPolicy.remainingMinutes(evaluated.remainingMs),
+            trippedAtPercent = guard.trippedAtPercent,
+        )
+        if (promoted) {
+            notifications.notifySafely(STATUS_ID, buildStatusNotification(repository.state.value))
+        }
+    }
+
+    private fun startOrStopGuardTick(hold: Boolean) {
+        if (!hold) {
+            stopGuardTick()
+            return
+        }
+        if (guardJob?.isActive == true) {
+            return
+        }
+        guardJob = scope.launch {
+            while (isActive) {
+                delay(WakeLockPolicy.TICK_MS)
+                evaluateGuard()
+            }
+        }
+    }
+
+    private fun stopGuardTick() {
+        guardJob?.cancel()
+        guardJob = null
+    }
+
+    private fun timeoutLabel(timeout: KeepAwakeTimeout): String =
+        getString(KeepAwakeLabels.timeoutRes(timeout))
+
+    private fun remainingLabel(remainingMs: Long): String {
+        val (hours, minutes) = WakeLockPolicy.formatRemaining(remainingMs)
+        return if (hours > 0) {
+            getString(R.string.value_duration_hm, hours, minutes)
+        } else {
+            getString(R.string.value_duration_m, minutes)
+        }
+    }
+
+    private fun postGuardAlert(trip: GuardTrip, timeout: KeepAwakeTimeout, percent: Int) {
+        val body = when (trip) {
+            GuardTrip.TIMEOUT -> getString(
+                R.string.alert_keep_awake_guard_timeout_body,
+                timeoutLabel(timeout),
+            )
+
+            GuardTrip.LOW_BATTERY -> getString(
+                R.string.alert_keep_awake_guard_battery_body,
+                percent.coerceAtLeast(0),
+            )
+
+            GuardTrip.NONE -> return
+        }
+        notifications.notifySafely(GUARD_ALERT_ID, buildGuardAlert(body))
+    }
+
+    private fun postBlockedAlert(percent: Int) {
+        val body = getString(R.string.alert_keep_awake_blocked_body, percent.coerceAtLeast(0))
+        notifications.notifySafely(GUARD_ALERT_ID, buildGuardAlert(body))
+    }
+
+    private fun buildGuardAlert(body: String): Notification =
+        NotificationCompat.Builder(this, CHANNEL_ALERTS)
+            .setSmallIcon(R.drawable.ic_keep_awake)
+            .setContentTitle(getString(R.string.alert_keep_awake_guard_title))
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setAutoCancel(true)
+            .setContentIntent(activityPendingIntent())
+            .addAction(
+                R.drawable.ic_keep_awake,
+                getString(R.string.action_keep_awake_resume),
+                servicePendingIntent(ACTION_TOGGLE_KEEP_AWAKE, REQUEST_KEEP_AWAKE),
+            )
+            .build()
+
+    private fun postKeepAwakeFailure(reason: String?) {
+        val detail = reason?.takeIf { it.isNotBlank() } ?: getString(R.string.notification_offline)
+        repository.publishFeedback(Feedback.FAILED, detail)
+        val alert = NotificationCompat.Builder(this, CHANNEL_ALERTS)
+            .setSmallIcon(R.drawable.ic_keep_awake)
+            .setContentTitle(getString(R.string.app_name))
+            .setContentText(getString(R.string.feedback_failed, detail))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_ERROR)
+            .setAutoCancel(true)
+            .setContentIntent(activityPendingIntent())
+            .build()
+        notifications.notifySafely(GUARD_ALERT_ID, alert)
     }
 
     private fun registerNetworkDnsCallback() {
@@ -286,6 +576,15 @@ class LinuxContainerService : Service() {
     }
 
     private fun handleNotify(event: DaemonEvent.Notify) {
+        if (KitCatalog.isProgressTag(event.tag)) {
+            return
+        }
+        if ((KitCatalog.doneTagToId(event.tag) != null ||
+                KitCatalog.failTagToId(event.tag) != null) &&
+            repository.foreground.value
+        ) {
+            return
+        }
         val title = event.title.ifBlank { getString(R.string.app_name) }
         val builder = NotificationCompat.Builder(this, CHANNEL_ALERTS)
             .setSmallIcon(R.drawable.ic_terminal)
@@ -499,11 +798,7 @@ class LinuxContainerService : Service() {
 
             else -> getString(R.string.notification_stopped)
         }
-        val detail = if (WakeLockPolicy.desired(state)) {
-            getString(R.string.notification_keep_awake_on)
-        } else {
-            getString(R.string.notification_keep_awake_off)
-        }
+        val detail = keepAwakeDetail(state)
         return NotificationCompat.Builder(this, CHANNEL_STATUS)
             .setSmallIcon(R.drawable.ic_terminal)
             .setContentTitle(headline)
@@ -528,26 +823,67 @@ class LinuxContainerService : Service() {
             .build()
     }
 
+    private fun keepAwakeDetail(state: LinuxState): String = when {
+        guard.trip == GuardTrip.TIMEOUT -> getString(
+            R.string.notification_keep_awake_guard_timeout,
+            timeoutLabel(state.keepAwakeTimeout),
+        )
+
+        guard.trip == GuardTrip.LOW_BATTERY -> getString(
+            R.string.notification_keep_awake_guard_battery,
+            guard.trippedAtPercent.coerceAtLeast(0),
+        )
+
+        plan.hold && plan.remainingMs >= 0L -> getString(
+            if (state.keepScreenOn) {
+                R.string.notification_keep_awake_screen_on_remaining
+            } else {
+                R.string.notification_keep_awake_on_remaining
+            },
+            remainingLabel(plan.remainingMs),
+        )
+
+        plan.hold && state.keepAwakeFloor != BatteryFloor.OFF -> getString(
+            if (state.keepScreenOn) {
+                R.string.notification_keep_awake_screen_on_floor
+            } else {
+                R.string.notification_keep_awake_on_floor
+            },
+            state.keepAwakeFloor.percent,
+        )
+
+        plan.hold -> getString(
+            if (state.keepScreenOn) {
+                R.string.notification_keep_awake_screen_on
+            } else {
+                R.string.notification_keep_awake_on
+            },
+        )
+        else -> getString(R.string.notification_keep_awake_off)
+    }
+
     private fun applyWakeLock(desired: Boolean) {
         if (desired) {
             val existing = wakeLock
             if (existing != null) {
-                runCatching { existing.acquire(WAKE_LOCK_TIMEOUT_MS) }
+                runCatching { existing.acquire(WakeLockPolicy.LEASE_MS) }
                 return
             }
             val manager = getSystemService(PowerManager::class.java) ?: return
             val lock = manager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG)
             lock.setReferenceCounted(false)
-            runCatching { lock.acquire(WAKE_LOCK_TIMEOUT_MS) }
+            runCatching { lock.acquire(WakeLockPolicy.LEASE_MS) }
             wakeLock = lock
             return
         }
-        wakeLock?.let { lock ->
-            if (lock.isHeld) {
-                runCatching { lock.release() }
-            }
+        val held = wakeLock ?: return
+        if (!held.isHeld) {
+            wakeLock = null
+            return
         }
-        wakeLock = null
+        if (runCatching { held.release() }.isSuccess) {
+            wakeLock = null
+        }
     }
 
     private fun createChannels() {
@@ -679,7 +1015,7 @@ class LinuxContainerService : Service() {
         private const val REQUEST_ASK_BASE = 700000
         private const val REQUEST_ASK_SPAN = 100000
         private const val ASK_REPLY_ACK_TIMEOUT_MS = 1500L
-        private const val WAKE_LOCK_TIMEOUT_MS = 6L * 60L * 60L * 1000L
+        private const val GUARD_ALERT_ID = 2
 
         fun ensureRunning(context: Context) {
             val intent = Intent(context, LinuxContainerService::class.java)

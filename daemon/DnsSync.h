@@ -17,7 +17,7 @@ class DnsSync {
   static constexpr const char* kFallbackSecondary = "1.1.1.1";
   static constexpr std::size_t kMaxServers = 4;
 
-  static bool isValidIpv4(std::string_view text) {
+  [[nodiscard]] static bool isValidIpv4(std::string_view text) {
     if (text.empty() || text.size() > 15) {
       return false;
     }
@@ -48,7 +48,7 @@ class DnsSync {
     return index == text.size();
   }
 
-  static bool isValidIpv6(std::string_view text) {
+  [[nodiscard]] static bool isValidIpv6(std::string_view text) {
     if (text.empty() || text.size() > 46) {
       return false;
     }
@@ -76,7 +76,7 @@ class DnsSync {
     return isValidHexGroupAddress(address);
   }
 
-  static bool isValidZoneId(std::string_view zone) {
+  [[nodiscard]] static bool isValidZoneId(std::string_view zone) {
     if (zone.empty() || zone.size() > 15) {
       return false;
     }
@@ -90,11 +90,12 @@ class DnsSync {
     return true;
   }
 
-  static bool isValidAddress(std::string_view text) {
+  [[nodiscard]] static bool isValidAddress(std::string_view text) {
     return isValidIpv4(text) || isValidIpv6(text);
   }
 
-  static std::vector<std::string> selectServers(const std::vector<std::string>& candidates) {
+  [[nodiscard]] static std::vector<std::string> selectServers(
+      const std::vector<std::string>& candidates) {
     std::vector<std::string> selected;
     for (const std::string& candidate : candidates) {
       const std::string trimmed = trim(candidate);
@@ -123,7 +124,7 @@ class DnsSync {
     return selected;
   }
 
-  static std::string formatResolvConf(const std::vector<std::string>& candidates) {
+  [[nodiscard]] static std::string formatResolvConf(const std::vector<std::string>& candidates) {
     const std::vector<std::string> servers = selectServers(candidates);
     std::string out;
     for (const std::string& server : servers) {
@@ -136,7 +137,7 @@ class DnsSync {
   }
 
  private:
-  static std::string trim(std::string_view text) {
+  [[nodiscard]] static std::string trim(std::string_view text) {
     std::size_t begin = 0;
     std::size_t end = text.size();
     const auto isSpace = [](char c) {
@@ -151,11 +152,11 @@ class DnsSync {
     return std::string(text.substr(begin, end - begin));
   }
 
-  static bool isHexDigit(char c) {
+  [[nodiscard]] static bool isHexDigit(char c) {
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
   }
 
-  static bool countHexGroups(std::string_view text, std::size_t& groups) {
+  [[nodiscard]] static bool countHexGroups(std::string_view text, std::size_t& groups) {
     groups = 0;
     if (text.empty()) {
       return true;
@@ -184,7 +185,7 @@ class DnsSync {
     }
   }
 
-  static bool isValidHexGroupAddress(std::string_view address) {
+  [[nodiscard]] static bool isValidHexGroupAddress(std::string_view address) {
     const std::size_t compression = address.find("::");
     if (compression == std::string_view::npos) {
       if (address.front() == ':' || address.back() == ':') {

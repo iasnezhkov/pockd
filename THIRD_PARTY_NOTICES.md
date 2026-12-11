@@ -19,10 +19,17 @@ The repository bundles or incorporates the following third-party components:
 - **Upstream project:** Gradle (`https://gradle.org/`)
 - **License:** Apache License 2.0
 
-## AndroidX / Jetpack Compose / Kotlin / Material Components
+## AndroidX / Jetpack Compose / Kotlin / Material Components / CameraX
 
 - **Source:** Resolved at build time via `gradle/libs.versions.toml` from Google Maven and Maven Central
 - **License:** Apache License 2.0
+
+## ZXing Core
+
+- **Source:** `com.google.zxing:core`, resolved at build time via `gradle/libs.versions.toml` from Maven Central
+- **Upstream project:** ZXing (`https://github.com/zxing/zxing`)
+- **License:** Apache License 2.0
+- **Note:** Pure Java, reflection-free, with no Google Play Services or ML Kit dependency. It is used for the offline QR handoff scanner and display sheet (see [docs/HANDOFF.md](docs/HANDOFF.md)); the Python side has its own dependency-free encoder in `rootfs/bin/pockd_qr.py`.
 
 ## Container Base Images (Built at Release Time)
 

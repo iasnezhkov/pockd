@@ -8,27 +8,24 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "rootfs", "bin"))
 
-FORBIDDEN_PATTERNS = [
+import pockd_secrets
+
+LOCAL_PATTERNS = [
     (re.compile(r"PolyForm-Noncommercial", re.I), "forbidden non-commercial license marker"),
     (re.compile(r"/Users/[A-Za-z0-9._-]+/"), "local macOS home path"),
     (re.compile(r"/Volumes/[A-Za-z0-9._-]+/"), "local macOS volume path"),
     (re.compile(r"/home/runner/[A-Za-z0-9._-]+/"), "CI runner absolute path"),
     (re.compile(r"[A-Za-z]:\\Users\\[A-Za-z0-9._-]+\\"), "local Windows home path"),
-    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"), "embedded private key material"),
-    (
-        re.compile(r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|sk-ant-[A-Za-z0-9_-]{20,})\b"),
-        "embedded API token or cloud credential",
-    ),
 ]
 
-FORBIDDEN_EXTS = {
-    ".jks",
-    ".keystore",
-    ".p12",
-    ".pfx",
-    ".pem",
-    ".key",
+FORBIDDEN_PATTERNS = LOCAL_PATTERNS + [
+    (rule.pattern, "secret scanner rule %s: %s" % (rule.name, rule.reason))
+    for rule in pockd_secrets.RULES
+]
+
+ARTIFACT_EXTS = {
     ".apk",
     ".img",
     ".zst",
@@ -36,12 +33,9 @@ FORBIDDEN_EXTS = {
     ".xz",
 }
 
-FORBIDDEN_BASENAMES = {
-    ".env",
-    "id_rsa",
-    "id_ed25519",
-    "pockd.token",
-}
+FORBIDDEN_EXTS = ARTIFACT_EXTS | pockd_secrets.FORBIDDEN_SUFFIXES
+
+FORBIDDEN_BASENAMES = pockd_secrets.FORBIDDEN_BASENAMES
 
 BINARY_EXTS = {".ttf", ".jar", ".png", ".jpg", ".jpeg", ".webp", ".ico", ".pdf"}
 SELF_PATH = "tools/hygiene-check.py"

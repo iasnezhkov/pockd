@@ -29,6 +29,11 @@ EXIT_FAILED = 3
 
 CORE_TOOLS = ["tmux", "git", "python3", "node", "npm", "curl", "ssh", "rg", "jq", "nano", "sudo"]
 
+DEBIAN_NODE_VERSION = "22.24.0"
+DEBIAN_NODE_TARBALL = "node-v%s-linux-arm64.tar.xz" % DEBIAN_NODE_VERSION
+DEBIAN_NODE_URL = "https://nodejs.org/dist/v%s/%s" % (DEBIAN_NODE_VERSION, DEBIAN_NODE_TARBALL)
+DEBIAN_NODE_SHA256 = "2c80687029b236cb3db838be270e061391b6cee0bf32ac9aa303a3f15c405152"
+
 DEBIAN_PACKAGES = [
     "bash",
     "bash-completion",
@@ -44,11 +49,10 @@ DEBIAN_PACKAGES = [
     "less",
     "locales",
     "nano",
-    "nodejs",
-    "npm",
     "openssh-client",
     "procps",
     "python3",
+    "python3-cryptography",
     "python3-pip",
     "python3-venv",
     "ripgrep",
@@ -82,6 +86,7 @@ ALPINE_PACKAGES = [
     "openssh-client-default",
     "procps-ng",
     "python3",
+    "py3-cryptography",
     "py3-pip",
     "ripgrep",
     "shadow",
@@ -118,7 +123,13 @@ INSTALLED_FILES = [
     ("bin/notify-android", "/usr/local/bin/notify-android", "0755"),
     ("bin/ask-android", "/usr/local/bin/ask-android", "0755"),
     ("bin/keep-awake", "/usr/local/bin/keep-awake", "0755"),
+    ("bin/pockd-kit", "/usr/local/bin/pockd-kit", "0755"),
+    ("bin/pockd-handoff", "/usr/local/bin/pockd-handoff", "0755"),
     ("bin/pockd_bridge.py", "/usr/local/bin/pockd_bridge.py", "0644"),
+    ("bin/pockd_handoff.py", "/usr/local/bin/pockd_handoff.py", "0644"),
+    ("bin/pockd_qr.py", "/usr/local/bin/pockd_qr.py", "0644"),
+    ("bin/pockd_secrets.py", "/usr/local/bin/pockd_secrets.py", "0644"),
+    ("bin/pockd_aesgcm.py", "/usr/local/bin/pockd_aesgcm.py", "0644"),
     ("etc/tmux.conf", "/etc/tmux.conf", "0644"),
 ]
 
@@ -131,18 +142,26 @@ RUN apt-get update \\
  && apt-get install --yes --no-install-recommends {packages} \\
  && apt-get clean \\
  && rm -rf /var/lib/apt/lists/*
+RUN curl --fail --silent --show-error --location --proto =https --tlsv1.2 \\
+      --output /tmp/{node_tarball} {node_url} \\
+ && printf '%s  /tmp/%s\\n' '{node_sha256}' '{node_tarball}' | sha256sum --check - \\
+ && tar -xJf /tmp/{node_tarball} --strip-components=1 --no-same-owner -C /usr/local \\
+ && rm -f /tmp/{node_tarball} \\
+ && node -v | grep -Eq '^v22\\.'
 RUN groupadd --gid {gid} {user} \\
  && useradd --uid {uid} --gid {gid} --create-home --shell /bin/bash {user}
 RUN install -d -m 0755 -o {uid} -g {gid} /home/{user}/shared /home/{user}/work \\
  && install -d -m 0755 /run/pockd \\
  && install -d -m 0755 /mnt/android
 RUN printf '{user} ALL=(ALL) NOPASSWD:ALL\\n' > /etc/sudoers.d/{user} \\
- && chmod 0440 /etc/sudoers.d/{user}
+ && chmod 0440 /etc/sudoers.d/{user} \\
+ && printf 'prefix=/home/{user}/.local\\ncache=/home/{user}/.cache/npm\\n' > /etc/npmrc \\
+ && chmod 0644 /etc/npmrc
 COPY bin/ /usr/local/bin/
 COPY etc/tmux.conf /etc/tmux.conf
 COPY manifest.json /etc/pockd-rootfs.json
 RUN chmod 0755 {executables} \\
- && chmod 0644 /usr/local/bin/pockd_bridge.py /etc/tmux.conf /etc/pockd-rootfs.json
+ && chmod 0644 {libraries} /etc/tmux.conf /etc/pockd-rootfs.json
 RUN dpkg-query -W -f='${{Package}}=${{Version}}\\n' > /etc/pockd-packages.txt
 RUN for tool in {core_tools}; do command -v "$tool" >/dev/null || exit 1; done
 """
@@ -158,12 +177,14 @@ RUN install -d -m 0755 -o {uid} -g {gid} /home/{user}/shared /home/{user}/work \
  && install -d -m 0755 /run/pockd \\
  && install -d -m 0755 /mnt/android
 RUN printf '{user} ALL=(ALL) NOPASSWD:ALL\\n' > /etc/sudoers.d/{user} \\
- && chmod 0440 /etc/sudoers.d/{user}
+ && chmod 0440 /etc/sudoers.d/{user} \\
+ && printf 'prefix=/home/{user}/.local\\ncache=/home/{user}/.cache/npm\\n' > /etc/npmrc \\
+ && chmod 0644 /etc/npmrc
 COPY bin/ /usr/local/bin/
 COPY etc/tmux.conf /etc/tmux.conf
 COPY manifest.json /etc/pockd-rootfs.json
 RUN chmod 0755 {executables} \\
- && chmod 0644 /usr/local/bin/pockd_bridge.py /etc/tmux.conf /etc/pockd-rootfs.json
+ && chmod 0644 {libraries} /etc/tmux.conf /etc/pockd-rootfs.json
 RUN apk info -v | sort > /etc/pockd-packages.txt
 RUN for tool in {core_tools}; do command -v "$tool" >/dev/null || exit 1; done
 """
@@ -239,6 +260,7 @@ def build_plan(arguments):
             str(arguments.size_mb),
             str(arguments.source_date_epoch),
             ",".join(packages),
+            DEBIAN_NODE_SHA256 if arguments.distro == "debian" else "",
         ]
     )
     image_uuid = deterministic_uuid("uuid:" + seed_material)
@@ -250,6 +272,10 @@ def build_plan(arguments):
     container_name = arguments.container_name or ("pockd-rootfs-export-" + arguments.distro)
     executables = " ".join(
         target for _, target, mode in INSTALLED_FILES if mode == "0755"
+    )
+    libraries = " ".join(
+        target for _, target, mode in INSTALLED_FILES
+        if mode == "0644" and target.startswith("/usr/local/bin/")
     )
 
     dockerfile_template = (
@@ -263,7 +289,11 @@ def build_plan(arguments):
         uid=arguments.uid,
         gid=arguments.gid,
         executables=executables,
+        libraries=libraries,
         core_tools=" ".join(CORE_TOOLS),
+        node_tarball=DEBIAN_NODE_TARBALL,
+        node_url=DEBIAN_NODE_URL,
+        node_sha256=DEBIAN_NODE_SHA256,
     )
     mkimage = MKIMAGE_SCRIPT.format(
         epoch=arguments.source_date_epoch,

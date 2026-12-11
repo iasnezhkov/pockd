@@ -8,11 +8,19 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import dev.nonbiri.pockd.protocol.TokenStore
+import dev.nonbiri.pockd.protocol.UsbDeviceSummary
+import dev.nonbiri.pockd.service.BatteryFloor
 import dev.nonbiri.pockd.service.Feedback
+import dev.nonbiri.pockd.service.KeepAwakeMode
+import dev.nonbiri.pockd.service.KeepAwakeTimeout
+import dev.nonbiri.pockd.service.KitLaunchKind
 import dev.nonbiri.pockd.service.LinuxRepository
 import dev.nonbiri.pockd.service.LinuxState
+import dev.nonbiri.pockd.service.PockdRelease
 import dev.nonbiri.pockd.service.PtySessionController
 import dev.nonbiri.pockd.service.PtyState
+import dev.nonbiri.pockd.service.TabActivitySignals
+import dev.nonbiri.pockd.service.UsbStateRules
 import dev.nonbiri.pockd.terminal.TerminalInputLogic
 
 class LinuxViewModel(private val repository: LinuxRepository) : ViewModel() {
@@ -21,6 +29,8 @@ class LinuxViewModel(private val repository: LinuxRepository) : ViewModel() {
     val ptyState: StateFlow<PtyState> = repository.controller.state
     val revision: StateFlow<Long> = repository.controller.revision
     val session: StateFlow<String> = repository.controller.session
+    val tabActivity: StateFlow<Map<String, TabActivitySignals>> = repository.tabActivity
+    val foreground: StateFlow<Boolean> = repository.foreground
 
     fun refresh(syncService: Boolean = false) {
         viewModelScope.launch { repository.refresh(syncService = syncService) }
@@ -80,13 +90,47 @@ class LinuxViewModel(private val repository: LinuxRepository) : ViewModel() {
         }
     }
 
-    fun toggleKeepAwake() {
+    fun cycleKeepAwakeMode() {
         viewModelScope.launch {
-            val next = !state.value.keepAwake
-            repository.setKeepAwake(next).onFailure { error ->
-                repository.publishFeedback(Feedback.FAILED, error.message)
-            }
+            repository.cycleKeepAwakeMode().fold(
+                onSuccess = { mode -> publishKeepAwakeFeedback(mode) },
+                onFailure = { error ->
+                    repository.publishFeedback(Feedback.FAILED, error.message)
+                },
+            )
         }
+    }
+
+    fun setKeepAwakeMode(mode: KeepAwakeMode) {
+        viewModelScope.launch {
+            repository.setKeepAwakeMode(mode).fold(
+                onSuccess = { resolved -> publishKeepAwakeFeedback(resolved) },
+                onFailure = { error ->
+                    repository.publishFeedback(Feedback.FAILED, error.message)
+                },
+            )
+        }
+    }
+
+    private fun publishKeepAwakeFeedback(mode: KeepAwakeMode) {
+        val feedback = when (mode) {
+            KeepAwakeMode.OFF -> Feedback.KEEP_AWAKE_OFF
+            KeepAwakeMode.CPU -> Feedback.KEEP_AWAKE_CPU
+            KeepAwakeMode.SCREEN -> Feedback.KEEP_AWAKE_SCREEN
+        }
+        repository.publishFeedback(feedback)
+    }
+
+    fun setKeepAwakeTimeout(timeout: KeepAwakeTimeout) {
+        repository.setKeepAwakeTimeout(timeout)
+    }
+
+    fun setKeepAwakeFloor(floor: BatteryFloor) {
+        repository.setKeepAwakeFloor(floor)
+    }
+
+    fun cancelUpdateDownload() {
+        repository.cancelUpdateDownload()
     }
 
     fun toggleAllowSudo() {
@@ -113,16 +157,28 @@ class LinuxViewModel(private val repository: LinuxRepository) : ViewModel() {
         repository.setIncludePrereleases(!state.value.update.includePrereleases)
     }
 
-    fun checkForUpdates() {
-        viewModelScope.launch { repository.checkForUpdates() }
+    fun setIncludePrereleases(enabled: Boolean) {
+        repository.setIncludePrereleases(enabled)
     }
 
-    fun downloadAndInstallUpdate() {
-        repository.startAppUpdate()
+    fun clearUpdateMessage() {
+        repository.clearUpdateMessage()
     }
 
-    fun updateDaemon() {
-        repository.startDaemonUpdate()
+    fun checkForUpdates(quiet: Boolean = false) {
+        viewModelScope.launch { repository.checkForUpdates(quiet = quiet) }
+    }
+
+    fun downloadAndInstallUpdate(target: PockdRelease? = null) {
+        repository.startAppUpdate(target)
+    }
+
+    fun updateDaemon(target: PockdRelease? = null) {
+        repository.startDaemonUpdate(target)
+    }
+
+    fun updateAll() {
+        repository.startUpdateAll()
     }
 
     fun resizeRootfs(targetMb: Long) {
@@ -146,8 +202,179 @@ class LinuxViewModel(private val repository: LinuxRepository) : ViewModel() {
         }
     }
 
+    fun openHandoffScan() {
+        repository.openHandoffScan()
+    }
+
+    fun openHandoffPaste() {
+        repository.openHandoffPaste()
+    }
+
+    fun closeHandoffScan() {
+        repository.closeHandoffScan()
+    }
+
+    fun noteHandoffCameraDenied() {
+        repository.noteHandoffCameraDenied()
+    }
+
+    fun importHandoffPayload(raw: String) {
+        repository.importHandoffPayload(raw)
+    }
+
+    fun dismissHandoffPreview() {
+        repository.dismissHandoffPreview()
+    }
+
+    fun dismissHandoffQr() {
+        repository.dismissHandoffQr()
+    }
+
+    fun dismissHandoffPairing() {
+        repository.dismissHandoffPairing()
+    }
+
+    fun trustHandoffSender() {
+        repository.trustHandoffSender()
+    }
+
+    fun forgetHandoffSender(kidHex: String) {
+        repository.forgetHandoffSender(kidHex)
+    }
+
+    fun markHandoffReviewed() {
+        repository.markHandoffReviewed()
+    }
+
+    fun selectHandoffTarget(target: String) {
+        repository.selectHandoffTarget(target)
+    }
+
+    fun selectHandoffAgent(agent: String) {
+        repository.selectHandoffAgent(agent)
+    }
+
+    fun refreshHandoffSenders() {
+        repository.refreshHandoffSenders()
+    }
+
+    fun fetchHandoffBundle() {
+        viewModelScope.launch {
+            repository.fetchHandoffBundle().fold(
+                onSuccess = { repository.publishFeedback(Feedback.HANDOFF_IMPORTED) },
+                onFailure = { error ->
+                    repository.publishFeedback(Feedback.FAILED, error.message)
+                },
+            )
+        }
+    }
+
+    fun applyHandoff() {
+        viewModelScope.launch {
+            repository.applyHandoff().fold(
+                onSuccess = { session ->
+                    if (session.isNotEmpty()) {
+                        repository.publishFeedback(Feedback.HANDOFF_LAUNCHED, session)
+                    }
+                },
+                onFailure = { error ->
+                    repository.publishFeedback(Feedback.FAILED, error.message)
+                },
+            )
+        }
+    }
+
+    fun refreshUsb() {
+        viewModelScope.launch { repository.refreshUsb() }
+    }
+
+    fun openUsbDialog() {
+        repository.setUsbDialogOpen(true)
+        refreshUsb()
+    }
+
+    fun closeUsbDialog() {
+        repository.setUsbDialogOpen(false)
+    }
+
+    fun grantUsb(device: UsbDeviceSummary) {
+        if (UsbStateRules.refusedByLockdown(device, state.value.usb.policy)) {
+            repository.publishFeedback(Feedback.USB_LOCKDOWN_REFUSED)
+            return
+        }
+        viewModelScope.launch {
+            repository.grantUsb(device).fold(
+                onSuccess = { granted ->
+                    repository.publishFeedback(Feedback.USB_GRANTED, granted.node)
+                },
+                onFailure = { error ->
+                    if (UsbStateRules.refusedByLockdown(device, state.value.usb.policy)) {
+                        repository.publishFeedback(Feedback.USB_LOCKDOWN_REFUSED)
+                    } else {
+                        repository.publishFeedback(Feedback.FAILED, error.message)
+                    }
+                },
+            )
+        }
+    }
+
+    fun revokeUsb(id: String) {
+        viewModelScope.launch {
+            repository.revokeUsb(id).fold(
+                onSuccess = { result ->
+                    if (result.holders.isEmpty()) {
+                        repository.publishFeedback(Feedback.USB_REVOKED)
+                    } else {
+                        repository.publishFeedback(
+                            Feedback.USB_REVOKED_HOLDERS,
+                            result.holders.size.toString(),
+                        )
+                    }
+                },
+                onFailure = { error -> repository.publishFeedback(Feedback.FAILED, error.message) },
+            )
+        }
+    }
+
     fun attach(session: String) {
         repository.attachSession(session, controller.currentCols(), controller.currentRows())
+    }
+
+    fun refreshKits() {
+        viewModelScope.launch { repository.refreshKits() }
+    }
+
+    fun launchKit(id: String) {
+        val outcome = repository.launchKit(id)
+        if (outcome == null) {
+            repository.publishFeedback(Feedback.FAILED, id)
+        }
+    }
+
+    fun minimizeKitInstallToTerminal() {
+        repository.minimizeKitInstallToTerminal()
+    }
+
+    fun restoreKitInstallDialog() {
+        repository.restoreKitInstallDialog()
+    }
+
+    fun dismissKitInstall() {
+        repository.dismissKitInstall()
+    }
+
+    fun cancelKitInstall() {
+        repository.cancelKitInstall()
+    }
+
+    fun retryKitInstall() {
+        repository.retryKitInstall()
+    }
+
+    fun fallbackPendingHandoffToShell() {
+        repository.fallbackPendingHandoffToShell().onFailure { error ->
+            repository.publishFeedback(Feedback.FAILED, error.message)
+        }
     }
 
     fun createQuickTab() {
@@ -175,6 +402,7 @@ class LinuxViewModel(private val repository: LinuxRepository) : ViewModel() {
     }
 
     fun onKeyPayload(payload: ByteArray) {
+        repository.noteTabInput()
         controller.scrollToBottom()
         controller.sendBytes(payload)
     }

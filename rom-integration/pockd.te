@@ -25,7 +25,6 @@ allow pockd self:global_capability_class_set {
     mknod
     kill
 };
-allow pockd self:global_capability2_class_set { block_suspend };
 allow pockd self:process { fork signal sigchld setsched setpgid getsched setcap };
 allow pockd self:unix_stream_socket { create_stream_socket_perms connectto };
 allow pockd self:fifo_file rw_file_perms;
@@ -93,6 +92,15 @@ allow pockd media_rw_data_file:file create_file_perms;
 allow pockd mnt_user_file:dir search;
 allow pockd mnt_user_file:lnk_file read;
 
+allow pockd self:netlink_kobject_uevent_socket { create bind read getopt setopt };
+allow pockd self:process setfscreate;
+allow pockd sysfs:dir { search open read getattr };
+allow pockd sysfs:file { open read getattr };
+allow pockd usb_device:dir { search getattr };
+allow pockd usb_device:chr_file { getattr create setattr relabelto unlink };
+allow pockd serial_device:chr_file { getattr open read ioctl };
+allowxperm pockd serial_device:chr_file ioctl { 0x5437 };
+
 allow pockd self:tcp_socket create_stream_socket_perms;
 allow pockd self:udp_socket create_socket_perms_no_ioctl;
 allow pockd self:netlink_route_socket { create_netlink_socket_perms nlmsg_read };
@@ -101,7 +109,6 @@ allow pockd port_type:tcp_socket { name_bind name_connect };
 allow pockd port_type:udp_socket name_bind;
 
 get_prop(pockd, net_dns_prop)
-wakelock_use(pockd)
 
 allow pockd pockd_container:process { sigchld sigkill signal getsched setsched };
 allow pockd_container pockd_rootfs_file:dir create_dir_perms;
@@ -120,13 +127,15 @@ allow pockd_container null_device:chr_file rw_file_perms;
 allow pockd_container zero_device:chr_file rw_file_perms;
 allow pockd_container full_device:chr_file rw_file_perms;
 allow pockd_container random_device:chr_file rw_file_perms;
+allow pockd_container usb_device:chr_file rw_file_perms;
+allow pockd_container tmpfs:dir search;
 allow pockd_container media_rw_data_file:dir rw_dir_perms;
 allow pockd_container media_rw_data_file:file create_file_perms;
 allow pockd_container self:tcp_socket create_stream_socket_perms;
 allow pockd_container self:udp_socket create_socket_perms_no_ioctl;
 allow pockd_container node_type:{ tcp_socket udp_socket } node_bind;
 allow pockd_container port_type:tcp_socket { name_bind name_connect };
-allow pockd_container port_type:udp_socket name_bind;
+allow pockd_container port_type:udp_socket { name_bind name_connect };
 
 dontaudit pockd self:global_capability_class_set sys_module;
 dontaudit pockd kernel:system module_request;
@@ -136,6 +145,7 @@ neverallow { domain -pockd -init } pockd_exec:file execute_no_trans;
 neverallow pockd { pockd_data_file pockd_rootfs_image_file }:file { execute execute_no_trans };
 neverallow pockd { domain -pockd }:process ptrace;
 neverallow pockd *:rawip_socket *;
+neverallow pockd usb_device:chr_file { execute execute_no_trans };
 neverallow pockd self:global_capability_class_set { sys_rawio sys_module sys_boot sys_time };
 neverallow pockd self:global_capability2_class_set { mac_admin mac_override };
 neverallow pockd_container self:global_capability_class_set *;
@@ -143,6 +153,8 @@ neverallow pockd_container self:global_capability2_class_set *;
 neverallow pockd_container { domain -pockd_container }:process { ptrace transition };
 neverallow pockd_container *:rawip_socket *;
 neverallow pockd_container { loop_device loop_control_device }:blk_file *;
+neverallow pockd_container usb_device:chr_file { create unlink setattr relabelfrom relabelto };
+neverallow pockd_container usb_device:blk_file *;
 neverallow pockd_container loop_control_device:chr_file *;
 neverallow pockd_container pockd_data_file:file *;
 neverallow pockd_container pockd_rootfs_image_file:file *;
@@ -150,3 +162,4 @@ neverallow pockd_container pockd_exec:file *;
 neverallow pockd_container { binder_device hwbinder_device vndbinder_device }:chr_file *;
 neverallow pockd_container { proc_kcore proc_kmsg proc_sysrq proc_kallsyms }:file *;
 neverallow pockd_container *:filesystem { mount remount relabelfrom relabelto };
+neverallow pockd_container pockd_socket:sock_file *;

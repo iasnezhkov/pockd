@@ -16,6 +16,8 @@ DAEMON_DEFAULT="$SCRIPT_DIR/daemon/build/pockd-arm64"
 DEVICE_DAEMON="/data/local/tmp/pockd"
 DEVICE_TOKEN="/data/local/tmp/pockd.token"
 DEVICE_LOG="/data/local/tmp/pockd.log"
+DEVICE_LOG_MAX_BYTES="1048576"
+START_REDIRECT=""
 DEVICE_STATE="/data/local/tmp/pockd-state"
 DEVICE_ROOTFS_DIR="/data/misc/pockd"
 DEVICE_ROOTFS_IMAGE="$DEVICE_ROOTFS_DIR/rootfs.img"
@@ -1144,11 +1146,19 @@ if [ "$NEED_START" -eq 1 ]; then
     START_CMD="$START_CMD --no-sudo"
   fi
   START_CMD="$START_CMD --distro $DISTRO $ROOTFS_ARGS"
+  if run_root "$DEVICE_DAEMON --help 2>&1 | grep -q -- --log-file" >/dev/null 2>&1; then
+    START_CMD="$START_CMD --log-file $DEVICE_LOG --log-max-bytes $DEVICE_LOG_MAX_BYTES"
+    START_REDIRECT=">>$DEVICE_LOG 2>&1"
+    log "the daemon owns $DEVICE_LOG with bounded rotation at $DEVICE_LOG_MAX_BYTES bytes"
+  else
+    START_REDIRECT=">>$DEVICE_LOG 2>&1"
+    log "legacy daemon without --log-file; $DEVICE_LOG is unbounded"
+  fi
   log "starting pockd on 127.0.0.1:$PORT"
   if run_root "command -v setsid >/dev/null 2>&1" >/dev/null 2>&1; then
-    run_root "nohup setsid $START_CMD >$DEVICE_LOG 2>&1 </dev/null &" >/dev/null 2>&1 || true
+    run_root "nohup setsid $START_CMD $START_REDIRECT </dev/null &" >/dev/null 2>&1 || true
   else
-    run_root "nohup $START_CMD >$DEVICE_LOG 2>&1 </dev/null &" >/dev/null 2>&1 || true
+    run_root "nohup $START_CMD $START_REDIRECT </dev/null &" >/dev/null 2>&1 || true
   fi
   sleep 2
 fi
