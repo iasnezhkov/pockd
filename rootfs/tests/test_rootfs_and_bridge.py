@@ -1656,7 +1656,7 @@ class KitCatalogTests(unittest.TestCase):
 
     def test_catalog_matches_the_app_golden_list(self):
         self.assertEqual(sorted(entry["id"] for entry in self.kit.KITS), KIT_CATALOG_IDS)
-        self.assertEqual(self.kit.HELPER_VERSION, 6)
+        self.assertEqual(self.kit.HELPER_VERSION, 7)
         self.assertEqual(self.kit.CATALOG_VERSION, 3)
         self.assertEqual(self.kit.PROBE_SCHEMA, 1)
         self.assertIsNone(self.kit.catalog_entry("gemini-cli"))
@@ -2664,6 +2664,9 @@ class KitInstallTests(unittest.TestCase):
                 for line in lines:
                     plain = self.kit.ANSI_ESCAPE_RE.sub("", line)
                     self.assertLessEqual(len(plain), 41, plain)
+                self.assertTrue(self.kit.is_sudo_noise_line("sudo: unable to resolve host pockd: Name or service not known"))
+                self.assertTrue(self.kit.is_sudo_noise_line("sudo: unable to send audit message: Operation not permitted"))
+                self.assertFalse(self.kit.is_sudo_noise_line("Setting up gcc-14 ..."))
             finally:
                 os.environ.pop("COLUMNS", None)
         finally:

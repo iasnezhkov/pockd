@@ -415,6 +415,7 @@ private fun KitStepRow(
 internal fun KitInstallMiniBar(
     install: KitInstallState,
     onRestore: () -> Unit,
+    onDismiss: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val kitName = stringResource(install.titleRes)
@@ -440,18 +441,19 @@ internal fun KitInstallMiniBar(
             }
         }
     }
+    val rowClick = if (install.phase == KitInstallPhase.DONE) onDismiss else onRestore
     Surface(
         color = colors.surfaceContainerHigh,
         border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onRestore),
+            .clickable(onClick = rowClick),
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                    .padding(start = 12.dp, end = if (install.active) 12.dp else 4.dp, top = 5.dp, bottom = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -477,11 +479,26 @@ internal fun KitInstallMiniBar(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                Text(
-                    text = stringResource(R.string.action_kit_show_progress),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = accent,
-                )
+                if (install.active || install.phase == KitInstallPhase.FAILED) {
+                    Text(
+                        text = stringResource(R.string.action_kit_show_progress),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = accent,
+                    )
+                }
+                if (!install.active) {
+                    TextButton(
+                        onClick = onDismiss,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        modifier = Modifier.height(26.dp),
+                    ) {
+                        Text(
+                            text = "✕",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.onSurfaceVariant,
+                        )
+                    }
+                }
             }
             if (install.active && install.percent != null && install.totalBytes > 0L) {
                 LinearProgressIndicator(

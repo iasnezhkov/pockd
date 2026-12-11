@@ -7,9 +7,9 @@
 
 namespace pockd {
 
-inline constexpr int kKitHelperVersion = 6;
+inline constexpr int kKitHelperVersion = 7;
 inline constexpr const char* kKitHelperPath = "usr/local/bin/pockd-kit";
-inline constexpr const char* kKitHelperSha256 = "3266dd9e54cf9c128a90ece8281c31e4cb3e54140284a76b31d5840a1a5caf59";
+inline constexpr const char* kKitHelperSha256 = "07973a543e9eb4668a6a42dbb1808ed1fbc025d980bd27be64d8d157ec64e061";
 
 inline constexpr const char* kKitHelperScript = R"POCKDKIT(#!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 pockd Contributors
@@ -30,7 +30,7 @@ import sys
 import tarfile
 import time
 
-HELPER_VERSION = 6
+HELPER_VERSION = 7
 CATALOG_VERSION = 3
 PROBE_SCHEMA = 1
 
@@ -1139,6 +1139,32 @@ def run_curl_monitored(argv, merged, progress):
             pass
 
 
+SUDO_NOISE_PREFIXES = (
+    "sudo: unable to resolve host",
+    "sudo: unable to send audit message",
+)
+
+
+def is_sudo_noise_line(line):
+    lower = (line or "").strip().lower()
+    return any(lower.startswith(prefix) for prefix in SUDO_NOISE_PREFIXES)
+
+
+def sudo_is_noninteractive():
+    try:
+        completed = subprocess.run(
+            ["sudo", "-n", "true"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=5,
+        )
+        return completed.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def run_step_live(argv, merged, progress):
     proc = None
     try:
@@ -1177,7 +1203,7 @@ def run_step_live(argv, merged, progress):
                     raw_line = pending[:cut].decode("utf-8", errors="replace")
                     pending = pending[cut + 1 :]
                     clean = sanitize_bridge_text(raw_line, 140)
-                    if clean:
+                    if clean and not is_sudo_noise_line(clean):
                         captured.append(clean)
                         if len(captured) > 20:
                             captured = captured[-20:]
@@ -1188,7 +1214,7 @@ def run_step_live(argv, merged, progress):
                 progress.tick_spinner()
         if pending:
             clean = sanitize_bridge_text(pending.decode("utf-8", errors="replace"), 140)
-            if clean:
+            if clean and not is_sudo_noise_line(clean):
                 captured.append(clean)
                 progress.note_output(clean)
         proc.wait()
@@ -1225,8 +1251,12 @@ def run_step(argv, environment, interactive=False):
         and argv[-3] == "--output"
     ):
         return run_curl_monitored(argv, merged, progress)
-    if progress is not None and progress.is_tty and not interactive:
-        return run_step_live(argv, merged, progress)
+    if progress is not None and progress.is_tty:
+        if not interactive:
+            return run_step_live(argv, merged, progress)
+        if argv and argv[0] == "sudo" and sudo_is_noninteractive():
+            noninteractive_argv = argv if (len(argv) > 1 and argv[1] == "-n") else ["sudo", "-n"] + list(argv[1:])
+            return run_step_live(noninteractive_argv, merged, progress)
     if progress is not None and interactive:
         progress.suspend_live()
     if progress is None:
@@ -2662,7 +2692,7 @@ if __name__ == "__main__":
     raise SystemExit(main(sys.argv[1:]))
 )POCKDKIT";
 
-inline constexpr std::size_t kKitHelperScriptBytes = 92459;
+inline constexpr std::size_t kKitHelperScriptBytes = 93447;
 
 }
 

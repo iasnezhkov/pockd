@@ -132,6 +132,7 @@ import dev.nonbiri.pockd.service.Kit
 import dev.nonbiri.pockd.service.KitCatalog
 import dev.nonbiri.pockd.service.KitEligibility
 import dev.nonbiri.pockd.service.KitMethod
+import dev.nonbiri.pockd.service.KitInstallPhase
 import dev.nonbiri.pockd.service.KitRules
 import dev.nonbiri.pockd.service.KitStatus
 import dev.nonbiri.pockd.service.BrowserLauncher
@@ -443,10 +444,25 @@ fun LinuxScreen(viewModel: LinuxViewModel) {
                 onOpenControls = { openControls(false) },
             )
             HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
-            state.kitInstall?.takeIf { it.minimized }?.let { minimizedInstall ->
+            val minimizedInstall = state.kitInstall?.takeIf { it.minimized }
+            LaunchedEffect(
+                minimizedInstall?.kitId,
+                minimizedInstall?.phase,
+                minimizedInstall?.pendingHandoff,
+            ) {
+                if (minimizedInstall != null &&
+                    minimizedInstall.phase == KitInstallPhase.DONE &&
+                    minimizedInstall.pendingHandoff == null
+                ) {
+                    delay(4_000L)
+                    viewModel.dismissKitInstall()
+                }
+            }
+            minimizedInstall?.let { barInstall ->
                 KitInstallMiniBar(
-                    install = minimizedInstall,
+                    install = barInstall,
                     onRestore = viewModel::restoreKitInstallDialog,
+                    onDismiss = viewModel::dismissKitInstall,
                 )
             }
             Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
