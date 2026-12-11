@@ -33,7 +33,7 @@ EXIT_TIMEOUT = 5
 EXIT_SECRET = 6
 EXIT_VERIFY = 7
 
-HANDOFF_VERSION = "0.3.0-rc5"
+HANDOFF_VERSION = "0.3.0"
 UPDATE_REPO_DEFAULT = "iasnezhkov/pockd"
 UPDATE_ALLOWED_HOSTS = frozenset({
     "api.github.com",
