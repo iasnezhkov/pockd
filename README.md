@@ -5,7 +5,7 @@
 
 # pockd
 
-**Native Linux container daemon and agent terminal for rooted Android.**
+**Native Rust Linux container daemon and agent terminal for rooted Android.**
 
 <p>
   <a href="https://github.com/iasnezhkov/pockd/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/iasnezhkov/pockd/ci.yml?style=flat-square&label=CI&labelColor=18181b"></a>
@@ -35,13 +35,13 @@
 
 <img src="docs/images/terminal-fastfetch.png" width="380" alt="Debian 13 running natively inside pockd on rooted Android">
 
-<sub><em>Debian 13 running natively on Android via pockd: pure-Kotlin xterm-256color OLED terminal, tmux tabs, and quick keys.</em></sub>
+<sub><em>Debian 13 running natively on Android via pockd: pure-Kotlin xterm-256color terminal, tmux tabs, and quick keys.</em></sub>
 
 </div>
 
 `pockd` runs a full native Linux environment (Debian 13 or Alpine 3.22) directly on a rooted Android
-phone's kernel, paired with a compact Compose terminal app, a two-way notification and browser
-bridge, and a browser-based WebUSB installer.
+phone's kernel, backed by a standalone Rust supervisor daemon, a compact Compose terminal app, a
+two-way notification and browser bridge, and a browser-based WebUSB installer.
 
 No VM, no `proot`, no SSH tunnel, and no home computer left switched on. Android stays intact
 underneath for maps, camera, banking apps, browser OAuth, and notifications, while your repos,
@@ -112,29 +112,30 @@ pockd-handoff pair --label "$(hostname -s)"
 
 The bundled skill is installed for **Claude Code** (`~/.claude/skills/`), **Antigravity / Gemini CLI** (`~/.gemini/config/skills/` and `~/.gemini/skills/`), **Codex CLI** (`~/.codex/skills/`), **Cursor** (`~/.cursor/skills/`), and the cross-agent standard directory (`~/.agents/skills/` for OpenCode, Amp, Windsurf, Copilot, Goose, and other Agent Skills clients). For any custom agent, run `pockd-handoff install-skill --print`.
 
-Once installed, just ask your laptop agent *"Hand off this session to my phone"* (or run `pockd-handoff auto` / `pockd-handoff brief` / `pockd-handoff send --diff --session latest`) — the QR card renders cleanly right inside your terminal (pixel-perfect inline PNG in iTerm2, WezTerm, Ghostty, and Kitty; centered half-blocks everywhere else; `--open` for an external PNG window) — and scan from the pockd top bar. Keep the desktop CLI and skills up to date with `pockd-handoff self-update`. See [docs/HANDOFF.md](docs/HANDOFF.md) for the full wire format and CLI reference.
+Once installed, ask your laptop agent *"Hand off this session to my phone"* (or run `pockd-handoff auto`, `pockd-handoff brief`, or `pockd-handoff send --diff --session latest`). The QR card renders right inside your terminal (inline PNG in iTerm2, WezTerm, Ghostty, and Kitty; centered half-blocks everywhere else; `--open` for an external PNG window) and scans from the pockd top bar. Keep the desktop CLI and skills current with `pockd-handoff self-update`. See [docs/HANDOFF.md](docs/HANDOFF.md) for the full wire format and CLI reference.
 
 ## How it works
 
 ```text
 +-----------------------------------+        +------------------------+        +------------------------------+
-| Android Compose Terminal App      |  TCP   | pockd (Root Daemon)    |  UNIX  | Debian / Alpine Container    |
-| xterm-256color, tabs, wake lock,  |<------>| auth, namespaces, PTY  |<------>| tmux, git, gh, node, python, |
-| notification replies, browser     | or UNIX| multiplexer, bridge    | socket | CLI agents, bridge CLIs      |
+| Android Compose Terminal App      |  TCP   | pockd (Rust Daemon)    |  UNIX  | Debian / Alpine Container    |
+| xterm-256color, themes, tabs,     |<------>| auth, namespaces, PTY  |<------>| tmux, git, gh, node, python, |
+| telemetry, notifications, browser | or UNIX| multiplexer, bridge    | socket | CLI agents, bridge CLIs      |
 +-----------------------------------+        +------------------------+        +------------------------------+
 ```
 
 | Capability | Details |
 |---|---|
-| **Native kernel container** | Real ext4 Linux rootfs mounted straight on the phone's kernel using unshared namespaces (mount and UTS on standard Android GKI, plus PID and IPC when compiled in) and mandatory `pivot_root`. Standard `apt`, Node, Python, `git`, `gh`, and prebuilt Linux binaries run at native speed even on SoCs without pKVM/AVF. |
-| **Persistent `tmux` &amp; clean standby** | Sessions live in the supervisor daemon and `tmux`, surviving screen lock and app switches. An optional wake lock keeps the CPU awake while an agent finishes a task, bounded by a 15-minute hard lease plus a low-battery cutoff (default `15%`, discharging only) and an optional auto-timeout, each announced in a notification when it fires; one tap on **Stop** shuts down the container, unmounts the image, and stops the background service so the phone returns to normal standby. |
+| **Native Rust kernel container** | Real ext4 Linux rootfs mounted straight on the phone's kernel by a memory-safe Rust daemon using unshared namespaces (mount and UTS on standard Android GKI, plus PID and IPC when compiled in) and mandatory `pivot_root`. Standard `apt`, Node, Python, `git`, `gh`, and prebuilt Linux binaries run at native speed even on SoCs without pKVM/AVF. |
+| **Workspace &amp; session restore** | Live `tmux` sessions survive screen lock and app switches, and workspace snapshots recreate your saved tabs, colors, working directories, dimmed scrollback, and one-tap agent resume banners (Claude Code, Codex, OpenCode, Antigravity, Gemini) across container restarts or optional boot restore. A bounded wake lock keeps the CPU awake with a 15-minute lease, low-battery cutoff (default `15%`), and auto-timeout; **Stop** unmounts cleanly for normal standby. |
+| **Phone &amp; keyboard terminal** | Pure-Kotlin `xterm-256color` Compose terminal with 6 unified app and terminal themes (OLED, One Dark, Gruvbox, Catppuccin, Nord, Solarized Light), 3 cursor shapes, Nerd Font or system monospace, tap-to-keyboard focus, customizable tab names and 7 colors, hardware keyboard tab shortcuts, background tab completion alerts, quick keys, voice input, clickable URLs, and opt-in foreground-only clipboard sync. |
+| **Live telemetry &amp; local ports** | Controls shows live container CPU, RAM, top processes, battery draw (W) and temperature, one-tap container **Restart**, and a live list of listening local TCP ports (`LIST_PORTS`) with one-tap browser open. |
 | **Two-way Android bridge** | Inside the container, `ask-android` posts up to 3 choice buttons or an inline reply box in the Android notification shade and prints your answer on `stdout`. `notify-android` sends status alerts; `open-url` (`xdg-open`) opens `http://` and `https://` links in Android Chrome for OAuth callbacks and `127.0.0.1` previews without port forwarding. |
-| **Phone &amp; keyboard terminal** | Pure-Kotlin `xterm-256color` Compose terminal with OLED black theme, top-bar tabs with live activity indicators and a pinned `+` button, fullscreen cutout handling, touch scrollback, tap-to-place cursor, clickable URLs, hardware keyboard chords (`Ctrl`, `Alt`, arrows, `Fn` layers), quick-key strip, voice input, opt-in foreground-only clipboard sync, and synced agent master prompts. |
-| **Tools &amp; kits** | Guided one-tap installer (`pockd-kit`) for official native binaries of Claude Code, Codex CLI, and Antigravity CLI (preserving native self-updates, verified against vendor SHA-256/SHA-512 manifests), plus Z.ai GLM Helper (`chelper`) and the core C/C++ build stack inside the container, alongside versioned agent context syncing (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`). |
-| **USB OTG passthrough** | Per-device USB serial/JTAG and libusb access (`/dev/ttyACM*`, `/dev/ttyUSB*`, `/dev/bus/usb/*`) granted explicitly from Controls, with live uevent detection and automatic revocation when unplugged. |
+| **Tools &amp; kits** | Guided one-tap installer (`pockd-kit`) for official native binaries of Claude Code, Codex CLI, Antigravity CLI, and OpenCode CLI (preserving native self-updates, verified against vendor SHA-256/SHA-512 manifests), plus Z.ai GLM Helper (`chelper`) and the container build toolchain (`gcc`, `make`, `pkg-config`), alongside versioned agent context syncing (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`). |
+| **USB OTG passthrough** | Per-device USB serial, JTAG, SDR, and libusb access (`/dev/ttyACM*`, `/dev/ttyUSB*`, `/dev/bus/usb/*`) granted explicitly from Controls, with live uevent detection and automatic revocation when unplugged. |
 | **Offline QR handoff** | Move an agent task brief (zero-network `PKD1:` QR / `PKD1B:` clipboard) or an encrypted LAN `git diff` + Claude Code transcript bundle between laptop and phone. One-line laptop setup (`curl -fsSL https://raw.githubusercontent.com/iasnezhkov/pockd/main/install-handoff.sh \| bash`) installs the verified `pockd-handoff` CLI and bundled desktop agent skill (`install-skill --all`). |
 | **Crash-resilient ext4 &amp; resizing** | Exclusive `flock`, stale loop cleanup, pre-mount `e2fsck -p` (surfacing repair notices or refusing to mount on unrecoverable errors), `LO_FLAGS_DIRECT_IO` + `LO_FLAGS_AUTOCLEAR`, and `syncfs` on stop. Controls shows container disk usage and supports safe offline `rootfs.img` expansion (`e2fsck -f -p`, `fallocate`, `resize2fs`) with a 512 MiB `/data` safety reserve. |
-| **Verified in-app updates** | App updates verify `SHA256SUMS` and APK signing certificates. On Mode A installs, the non-root app can also deliver `pockd-arm64` + `pockd-arm64.sig` over the mutually authenticated socket so `pockd` checks the Ed25519 signature against its compiled-in release key, runs a `--version` smoke probe, atomically swaps itself, and restarts via `execveat` without a cable. |
+| **Verified in-app updates** | App updates verify `SHA256SUMS` and APK signing certificates. On Mode A installs, the non-root app can also deliver `pockd-arm64` + `pockd-arm64.sig` over the mutually authenticated socket so `pockd` checks the Ed25519 signature against its compiled-in release key, runs a `--version` smoke probe, atomically swaps itself, and restarts via `execv` without a cable. |
 
 ## Requirements
 
@@ -184,12 +185,12 @@ Full threat model and vulnerability reporting live in [SECURITY.md](SECURITY.md)
 | Path | Description |
 |---|---|
 | `daemon/` | Rust root supervisor daemon (`pockd`), Ed25519 self-updater, container runtime, Cargo workspace test suite, NDK build script |
-| `app/` | Android Jetpack Compose terminal app (`dev.nonbiri.pockd`), `xterm-256color` emulator, foreground service, GitHub Releases updater |
+| `app/` | Android Jetpack Compose terminal app (`dev.nonbiri.pockd`), `xterm-256color` emulator, unified themes, foreground service, GitHub Releases updater |
 | `rootfs/` | Reproducible Debian 13 (with pinned Node 22 LTS) &amp; Alpine 3.22 arm64 ext4 rootfs builder (`build-rootfs.py`), `pockd-kit`, and container bridge CLIs |
-| `skills/` | Desktop agent skill (`skills/pockd-handoff/SKILL.md`), embedded into `pockd-handoff.pyz` for Claude Code, Antigravity, Codex, and Gemini CLI |
+| `skills/` | Desktop agent skill (`skills/pockd-handoff/SKILL.md`), embedded into `pockd-handoff.pyz` for Claude Code, Antigravity, Codex, OpenCode, and Gemini CLI |
 | `web-installer/` | Zero-build static ES-module WebUSB ADB installer and Node test suite |
 | `rom-integration/` | Optional Mode B AOSP/LineageOS `init.rc`, SELinux policy, and `file_contexts` |
-| `tools/` | Ed25519 daemon manifest signer (`sign-daemon.py`), repository hygiene gate (`hygiene-check.py`), the read-only battery/thermal benchmark harness (`battery-bench.py`), and the offline QR handoff sender (`pockd-handoff.py`, `build-handoff-pyz.py`) |
+| `tools/` | Ed25519 daemon manifest signer (`sign-daemon.py`), repository hygiene gate (`hygiene-check.py`), read-only battery/thermal benchmark harness (`battery-bench.py`), and offline QR handoff sender (`pockd-handoff.py`, `build-handoff-pyz.py`) |
 | `docs/` | Normative wire protocol ([PROTOCOL.md](docs/PROTOCOL.md)), offline QR handoff ([HANDOFF.md](docs/HANDOFF.md)), and ROM integration guide ([ROM-INTEGRATION.md](docs/ROM-INTEGRATION.md)) |
 | `install.sh` / `install-handoff.sh` / `check.sh` | Standalone phone CLI installer, one-line desktop handoff installer, and 5-stage local verification harness |
 
