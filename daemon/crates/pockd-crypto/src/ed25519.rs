@@ -30,10 +30,7 @@ fn is_canonical_point_encoding(encoded: &[u8; 32]) -> bool {
     }
     let is_one = y[0] == 1 && y[1..].iter().all(|&b| b == 0);
     let is_neg_one = y[0] == 0xEC && y[1..31].iter().all(|&b| b == 0xFF) && y[31] == 0x7F;
-    if sign == 1 && (is_one || is_neg_one) {
-        return false;
-    }
-    true
+    !(sign == 1 && (is_one || is_neg_one))
 }
 
 pub fn is_acceptable_public_key(public_key: &[u8; ED25519_PUBLIC_KEY_SIZE]) -> bool {

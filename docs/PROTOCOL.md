@@ -316,7 +316,7 @@ Reports live sessions discovered from `tmux list-sessions` (cached for 2 seconds
 
 ### 2.11 `BRIDGE_EMIT` and `BRIDGE_REPLY`
 
-`BRIDGE_EMIT <json>` injects a non-blocking bridge request (`open_url`, `notify`, `keep_awake`) through the same `BridgeValidator` path as the container socket. `ask` is rejected on `BRIDGE_EMIT` because it blocks for a reply on the Unix bridge socket.
+`BRIDGE_EMIT <json>` injects a non-blocking bridge request (`open_url`, `notify`, `keep_awake`) through the same `pockd_protocol::bridge` validation path as the container socket. `ask` is rejected on `BRIDGE_EMIT` because it blocks for a reply on the Unix bridge socket.
 
 `BRIDGE_REPLY {"id":"ask-<nonce>-1","reply":"OLED Dark"}` answers a pending `ask` from the Android app (either a 1-tap notification choice button or an inline `RemoteInput` reply). Prompt IDs embed a 64-bit random per-boot nonce so stale notifications from prior daemon runs can never collide with new prompts. The daemon wakes the waiting bridge client with `{"ok":true,"id":"ask-<nonce>-1","reply":"OLED Dark"}`, emits `ask_closed` with `"reason":"answered"`, and replies `OK` (or `ERR unknown or expired ask id`).
 
