@@ -41,15 +41,23 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "daemon -> target"
+      - name: Build fast host daemon for live bridge tests
+        run: |
+          set -euo pipefail
+          bash daemon/build-daemon.sh --fast --host-only
       - name: Run hygiene, Python, shell, and WebUSB checks
         run: |
           set -euo pipefail
           python3 tools/hygiene-check.py
-          python3 -m unittest discover -s rootfs/tests -v
-          python3 -m unittest discover -s tools/tests -v
-          python3 -m py_compile rootfs/build-rootfs.py rootfs/bin/pockd-kit rootfs/bin/pockd_bridge.py rootfs/bin/pockd_handoff.py rootfs/bin/pockd_qr.py rootfs/bin/pockd_secrets.py rootfs/bin/pockd_aesgcm.py rootfs/bin/pockd-handoff rootfs/bin/open-url rootfs/bin/notify-android rootfs/bin/ask-android rootfs/bin/keep-awake daemon/tools/embed-kit-helper.py daemon/tools/embed-handoff-helper.py daemon/tools/embed-bridge-helpers.py tools/hygiene-check.py tools/sign-daemon.py tools/pockd-handoff.py tools/build-handoff-pyz.py tools/gen-handoff-vectors.py web-installer/serve.py
+          python3 tools/run-pytests.py rootfs/tests tools/tests
+          python3 tools/run-pytests.py --compile-check
           bash -n check.sh install.sh install-handoff.sh daemon/build-daemon.sh rootfs/bin/xdg-open
           cat install.sh | bash -s -- --help >/dev/null
+          bash install.sh --dry-run --from-release --distro debian >/dev/null
           cat install-handoff.sh | bash -s -- --help >/dev/null
           bash install-handoff.sh --dry-run >/dev/null
           node --test web-installer/tests/*.test.mjs
@@ -66,6 +74,14 @@ jobs:
           distribution: temurin
           java-version: "17"
           cache: gradle
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+          components: clippy, rustfmt
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "daemon -> target"
       - name: Resolve release tag
         id: meta
         env:
@@ -77,11 +93,22 @@ jobs:
             echo "ERROR: invalid release tag '$TAG'" >&2
             exit 1
           fi
+          EXPECTED_VERSION="${TAG#v}"
+          APP_VERSION="$(sed -n 's/^[[:space:]]*versionName = "\([^"]*\)"/\1/p' app/build.gradle.kts | head -n 1)"
+          HANDOFF_VERSION="$(sed -n 's/^HANDOFF_VERSION = "\([^"]*\)"/\1/p' rootfs/bin/pockd_handoff.py | head -n 1)"
+          if [ "$APP_VERSION" != "$EXPECTED_VERSION" ]; then
+            echo "ERROR: app/build.gradle.kts versionName ($APP_VERSION) != release version ($EXPECTED_VERSION)" >&2
+            exit 1
+          fi
+          if [ "$HANDOFF_VERSION" != "$EXPECTED_VERSION" ]; then
+            echo "ERROR: rootfs/bin/pockd_handoff.py HANDOFF_VERSION ($HANDOFF_VERSION) != release version ($EXPECTED_VERSION)" >&2
+            exit 1
+          fi
           printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
       - name: Build and verify pockd-arm64 daemon
         env:
           TAG: ${{ steps.meta.outputs.tag }}
-          POCKD_NDK_ROOT: ${{ env.ANDROID_NDK_LATEST_HOME }}
+          POCKD_NEXTEST_PROFILE: ci
         run: |
           set -euo pipefail
           if [ -n "${POCKD_UPDATE_PUBKEY_HEX:-}" ]; then
@@ -113,7 +140,7 @@ jobs:
           printf '%s' "$POCKD_DAEMON_ED25519_KEY_B64" | base64 -d > "$DAEMON_KEY_PATH"
           chmod 0600 "$KEYSTORE_PATH" "$DAEMON_KEY_PATH"
           trap 'rm -f "$KEYSTORE_PATH" "$DAEMON_KEY_PATH"' EXIT
-          POCKD_HOST_BIN="$PWD/daemon/build/pockd-host" POCKD_KEYSTORE_PATH="$KEYSTORE_PATH" ./gradlew --console=plain --no-daemon :app:testDebugUnitTest :app:assembleRelease
+          POCKD_HOST_BIN="$PWD/daemon/build/pockd-host" POCKD_KEYSTORE_PATH="$KEYSTORE_PATH" ./gradlew --console=plain --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleRelease
           test -f app/build/pockd-live-e2e.ok
           mkdir -p dist-bin
           cp app/build/outputs/apk/release/app-release.apk "dist-bin/pockd-${TAG}.apk"
@@ -130,7 +157,7 @@ jobs:
           python3 tools/sign-daemon.py verify \
             --binary dist-bin/pockd-arm64 \
             --sig dist-bin/pockd-arm64.sig \
-            --header daemon/SelfUpdate.h \
+            --header daemon/crates/pockd-crypto/src/self_update.rs \
             --expected-version "${TAG#v}" \
             --expected-arch arm64
           apksigner="$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort | tail -n 1)"

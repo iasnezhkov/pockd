@@ -313,6 +313,37 @@ class LiveDaemonIntegrationTest {
             }
 
             assertTrue(client.killSession("e2e").isSuccess)
+
+            assertEquals(0, client.status().getOrThrow().workspaceTabs)
+            val savedWorkspace = client.workspaceSnapshotSave(
+                "work",
+                listOf("main", "work"),
+                mapOf("work" to "blue"),
+            ).getOrThrow()
+            assertEquals("work", savedWorkspace.activeTab)
+            assertEquals(listOf("main", "work"), savedWorkspace.tabs.map { it.session })
+            assertEquals("blue", savedWorkspace.tabs.first { it.session == "work" }.color)
+            val renamed = client.renameSession("work", "api").getOrThrow()
+            assertEquals("work", renamed.oldName)
+            assertEquals("api", renamed.newName)
+            assertEquals("work", client.renameSession("api", "work").getOrThrow().newName)
+            assertEquals(2, client.status().getOrThrow().workspaceTabs)
+            val fetchedWorkspace = client.workspaceSnapshot().getOrThrow()
+            assertEquals(listOf("main", "work"), fetchedWorkspace.tabs.map { it.session })
+            val restoredWorkspace = client.workspaceRestore(scrollback = true).getOrThrow()
+            assertEquals("work", restoredWorkspace.activeTab)
+            assertEquals(listOf("main", "work"), restoredWorkspace.restored.map { it.session })
+            val restoredNoScroll = client.workspaceRestore(scrollback = false).getOrThrow()
+            assertEquals(2, restoredNoScroll.restored.size)
+            assertTrue(client.workspaceSnapshotClear().isSuccess)
+            assertEquals(0, client.status().getOrThrow().workspaceTabs)
+
+            val liveStats = client.containerStats().getOrThrow()
+            assertTrue(liveStats.processCount >= 1)
+            assertTrue(liveStats.cpuCores >= 1)
+            assertTrue(liveStats.top.isNotEmpty())
+            assertTrue(client.listPorts().getOrThrow().isEmpty())
+
             assertTrue(client.stop().isSuccess)
             assertEquals(DaemonStatus.STATE_HOST_PTY, client.status().getOrThrow().state)
             writeEvidence(binary)

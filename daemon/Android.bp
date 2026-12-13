@@ -1,51 +1,23 @@
 // SPDX-FileCopyrightText: 2026 pockd Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-cc_binary {
+cc_prebuilt_binary {
     name: "pockd",
-    srcs: [
-        "pockd.cpp",
-        "ContainerRuntime.cpp",
-        "ContainerRuntimeFs.cpp",
-        "ContainerRuntimeUsb.cpp",
-        "Server.cpp",
-        "ServerBridge.cpp",
-        "ServerUsb.cpp",
-    ],
-    local_include_dirs: ["."],
     system_ext_specific: true,
     compile_multilib: "64",
-    cpp_std: "c++20",
-    cflags: [
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-Wunused-result",
+    shared_libs: [
+        "libc",
+        "libdl",
     ],
-    stl: "libc++_static",
-}
-
-cc_test {
-    name: "pockd-tests",
-    srcs: [
-        "tests/daemon_test.cpp",
-        "ContainerRuntime.cpp",
-        "ContainerRuntimeFs.cpp",
-        "ContainerRuntimeUsb.cpp",
-        "Server.cpp",
-        "ServerBridge.cpp",
-        "ServerUsb.cpp",
-    ],
-    local_include_dirs: ["."],
-    compile_multilib: "64",
-    cpp_std: "c++20",
-    cflags: [
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-Wunused-result",
-    ],
-    stl: "libc++_static",
-    gtest: false,
-    test_suites: ["device-tests"],
+    check_elf_files: true,
+    strip: {
+        none: true,
+    },
+    enabled: false,
+    arch: {
+        arm64: {
+            enabled: true,
+            srcs: ["build/pockd-arm64"],
+        },
+    },
 }

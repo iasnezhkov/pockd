@@ -262,8 +262,8 @@ class DaemonClient(
     fun status(): Result<DaemonStatus> =
         runCatching { exchange(null, "STATUS\n") { ProtocolFrames.parseStatus(it) } }
 
-    fun start(): Result<DaemonStatus> =
-        runCatching { exchange(null, "START\n", START_TIMEOUT_MS) { ProtocolFrames.parseStatus(it) } }
+    fun start(timeoutMs: Int = START_TIMEOUT_MS): Result<DaemonStatus> =
+        runCatching { exchange(null, "START\n", timeoutMs) { ProtocolFrames.parseStatus(it) } }
 
     fun stop(): Result<Unit> =
         runCatching { exchange(null, "STOP\n", STOP_TIMEOUT_MS) { expectOk(it) } }
@@ -287,6 +287,14 @@ class DaemonClient(
 
     fun probeKits(): Result<JSONObject> = runCatching {
         exchange(null, ProtocolFrames.probeKitsLine()) { ProtocolFrames.jsonFromOkReply(it) }
+    }
+
+    fun containerStats(): Result<ContainerStats> = runCatching {
+        exchange(null, ProtocolFrames.containerStatsLine()) { ProtocolFrames.parseContainerStats(it) }
+    }
+
+    fun listPorts(): Result<List<ListeningPort>> = runCatching {
+        exchange(null, ProtocolFrames.listPortsLine()) { ProtocolFrames.parseListeningPorts(it) }
     }
 
     fun keepAwake(action: KeepAwakeAction): Result<Boolean> = runCatching {
@@ -363,6 +371,45 @@ class DaemonClient(
         exchange(null, ProtocolFrames.killSessionLine(session)) { expectOk(it) }
     }
 
+    fun renameSession(oldName: String, newName: String): Result<RenameSessionResult> = runCatching {
+        exchange(null, ProtocolFrames.renameSessionLine(oldName, newName)) {
+            ProtocolFrames.parseRenameSession(it)
+        }
+    }
+
+    fun workspaceSnapshot(): Result<WorkspaceSnapshot> = runCatching {
+        exchange(null, ProtocolFrames.workspaceSnapshotGetLine(), WORKSPACE_TIMEOUT_MS) {
+            ProtocolFrames.parseWorkspaceSnapshot(it)
+        }
+    }
+
+    fun workspaceSnapshotSave(
+        activeTab: String = "",
+        tabOrder: List<String> = emptyList(),
+        tabColors: Map<String, String>? = null,
+    ): Result<WorkspaceSnapshot> = runCatching {
+        exchange(
+            null,
+            ProtocolFrames.workspaceSnapshotSaveLine(activeTab, tabOrder, tabColors),
+            WORKSPACE_TIMEOUT_MS,
+        ) { ProtocolFrames.parseWorkspaceSnapshot(it) }
+    }
+
+    fun workspaceSnapshotClear(): Result<Unit> = runCatching {
+        exchange(null, ProtocolFrames.workspaceSnapshotClearLine()) { expectOk(it) }
+    }
+
+    fun workspaceRestore(
+        scrollback: Boolean = true,
+        timeoutMs: Int = WORKSPACE_TIMEOUT_MS,
+    ): Result<WorkspaceRestoreResult> = runCatching {
+        exchange(
+            null,
+            ProtocolFrames.workspaceRestoreLine(scrollback),
+            timeoutMs,
+        ) { ProtocolFrames.parseWorkspaceRestore(it) }
+    }
+
     fun bridgeEmit(request: String): Result<Unit> = runCatching {
         exchange(null, ProtocolFrames.bridgeEmitLine(request)) { expectOk(it) }
     }
@@ -416,7 +463,7 @@ class DaemonClient(
             ?: throw ProtocolException("daemon token is not paired")
         val connection = ControlConnection(streamFactory.open(endpoint, connectTimeoutMs))
         try {
-            connection.setReadTimeout(AUTH_TIMEOUT_MS)
+            connection.setReadTimeout(minOf(AUTH_TIMEOUT_MS, readTimeout.coerceAtLeast(500)))
             val clientNonce = ProtocolFrames.generateNonceHex()
             connection.send(ProtocolFrames.authChallengeLine(clientNonce))
             val challengeReply = connection.readLine().trim()
@@ -492,6 +539,7 @@ class DaemonClient(
         const val RESIZE_TIMEOUT_MS: Int = 390000
         const val SELF_UPDATE_TIMEOUT_MS: Int = 90000
         const val HANDOFF_TIMEOUT_MS: Int = 30000
+        const val WORKSPACE_TIMEOUT_MS: Int = 20000
         const val POLL_TIMEOUT_MS: Int = 5000
         const val IDLE_TIMEOUT_MS: Long = 45000L
         const val RECONNECT_DELAY_MS: Long = 2000L

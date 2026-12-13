@@ -3,11 +3,13 @@
 package dev.nonbiri.pockd.ui
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -29,6 +31,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import dev.nonbiri.pockd.LinuxApplication
+import dev.nonbiri.pockd.service.LinuxContainerService
 
 class MainActivity : ComponentActivity() {
     private val viewModel: LinuxViewModel by viewModels {
@@ -48,12 +51,19 @@ class MainActivity : ComponentActivity() {
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
         }
         requestNotificationPermission()
+        if (savedInstanceState == null) {
+            handleOpenSessionIntent(intent)
+        }
         val initialFullscreen = viewModel.state.value.fullscreen
+        val initialTheme = viewModel.state.value.terminalTheme
         setContent {
             val fullscreen by remember(viewModel) {
                 viewModel.state.map { it.fullscreen }.distinctUntilChanged()
             }.collectAsStateWithLifecycle(initialValue = initialFullscreen)
-            PockdTheme(fullscreen = fullscreen) {
+            val appTheme by remember(viewModel) {
+                viewModel.state.map { it.terminalTheme }.distinctUntilChanged()
+            }.collectAsStateWithLifecycle(initialValue = initialTheme)
+            PockdTheme(theme = appTheme, fullscreen = fullscreen) {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background,
@@ -75,7 +85,22 @@ class MainActivity : ComponentActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
-            applySystemBars(window, window.decorView, viewModel.state.value.fullscreen)
+            val current = viewModel.state.value
+            applySystemBars(window, window.decorView, current.fullscreen, current.terminalTheme.isLight)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleOpenSessionIntent(intent)
+    }
+
+    private fun handleOpenSessionIntent(intent: Intent?) {
+        val session = intent?.getStringExtra(LinuxContainerService.EXTRA_OPEN_SESSION)
+        if (!session.isNullOrEmpty()) {
+            intent.removeExtra(LinuxContainerService.EXTRA_OPEN_SESSION)
+            viewModel.requestOpenSession(session)
         }
     }
 
@@ -92,6 +117,13 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         viewModel.setForeground(false)
         super.onPause()
+    }
+
+    override fun onStop() {
+        window.decorView.windowToken?.let { token ->
+            getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(token, 0)
+        }
+        super.onStop()
     }
 
     private fun requestNotificationPermission() {

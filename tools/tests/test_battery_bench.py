@@ -429,7 +429,7 @@ class OptionTests(unittest.TestCase):
             sys.stdout, sys.stderr = saved_out, saved_err
         printed = buffer.getvalue()
         self.assertEqual(bench.EXIT_OK, code)
-        self.assertIn("battery-bench 0.3.0 plan", printed)
+        self.assertIn(f"battery-bench {bench.HARNESS_VERSION} plan", printed)
         self.assertIn("dumpsys power", printed)
         self.assertIn(bench.READ_ONLY_NOTE, printed)
         self.assertIn("KEYCODE_SLEEP", printed)

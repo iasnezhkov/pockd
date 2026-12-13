@@ -15,13 +15,14 @@ import dev.nonbiri.pockd.service.KitRules
 
 class KitProbeParseTest {
     private val sample = """
-        {"schema":1,"helper_version":4,"catalog_version":3,"distro":"debian","libc":"glibc",
+        {"schema":1,"helper_version":8,"catalog_version":4,"distro":"debian","libc":"glibc",
          "node_major":22,"npm_prefix":"/home/pockd/.local","free_bytes":4123456789,
          "free_inodes":120344,"sudo_usable":true,
          "kits":[{"id":"agy","installed":false},
                  {"id":"claude-code","installed":true,"version":"2.1.341","method":"vendor-release",
                   "path":"/home/pockd/.local/bin/claude","source":"symlink"},
                  {"id":"codex","installed":false},
+                 {"id":"opencode","installed":false},
                  {"id":"zai-glm","installed":true,"version":"0.2.1","method":"npm-home",
                   "path":"/home/pockd/.local/bin/chelper","source":"package.json"}]}
     """.trimIndent()
@@ -35,8 +36,8 @@ class KitProbeParseTest {
     fun theDocumentedSampleParses() {
         val probe = KitProbeParser.parse(JSONObject(sample)).getOrThrow()
         assertEquals(1, probe.schema)
-        assertEquals(4, probe.helperVersion)
-        assertEquals(3, probe.catalogVersion)
+        assertEquals(8, probe.helperVersion)
+        assertEquals(4, probe.catalogVersion)
         assertFalse(probe.helperOutdated)
         assertEquals("debian", probe.distro)
         assertEquals("glibc", probe.libc)
@@ -46,7 +47,7 @@ class KitProbeParseTest {
         assertEquals(120344L, probe.freeInodes)
         assertTrue(probe.sudoUsable)
         assertTrue(probe.measured)
-        assertEquals(setOf("agy", "claude-code", "codex", "zai-glm"), probe.kitIds)
+        assertEquals(setOf("agy", "claude-code", "codex", "opencode", "zai-glm"), probe.kitIds)
         val claude = probe.entry("claude-code")!!
         assertTrue(claude.installed)
         assertEquals("2.1.341", claude.version)

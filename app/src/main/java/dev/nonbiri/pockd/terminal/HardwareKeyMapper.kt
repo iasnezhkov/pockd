@@ -6,6 +6,7 @@ object AndroidKeyCodes {
     const val COMBINING_ACCENT: Int = -0x80000000
     const val UNKNOWN: Int = 0
     const val DIGIT_0: Int = 7
+    const val DIGIT_1: Int = 8
     const val DIGIT_2: Int = 9
     const val DIGIT_6: Int = 13
     const val DIGIT_9: Int = 16
@@ -15,6 +16,7 @@ object AndroidKeyCodes {
     const val DPAD_RIGHT: Int = 22
     const val DPAD_CENTER: Int = 23
     const val LETTER_A: Int = 29
+    const val LETTER_N: Int = 42
     const val LETTER_V: Int = 50
     const val LETTER_Z: Int = 54
     const val COMMA: Int = 55
@@ -65,6 +67,13 @@ data class KeyStroke(
     val shift: Boolean = false,
 )
 
+sealed class TabShortcut {
+    data class SelectIndex(val index: Int) : TabShortcut()
+    data object NewTab : TabShortcut()
+    data object PreviousTab : TabShortcut()
+    data object NextTab : TabShortcut()
+}
+
 object HardwareKeyMapper {
     const val ESC: Byte = 0x1B
     private const val ESC_STRING = "\u001b"
@@ -88,6 +97,24 @@ object HardwareKeyMapper {
     )
 
     private val TILDE_F_KEYS = intArrayOf(15, 17, 18, 19, 20, 21, 23, 24)
+
+    fun mapTabShortcut(stroke: KeyStroke): TabShortcut? {
+        if (stroke.alt && !stroke.ctrl && !stroke.shift) {
+            if (stroke.keyCode in AndroidKeyCodes.DIGIT_1..AndroidKeyCodes.DIGIT_9) {
+                return TabShortcut.SelectIndex(stroke.keyCode - AndroidKeyCodes.DIGIT_1)
+            }
+            return when (stroke.keyCode) {
+                AndroidKeyCodes.LETTER_N -> TabShortcut.NewTab
+                AndroidKeyCodes.LEFT_BRACKET -> TabShortcut.PreviousTab
+                AndroidKeyCodes.RIGHT_BRACKET -> TabShortcut.NextTab
+                else -> null
+            }
+        }
+        if (stroke.ctrl && !stroke.alt && stroke.keyCode == AndroidKeyCodes.TAB) {
+            return if (stroke.shift) TabShortcut.PreviousTab else TabShortcut.NextTab
+        }
+        return null
+    }
 
     fun map(stroke: KeyStroke, applicationCursorKeys: Boolean): ByteArray? {
         if (IGNORED.contains(stroke.keyCode)) {

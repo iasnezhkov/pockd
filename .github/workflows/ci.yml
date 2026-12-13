@@ -13,15 +13,58 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      all: ${{ steps.filter.outputs.all }}
+      daemon: ${{ steps.filter.outputs.daemon }}
+      rootfs: ${{ steps.filter.outputs.rootfs }}
+      tools: ${{ steps.filter.outputs.tools }}
+      app: ${{ steps.filter.outputs.app }}
+      web: ${{ steps.filter.outputs.web }}
+      shell: ${{ steps.filter.outputs.shell }}
+      python_syntax: ${{ steps.filter.outputs.python_syntax }}
+      rootfs_and_web: ${{ steps.filter.outputs.rootfs_and_web }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Classify affected domains
+        id: filter
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            python3 tools/affected.py \
+              --base "${{ github.event.pull_request.base.sha }}" \
+              --head "${{ github.event.pull_request.head.sha }}" \
+              --github-output
+          else
+            python3 tools/affected.py --force-all --github-output
+          fi
+
   daemon:
+    needs: changes
+    if: needs.changes.outputs.daemon == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Build and test C++ daemon (ASan/UBSan + arm64 NDK API 31)
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+          components: clippy, rustfmt
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "daemon -> target"
+      - name: Build and test Rust daemon (fmt + clippy + nextest + arm64 NDK API 31)
         env:
-          POCKD_NDK_ROOT: ${{ env.ANDROID_NDK_LATEST_HOME }}
+          POCKD_NEXTEST_PROFILE: ci
         run: |
           set -euo pipefail
           bash daemon/build-daemon.sh
@@ -29,6 +72,8 @@ jobs:
           readelf -lW daemon/build/pockd-arm64 | grep LOAD
 
   rootfs-and-web:
+    needs: changes
+    if: needs.changes.outputs.rootfs_and_web == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -40,25 +85,53 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
-      - name: Run Python, shell, WebUSB, and hygiene checks
+      - uses: dtolnay/rust-toolchain@stable
+        if: needs.changes.outputs.rootfs == 'true'
+      - uses: Swatinem/rust-cache@v2
+        if: needs.changes.outputs.rootfs == 'true'
+        with:
+          workspaces: "daemon -> target"
+      - name: Build fast host daemon for live bridge tests
+        if: needs.changes.outputs.rootfs == 'true'
         run: |
           set -euo pipefail
-          python3 -m unittest discover -s rootfs/tests -v
-          python3 -m unittest discover -s tools/tests -v
-          python3 -m py_compile rootfs/build-rootfs.py rootfs/bin/pockd-kit rootfs/bin/pockd_bridge.py rootfs/bin/pockd_handoff.py rootfs/bin/pockd_qr.py rootfs/bin/pockd_secrets.py rootfs/bin/pockd_aesgcm.py rootfs/bin/pockd-handoff rootfs/bin/open-url rootfs/bin/notify-android rootfs/bin/ask-android rootfs/bin/keep-awake daemon/tools/embed-kit-helper.py daemon/tools/embed-handoff-helper.py daemon/tools/embed-bridge-helpers.py tools/hygiene-check.py tools/sign-daemon.py tools/pockd-handoff.py tools/build-handoff-pyz.py tools/gen-handoff-vectors.py web-installer/serve.py
-          python3 tools/build-handoff-pyz.py --output /tmp/pockd-handoff.pyz
-          /tmp/pockd-handoff.pyz --help >/dev/null
-          /tmp/pockd-handoff.pyz install-skill --print | grep -q "name: pockd-handoff"
-          rm -f /tmp/pockd-handoff.pyz
-          bash -n check.sh install.sh install-handoff.sh daemon/build-daemon.sh rootfs/bin/xdg-open
-          cat install.sh | bash -s -- --help >/dev/null
-          bash install.sh --dry-run --from-release --distro debian >/dev/null
-          cat install-handoff.sh | bash -s -- --help >/dev/null
-          bash install-handoff.sh --dry-run >/dev/null
-          node --test web-installer/tests/*.test.mjs
-          python3 tools/hygiene-check.py
+          bash daemon/build-daemon.sh --fast --host-only
+      - name: Run parallel Python, shell, and WebUSB checks
+        run: |
+          set -euo pipefail
+          PY_DIRS=()
+          if [ "${{ needs.changes.outputs.rootfs }}" = "true" ]; then
+            PY_DIRS+=(rootfs/tests)
+          fi
+          if [ "${{ needs.changes.outputs.tools }}" = "true" ]; then
+            PY_DIRS+=(tools/tests)
+          fi
+          if [ "${#PY_DIRS[@]}" -gt 0 ]; then
+            python3 tools/run-pytests.py "${PY_DIRS[@]}"
+          fi
+          if [ "${{ needs.changes.outputs.python_syntax }}" = "true" ] || [ "${{ needs.changes.outputs.rootfs }}" = "true" ] || [ "${{ needs.changes.outputs.tools }}" = "true" ]; then
+            python3 tools/run-pytests.py --compile-check
+          fi
+          if [ "${{ needs.changes.outputs.rootfs }}" = "true" ]; then
+            python3 tools/build-handoff-pyz.py --output /tmp/pockd-handoff.pyz
+            /tmp/pockd-handoff.pyz --help >/dev/null
+            /tmp/pockd-handoff.pyz install-skill --print | grep -q "name: pockd-handoff"
+            rm -f /tmp/pockd-handoff.pyz
+          fi
+          if [ "${{ needs.changes.outputs.shell }}" = "true" ] || [ "${{ needs.changes.outputs.all }}" = "true" ]; then
+            bash -n check.sh install.sh install-handoff.sh daemon/build-daemon.sh rootfs/bin/xdg-open
+            cat install.sh | bash -s -- --help >/dev/null
+            bash install.sh --dry-run --from-release --distro debian >/dev/null
+            cat install-handoff.sh | bash -s -- --help >/dev/null
+            bash install-handoff.sh --dry-run >/dev/null
+          fi
+          if [ "${{ needs.changes.outputs.web }}" = "true" ]; then
+            node --test web-installer/tests/*.test.mjs
+          fi
 
   android-app:
+    needs: changes
+    if: needs.changes.outputs.app == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -69,12 +142,59 @@ jobs:
           distribution: temurin
           java-version: "17"
           cache: gradle
-      - name: Build host daemon for live E2E test
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "daemon -> target"
+      - name: Build fast host daemon for live E2E test
         run: |
           set -euo pipefail
-          CXX=g++ bash daemon/build-daemon.sh --host-only
+          bash daemon/build-daemon.sh --fast --host-only
       - name: Run Android unit tests, lint, and debug APK build
         run: |
           set -euo pipefail
           ./gradlew --console=plain --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
           test -f app/build/pockd-live-e2e.ok
+
+  hygiene:
+    needs: changes
+    if: needs.changes.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Run license, path, and secret leak checks
+        run: python3 tools/hygiene-check.py
+
+  ci-gate:
+    needs: [changes, daemon, rootfs-and-web, android-app, hygiene]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify all required CI jobs succeeded or were skipped
+        run: |
+          set -euo pipefail
+          for req in \
+            "changes:${{ needs.changes.result }}" \
+            "hygiene:${{ needs.hygiene.result }}"; do
+            res="${req#*:}"
+            if [ "$res" != "success" ]; then
+              echo "CI gate failed: required job $req" >&2
+              exit 1
+            fi
+          done
+          for opt in \
+            "daemon:${{ needs.daemon.result }}" \
+            "rootfs-and-web:${{ needs.rootfs-and-web.result }}" \
+            "android-app:${{ needs.android-app.result }}"; do
+            res="${opt#*:}"
+            if [ "$res" != "success" ] && [ "$res" != "skipped" ]; then
+              echo "CI gate failed: job $opt" >&2
+              exit 1
+            fi
+          done
+          echo "CI gate passed"

@@ -81,6 +81,7 @@ class LinuxContainerService : Service() {
     private var guard = GuardState()
     private var plan = WakeLockPlan()
     private var guardJob: Job? = null
+    private val tabDoneTracker = TabDoneAlertTracker()
 
     override fun onCreate() {
         super.onCreate()
@@ -121,6 +122,45 @@ class LinuxContainerService : Service() {
                     }
                 }
         }
+        scope.launch {
+            repository.tabRenames.collect { (oldName, newName) ->
+                tabDoneTracker.rename(oldName, newName)
+                runCatching { notifications.cancel(tabDoneNotificationTag(oldName), TAB_DONE_ID) }
+            }
+        }
+        scope.launch {
+            var tick = 0
+            while (isActive) {
+                delay(TAB_DONE_POLL_MS)
+                val initial = repository.state.value
+                val initialRunning = initial.paired && initial.reachable && initial.status.isRunning
+                if (!initialRunning) {
+                    tabDoneTracker.reset()
+                    continue
+                }
+                if (!repository.foreground.value && initial.notifyTabDone && tick % 2 == 0) {
+                    repository.refreshSessionActivity()
+                }
+                tick += 1
+                val current = repository.state.value
+                val running = current.paired && current.reachable && current.status.isRunning
+                if (!running) {
+                    tabDoneTracker.reset()
+                    continue
+                }
+                val fg = repository.foreground.value
+                val finished = tabDoneTracker.evaluate(
+                    signals = repository.tabActivity.value,
+                    tabs = current.tabs,
+                    foreground = fg,
+                    enabled = current.notifyTabDone,
+                    nowMs = MonotonicClock.nowMs(),
+                )
+                for (tabName in finished) {
+                    postTabDoneNotification(tabName)
+                }
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -155,6 +195,7 @@ class LinuxContainerService : Service() {
         unregisterNetworkDnsCallback()
         unregisterBatteryReceiver()
         stopGuardTick()
+        tabDoneTracker.reset()
         clearAskNotifications()
         cancelEventStream()
         applyWakeLock(false)
@@ -192,6 +233,7 @@ class LinuxContainerService : Service() {
         clearAskNotifications()
         cancelEventStream()
         stopGuardTick()
+        tabDoneTracker.reset()
         guard = GuardState(armedAtElapsedMs = guard.armedAtElapsedMs)
         plan = WakeLockPlan()
         repository.publishKeepAwakeGuard(GuardTrip.NONE, -1, -1)
@@ -905,12 +947,39 @@ class LinuxContainerService : Service() {
         manager.createNotificationChannel(alerts)
     }
 
+    private fun tabDoneNotificationTag(session: String): String = "tab-done:$session"
+
+    private fun postTabDoneNotification(session: String) {
+        val builder = NotificationCompat.Builder(this, CHANNEL_ALERTS)
+            .setSmallIcon(R.drawable.ic_terminal)
+            .setContentTitle(getString(R.string.notification_tab_done_title, session))
+            .setContentText(getString(R.string.notification_tab_done_body))
+            .setContentIntent(activityPendingIntentForSession(session))
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+        notifications.notifySafely(tabDoneNotificationTag(session), TAB_DONE_ID, builder.build())
+    }
+
     private fun activityPendingIntent(): PendingIntent {
         val intent = Intent(this, MainActivity::class.java)
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         return PendingIntent.getActivity(
             this,
             REQUEST_OPEN,
+            intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+    }
+
+    private fun activityPendingIntentForSession(session: String): PendingIntent {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            putExtra(EXTRA_OPEN_SESSION, session)
+        }
+        return PendingIntent.getActivity(
+            this,
+            REQUEST_OPEN_SESSION_BASE + (session.hashCode() and 0xFFFF),
             intent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
@@ -990,6 +1059,23 @@ class LinuxContainerService : Service() {
         runCatching { notify(identifier, notification) }
     }
 
+    private fun NotificationManagerCompat.notifySafely(
+        tag: String,
+        identifier: Int,
+        notification: Notification,
+    ) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this@LinuxContainerService,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                return
+            }
+        }
+        runCatching { notify(tag, identifier, notification) }
+    }
+
     companion object {
         const val CHANNEL_STATUS: String = "linux_status"
         const val CHANNEL_ALERTS: String = "agent_alerts"
@@ -1001,6 +1087,7 @@ class LinuxContainerService : Service() {
         const val EXTRA_ASK_ID: String = "dev.nonbiri.pockd.extra.ASK_ID"
         const val EXTRA_ASK_REPLY: String = "dev.nonbiri.pockd.extra.ASK_REPLY"
         const val EXTRA_NOTIFICATION_ID: String = "dev.nonbiri.pockd.extra.NOTIFICATION_ID"
+        const val EXTRA_OPEN_SESSION: String = "dev.nonbiri.pockd.extra.OPEN_SESSION"
         const val KEY_TEXT_REPLY: String = "pockd_ask_reply"
         const val WAKE_LOCK_TAG: String = "Linux:AgentWakeLock"
 
@@ -1008,12 +1095,15 @@ class LinuxContainerService : Service() {
         private const val ALERT_ID_BASE = 1000
         private const val ALERT_ID_SPAN = 200
         private const val TAG_ID_BASE = 200000
+        private const val TAB_DONE_ID = 300000
         private const val REQUEST_OPEN = 10
         private const val REQUEST_KEEP_AWAKE = 11
         private const val REQUEST_STOP = 12
         private const val REQUEST_CHROME_BASE = 500000
         private const val REQUEST_ASK_BASE = 700000
         private const val REQUEST_ASK_SPAN = 100000
+        private const val REQUEST_OPEN_SESSION_BASE = 850000
+        private const val TAB_DONE_POLL_MS = 2_000L
         private const val ASK_REPLY_ACK_TIMEOUT_MS = 1500L
         private const val GUARD_ALERT_ID = 2
 

@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: 2026 pockd Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+[profile.default]
+fail-fast = false
+status-level = "pass"
+final-status-level = "slow"
+slow-timeout = { period = "15s", terminate-after = 4 }
+
+[profile.ci]
+fail-fast = false
+failure-output = "immediate-final"
+status-level = "pass"
+final-status-level = "slow"
+slow-timeout = { period = "30s", terminate-after = 4 }
+retries = 0

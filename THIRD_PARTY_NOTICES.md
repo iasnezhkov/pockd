@@ -31,6 +31,11 @@ The repository bundles or incorporates the following third-party components:
 - **License:** Apache License 2.0
 - **Note:** Pure Java, reflection-free, with no Google Play Services or ML Kit dependency. It is used for the offline QR handoff scanner and display sheet (see [docs/HANDOFF.md](docs/HANDOFF.md)); the Python side has its own dependency-free encoder in `rootfs/bin/pockd_qr.py`.
 
+## Rust Daemon Crates
+
+- **Source:** Resolved at build time via `daemon/Cargo.toml` and `daemon/Cargo.lock` from crates.io (`ed25519-dalek`, `sha2`, `hmac`, `subtle`, `getrandom`, `libc`, and their transitive crates)
+- **Licenses:** Dual-licensed under Apache License 2.0 / MIT (and BSD-3-Clause for `ed25519-dalek`, `curve25519-dalek`, and `subtle`)
+
 ## Container Base Images (Built at Release Time)
 
 Prebuilt rootfs images distributed in GitHub Releases and on `dl.nonbiri.dev` are assembled from upstream Debian (`debian:trixie-slim`) or Alpine Linux (`alpine:3.22`) packages. Each package retains its upstream license; the complete installed package manifest is recorded inside the image at `/etc/pockd-packages.txt`.

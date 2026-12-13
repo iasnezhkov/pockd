@@ -9,6 +9,7 @@ import org.junit.Test
 import dev.nonbiri.pockd.terminal.AndroidKeyCodes
 import dev.nonbiri.pockd.terminal.HardwareKeyMapper
 import dev.nonbiri.pockd.terminal.KeyStroke
+import dev.nonbiri.pockd.terminal.TabShortcut
 
 class HardwareKeyMapperTest {
     private fun map(
@@ -209,6 +210,41 @@ class HardwareKeyMapperTest {
                 KeyStroke(AndroidKeyCodes.DPAD_UP, ctrl = true, alt = true, shift = true),
             ),
         )
+    }
+
+    @Test
+    fun hardwareTabShortcutsMapCleanlyAndDoNotHijackPlainKeys() {
+        assertEquals(
+            TabShortcut.SelectIndex(0),
+            HardwareKeyMapper.mapTabShortcut(KeyStroke(AndroidKeyCodes.DIGIT_1, alt = true)),
+        )
+        assertEquals(
+            TabShortcut.SelectIndex(8),
+            HardwareKeyMapper.mapTabShortcut(KeyStroke(AndroidKeyCodes.DIGIT_9, alt = true)),
+        )
+        assertEquals(
+            TabShortcut.NewTab,
+            HardwareKeyMapper.mapTabShortcut(KeyStroke(AndroidKeyCodes.LETTER_N, alt = true)),
+        )
+        assertEquals(
+            TabShortcut.PreviousTab,
+            HardwareKeyMapper.mapTabShortcut(KeyStroke(AndroidKeyCodes.LEFT_BRACKET, alt = true)),
+        )
+        assertEquals(
+            TabShortcut.NextTab,
+            HardwareKeyMapper.mapTabShortcut(KeyStroke(AndroidKeyCodes.RIGHT_BRACKET, alt = true)),
+        )
+        assertEquals(
+            TabShortcut.NextTab,
+            HardwareKeyMapper.mapTabShortcut(KeyStroke(AndroidKeyCodes.TAB, ctrl = true)),
+        )
+        assertEquals(
+            TabShortcut.PreviousTab,
+            HardwareKeyMapper.mapTabShortcut(KeyStroke(AndroidKeyCodes.TAB, ctrl = true, shift = true)),
+        )
+        assertNull(HardwareKeyMapper.mapTabShortcut(KeyStroke(AndroidKeyCodes.DIGIT_1)))
+        assertNull(HardwareKeyMapper.mapTabShortcut(KeyStroke(AndroidKeyCodes.LETTER_N, ctrl = true)))
+        assertNull(HardwareKeyMapper.mapTabShortcut(KeyStroke(AndroidKeyCodes.DIGIT_1, ctrl = true, alt = true)))
     }
 
     private companion object {

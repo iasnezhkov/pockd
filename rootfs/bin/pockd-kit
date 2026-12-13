@@ -17,8 +17,8 @@ import sys
 import tarfile
 import time
 
-HELPER_VERSION = 7
-CATALOG_VERSION = 3
+HELPER_VERSION = 8
+CATALOG_VERSION = 4
 PROBE_SCHEMA = 1
 
 EXIT_OK = 0
@@ -40,7 +40,7 @@ METHOD_VENDOR_RELEASE = "vendor-release"
 METHOD_NATIVE_TARBALL = "native-tarball"
 METHOD_DISTRO_PACKAGES = "distro-packages"
 
-VENDOR_KINDS = ("claude", "codex", "agy")
+VENDOR_KINDS = ("claude", "codex", "agy", "opencode")
 
 CLAUDE_RELEASES_BASE = "https://downloads.claude.ai/claude-code-releases"
 CODEX_RELEASE_API = "https://api.github.com/repos/openai/codex/releases/latest"
@@ -50,6 +50,11 @@ CODEX_BINARY_MEMBER = "codex-aarch64-unknown-linux-musl"
 AGY_MANIFEST_BASE = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests"
 AGY_DOWNLOAD_PREFIX = "https://storage.googleapis.com/antigravity-public/antigravity-cli/"
 AGY_BINARY_MEMBER = "antigravity"
+OPENCODE_RELEASE_API = "https://api.github.com/repos/anomalyco/opencode/releases/latest"
+OPENCODE_DOWNLOAD_PREFIX = "https://github.com/anomalyco/opencode/releases/download/"
+OPENCODE_ASSET_GLIBC = "opencode-linux-arm64.tar.gz"
+OPENCODE_ASSET_MUSL = "opencode-linux-arm64-musl.tar.gz"
+OPENCODE_BINARY_MEMBER = "opencode"
 
 GLOBAL_MIN_FREE_BYTES = 512 * 1024 * 1024
 GLOBAL_MIN_FREE_INODES = 20000
@@ -139,6 +144,20 @@ KITS = [
         "distros": ["debian", "alpine"],
         "requires_sudo": False,
         "min_free_bytes": 384 * 1024 * 1024,
+        "min_free_inodes": 5000,
+        "min_node_major": 0,
+        "allow_scripts": False,
+    },
+    {
+        "id": "opencode",
+        "title": "OpenCode CLI",
+        "method": METHOD_VENDOR_RELEASE,
+        "vendor": "opencode",
+        "binary": "opencode",
+        "version": "latest",
+        "distros": ["debian", "alpine"],
+        "requires_sudo": False,
+        "min_free_bytes": 700 * 1024 * 1024,
         "min_free_inodes": 5000,
         "min_node_major": 0,
         "allow_scripts": False,
@@ -1671,6 +1690,52 @@ def parse_agy_manifest(document):
     return {"version": version, "url": url, "sha512": sha512}
 
 
+def parse_opencode_release(document, libc="glibc"):
+    if not isinstance(document, dict):
+        return None
+    tag = document.get("tag_name")
+    if not isinstance(tag, str) or not tag:
+        return None
+    version = tag[1:] if tag.startswith("v") else tag
+    if not SEMVER_PATTERN.match(version):
+        return None
+    assets = document.get("assets")
+    if not isinstance(assets, list):
+        return None
+    asset_name = OPENCODE_ASSET_MUSL if libc == "musl" else OPENCODE_ASSET_GLIBC
+    asset = None
+    for item in assets:
+        if isinstance(item, dict) and item.get("name") == asset_name:
+            asset = item
+            break
+    if asset is None:
+        return None
+    url = validate_https_url(asset.get("browser_download_url"), OPENCODE_DOWNLOAD_PREFIX)
+    if url is None:
+        return None
+    digest_raw = asset.get("digest")
+    if not isinstance(digest_raw, str):
+        return None
+    match = CODEX_DIGEST_PATTERN.match(digest_raw)
+    if match is None:
+        return None
+    size = asset.get("size")
+    if size is not None:
+        if (
+            isinstance(size, bool)
+            or not isinstance(size, int)
+            or not 0 < size <= MAX_VENDOR_TARBALL_BYTES
+        ):
+            return None
+    return {
+        "version": version,
+        "url": url,
+        "sha256": match.group(1),
+        "size": size,
+        "asset": asset_name,
+    }
+
+
 def find_extracted_file(unpacked, filename):
     for directory, _folders, files in os.walk(unpacked):
         if filename in files:
@@ -1831,6 +1896,48 @@ def plan_for(entry, distro, libc, node_major=-1):
                     "-m",
                     "0755",
                     os.path.join(unpacked, CODEX_BINARY_MEMBER),
+                    os.path.join(local_prefix(), "bin", entry["binary"]),
+                ],
+                "sudo": False,
+                "env": {},
+            })
+        elif vendor == "opencode":
+            asset_name = OPENCODE_ASSET_MUSL if libc == "musl" else OPENCODE_ASSET_GLIBC
+            archive = os.path.join(attempt, asset_name)
+            unpacked = os.path.join(attempt, "unpacked")
+            steps.append({
+                "argv": curl_argv(
+                    OPENCODE_RELEASE_API,
+                    os.path.join(attempt, "release.json"),
+                    headers=["Accept: application/vnd.github+json"],
+                ),
+                "sudo": False,
+                "env": {},
+            })
+            steps.append({
+                "argv": curl_argv(
+                    OPENCODE_DOWNLOAD_PREFIX + "<tag>/" + asset_name,
+                    archive,
+                ),
+                "sudo": False,
+                "env": {},
+            })
+            steps.append({
+                "argv": ["sha256sum", "--check", "release-digest:" + asset_name],
+                "sudo": False,
+                "env": {},
+            })
+            steps.append({
+                "argv": ["tar", "-xzf", archive, "--no-same-owner", "-C", unpacked],
+                "sudo": False,
+                "env": {},
+            })
+            steps.append({
+                "argv": [
+                    "install",
+                    "-m",
+                    "0755",
+                    os.path.join(unpacked, OPENCODE_BINARY_MEMBER),
                     os.path.join(local_prefix(), "bin", entry["binary"]),
                 ],
                 "sudo": False,
@@ -2331,6 +2438,85 @@ def install_vendor_agy(entry, libc):
         shutil.rmtree(attempt, ignore_errors=True)
 
 
+def install_vendor_opencode(entry, libc):
+    progress = active_progress()
+    root = staging_root(entry["id"])
+    try:
+        os.makedirs(root, exist_ok=True)
+    except OSError as error:
+        report("cannot create the staging directory: %s" % error)
+        return None
+    attempt = fresh_directory(os.path.join(root, str(int(time.time()))))
+    try:
+        if progress is not None:
+            progress.begin_step(1, "manifest", "Fetching release metadata")
+        release_raw = download_text(
+            OPENCODE_RELEASE_API,
+            os.path.join(attempt, "release.json"),
+            headers=["Accept: application/vnd.github+json"],
+        )
+        if release_raw is None:
+            return None
+        try:
+            release_doc = json.loads(release_raw)
+        except ValueError:
+            report("OpenCode CLI release response is not valid json")
+            return None
+        meta = parse_opencode_release(release_doc, libc)
+        if meta is None:
+            report("OpenCode CLI release metadata missing verified arm64 asset or sha256 digest")
+            return None
+        if progress is not None:
+            size_hint = (" (%s)" % format_size(meta["size"])) if meta.get("size") else ""
+            progress.finish_step("v%s%s" % (meta["version"], size_hint))
+            progress.begin_step(
+                2,
+                "download",
+                "Downloading %s" % entry["title"],
+                detail="v%s" % meta["version"],
+                expected_bytes=meta.get("size") or 0,
+                download=True,
+            )
+        archive = os.path.join(attempt, meta["asset"])
+        if not download_verified(
+            meta["url"],
+            meta["sha256"],
+            archive,
+            algorithm="sha256",
+            max_bytes=MAX_VENDOR_TARBALL_BYTES,
+            expected_size=meta["size"],
+            verify_step_num=3,
+        ):
+            return None
+        if progress is not None:
+            progress.begin_step(4, "install", "Extracting and installing binary")
+        unpacked = fresh_directory(os.path.join(attempt, "unpacked"))
+        if not extract_tarball(archive, unpacked):
+            return None
+        try:
+            os.unlink(archive)
+        except OSError:
+            pass
+        located = find_extracted_file(unpacked, OPENCODE_BINARY_MEMBER)
+        if located is None:
+            report("the archive does not contain %s" % OPENCODE_BINARY_MEMBER)
+            return None
+        target_dir = os.path.join(local_prefix(), "bin")
+        try:
+            os.makedirs(target_dir, exist_ok=True)
+        except OSError as error:
+            report("cannot create %s: %s" % (target_dir, error))
+            return None
+        target_bin = os.path.join(target_dir, entry["binary"])
+        if not run_step(["install", "-m", "0755", located, target_bin], {}):
+            return None
+        if progress is not None:
+            progress.finish_step("v%s" % meta["version"])
+        return meta["version"], meta["url"], meta["sha256"], "sha256"
+    finally:
+        shutil.rmtree(attempt, ignore_errors=True)
+
+
 def install_vendor_release(entry, libc):
     vendor = entry.get("vendor")
     if vendor == "claude":
@@ -2339,6 +2525,8 @@ def install_vendor_release(entry, libc):
         return install_vendor_codex(entry)
     if vendor == "agy":
         return install_vendor_agy(entry, libc)
+    if vendor == "opencode":
+        return install_vendor_opencode(entry, libc)
     report("unknown vendor release %s" % vendor)
     return None
 

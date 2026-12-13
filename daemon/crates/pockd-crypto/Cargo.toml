@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: 2026 pockd Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "pockd-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+hmac.workspace = true
+libc.workspace = true
+pockd-protocol = { path = "../pockd-protocol" }
+sha2.workspace = true
+subtle.workspace = true

@@ -171,10 +171,10 @@ class KitCatalogTest {
     }
 
     @Test
-    fun allFourNonSudoKitsStayInstallableInLockdownOnBothDistros() {
+    fun allFiveNonSudoKitsStayInstallableInLockdownOnBothDistros() {
         val debianLockdown = probe(distro = "debian", sudoUsable = false)
         val alpineLockdown = probe(distro = "alpine", sudoUsable = false)
-        for (id in listOf("claude-code", "codex", "agy", "zai-glm")) {
+        for (id in listOf("claude-code", "codex", "agy", "opencode", "zai-glm")) {
             assertEquals(id, KitEligibility.Ok, KitRules.eligibility(kit(id), status("debian"), debianLockdown))
             assertEquals(id, KitEligibility.Ok, KitRules.eligibility(kit(id), status("alpine"), alpineLockdown))
         }
@@ -337,19 +337,22 @@ class KitCatalogTest {
     }
 
     @Test
-    fun catalogEntriesMatchCuratedV3Spec() {
+    fun catalogEntriesMatchCuratedV4Spec() {
         assertEquals(
-            listOf("claude-code", "codex", "agy", "zai-glm", "core-dev-stack"),
+            listOf("claude-code", "codex", "agy", "opencode", "zai-glm", "core-dev-stack"),
             KitCatalog.ALL.map { it.id },
         )
         assertEquals(KitMethod.VENDOR_RELEASE, KitCatalog.byId("claude-code")?.method)
         assertEquals(KitMethod.VENDOR_RELEASE, KitCatalog.byId("codex")?.method)
         assertEquals(KitMethod.VENDOR_RELEASE, KitCatalog.byId("agy")?.method)
+        assertEquals(KitMethod.VENDOR_RELEASE, KitCatalog.byId("opencode")?.method)
+        assertEquals("pockd-kit install opencode --confirmed\n", KitCatalog.installCommand("opencode"))
+        assertNull(KitCatalog.kitIdForHandoffAgent("opencode"))
         assertEquals(KitMethod.NPM_HOME, KitCatalog.byId("zai-glm")?.method)
         assertEquals("0.2.1", KitCatalog.byId("zai-glm")?.pinnedVersion)
         assertEquals(18, KitCatalog.byId("zai-glm")?.minNodeMajor)
         assertEquals(0, KitCatalog.byId("claude-code")?.minNodeMajor)
-        assertEquals(3, KitCatalog.CATALOG_VERSION)
+        assertEquals(4, KitCatalog.CATALOG_VERSION)
         assertEquals(1, KitCatalog.PROBE_SCHEMA)
     }
 

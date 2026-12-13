@@ -3,12 +3,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import ast
+import fcntl
 import importlib.machinery
 import importlib.util
 import inspect
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -32,9 +34,7 @@ NOTIFY_ANDROID = os.path.join(BIN_DIR, "notify-android")
 ASK_ANDROID = os.path.join(BIN_DIR, "ask-android")
 KEEP_AWAKE = os.path.join(BIN_DIR, "keep-awake")
 POCKD_KIT = os.path.join(BIN_DIR, "pockd-kit")
-EMBED_KIT_HELPER = os.path.join(DAEMON_DIR, "tools", "embed-kit-helper.py")
-EMBED_HANDOFF_HELPER = os.path.join(DAEMON_DIR, "tools", "embed-handoff-helper.py")
-EMBED_BRIDGE_HELPERS = os.path.join(DAEMON_DIR, "tools", "embed-bridge-helpers.py")
+RUNTIME_BUILD_RS = os.path.join(DAEMON_DIR, "crates", "pockd-runtime", "build.rs")
 BUILD_ROOTFS = os.path.join(ROOTFS_DIR, "build-rootfs.py")
 INSTALL_SCRIPT = os.path.join(CONTAINER_DIR, "install.sh")
 INSTALL_HANDOFF_SCRIPT = os.path.join(CONTAINER_DIR, "install-handoff.sh")
@@ -67,7 +67,7 @@ def read_text(path):
 
 
 KIT_ID_PATTERN = r"^[a-z][a-z0-9-]{1,18}$"
-KIT_CATALOG_IDS = ["agy", "claude-code", "codex", "core-dev-stack", "zai-glm"]
+KIT_CATALOG_IDS = ["agy", "claude-code", "codex", "core-dev-stack", "opencode", "zai-glm"]
 
 FRAME_DATA = 0x01
 FRAME_RESIZE = 0x02
@@ -308,14 +308,24 @@ class DaemonFixture:
 def ensure_host_binary():
     if os.access(HOST_BINARY, os.X_OK):
         return
-    completed = subprocess.run(
-        ["bash", BUILD_SCRIPT, "--host-only"], capture_output=True, text=True, check=False
-    )
-    if completed.returncode != 0 or not os.access(HOST_BINARY, os.X_OK):
-        raise RuntimeError(
-            "cannot build %s\nstdout:\n%s\nstderr:\n%s"
-            % (HOST_BINARY, completed.stdout, completed.stderr)
+    build_dir = os.path.dirname(HOST_BINARY)
+    os.makedirs(build_dir, exist_ok=True)
+    lock_path = os.path.join(build_dir, ".pockd-host-build.lock")
+    with open(lock_path, "w", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        if os.access(HOST_BINARY, os.X_OK):
+            return
+        completed = subprocess.run(
+            ["bash", BUILD_SCRIPT, "--fast", "--host-only"],
+            capture_output=True,
+            text=True,
+            check=False,
         )
+        if completed.returncode != 0 or not os.access(HOST_BINARY, os.X_OK):
+            raise RuntimeError(
+                "cannot build %s\nstdout:\n%s\nstderr:\n%s"
+                % (HOST_BINARY, completed.stdout, completed.stderr)
+            )
 
 
 def setUpModule():
@@ -1657,8 +1667,8 @@ class KitCatalogTests(unittest.TestCase):
 
     def test_catalog_matches_the_app_golden_list(self):
         self.assertEqual(sorted(entry["id"] for entry in self.kit.KITS), KIT_CATALOG_IDS)
-        self.assertEqual(self.kit.HELPER_VERSION, 7)
-        self.assertEqual(self.kit.CATALOG_VERSION, 3)
+        self.assertEqual(self.kit.HELPER_VERSION, 8)
+        self.assertEqual(self.kit.CATALOG_VERSION, 4)
         self.assertEqual(self.kit.PROBE_SCHEMA, 1)
         self.assertIsNone(self.kit.catalog_entry("gemini-cli"))
 
@@ -1698,47 +1708,48 @@ class KitCatalogTests(unittest.TestCase):
                 if isinstance(value, ast.Name) and value.id == "os":
                     self.fail("pockd-kit must never call os.%s" % node.attr)
 
-    def test_embedded_header_is_current(self):
-        result = subprocess.run(
-            [sys.executable, EMBED_KIT_HELPER, "--check"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
+    def test_embedded_helpers_are_wired_in_build_rs(self):
+        with open(RUNTIME_BUILD_RS, "r", encoding="utf-8") as handle:
+            src = handle.read()
+        self.assertIn("pockd-kit", src)
+        self.assertIn("build-handoff-pyz.py", src)
+        handoff_block = re.search(
+            r"const HANDOFF_SOURCES:\s*&\[&str\]\s*=\s*&\[(.*?)\];",
+            src,
+            re.DOTALL,
         )
-        self.assertEqual(result.returncode, EXIT_OK, result.stderr)
-        handoff_result = subprocess.run(
-            [sys.executable, EMBED_HANDOFF_HELPER, "--check"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
-        )
-        self.assertEqual(handoff_result.returncode, EXIT_OK, handoff_result.stderr)
-        bridge_result = subprocess.run(
-            [sys.executable, EMBED_BRIDGE_HELPERS, "--check"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
-        )
-        self.assertEqual(bridge_result.returncode, EXIT_OK, bridge_result.stderr)
+        self.assertIsNotNone(handoff_block, "HANDOFF_SOURCES missing from pockd-runtime/build.rs")
+        handoff_entries = re.findall(r'"([^"]+)"', handoff_block.group(1))
+        self.assertGreaterEqual(len(handoff_entries), 7)
+        for rel in handoff_entries:
+            self.assertTrue(
+                os.path.isfile(os.path.join(CONTAINER_DIR, rel)),
+                "missing handoff source listed in build.rs: %s" % rel,
+            )
 
     def test_embedded_bridge_helper_modes_match_rootfs_build(self):
-        spec = importlib.util.spec_from_file_location(
-            "pockd_embed_bridge_helpers", EMBED_BRIDGE_HELPERS
+        with open(RUNTIME_BUILD_RS, "r", encoding="utf-8") as handle:
+            src = handle.read()
+        bridge_block = re.search(
+            r"const BRIDGE_HELPERS:\s*&\[\(&str,\s*u32\)\]\s*=\s*&\[(.*?)\];",
+            src,
+            re.DOTALL,
         )
-        embed_mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(embed_mod)
+        self.assertIsNotNone(bridge_block, "BRIDGE_HELPERS missing from pockd-runtime/build.rs")
+        entries = re.findall(r'\("([^"]+)",\s*0o([0-7]{3,4})\)', bridge_block.group(1))
         rootfs_mod = build_rootfs_module()
         installed = {
             target: mode for _, target, mode in rootfs_mod.INSTALLED_FILES
         }
-        self.assertEqual(len(embed_mod.BRIDGE_HELPERS), 6)
-        for name, mode in embed_mod.BRIDGE_HELPERS:
+        self.assertEqual(len(entries), 6)
+        for name, octal_mode in entries:
+            self.assertTrue(
+                os.path.isfile(os.path.join(BIN_DIR, name)),
+                "missing bridge helper in rootfs/bin: %s" % name,
+            )
             target = "/usr/local/bin/" + name
             self.assertIn(target, installed)
-            self.assertEqual(installed[target], "0%o" % mode)
+            self.assertEqual(installed[target], "0%o" % int(octal_mode, 8))
 
     def test_curl_argv_uses_stall_timeout_for_large_downloads_and_short_for_metadata(self):
         binary_cmd = self.kit.curl_argv("https://example.invalid/bin", "/tmp/bin")
@@ -1923,7 +1934,7 @@ class KitProbeTests(unittest.TestCase):
         self.assertTrue(
             self.kit.system_owned_candidates(self.kit.catalog_entry("core-dev-stack")),
         )
-        for kit_id in ("claude-code", "codex", "agy", "zai-glm"):
+        for kit_id in ("claude-code", "codex", "agy", "opencode", "zai-glm"):
             self.assertFalse(self.kit.system_owned_candidates(self.kit.catalog_entry(kit_id)))
 
     def test_core_dev_stack_is_reported_installed_from_a_root_owned_usr_bin(self):
@@ -2039,7 +2050,7 @@ class KitInstallTests(unittest.TestCase):
         refusal = self.kit.preflight(zai, "debian", "glibc", self.probe_stub(node_major=16))
         self.assertIn("Node.js 18", refusal)
         self.assertIsNone(self.kit.preflight(zai, "debian", "glibc", self.probe_stub(node_major=18)))
-        for native_id in ("claude-code", "codex", "agy"):
+        for native_id in ("claude-code", "codex", "agy", "opencode"):
             entry = self.kit.catalog_entry(native_id)
             self.assertIsNone(self.kit.preflight(entry, "debian", "glibc", self.probe_stub(node_major=0)))
             self.assertIsNone(
@@ -2069,7 +2080,7 @@ class KitInstallTests(unittest.TestCase):
         self.assertEqual(steps[0]["env"]["npm_config_prefix"], os.path.join(self.home, ".local"))
 
     def test_vendor_release_plans_have_no_sudo_on_glibc_or_musl(self):
-        for kit_id in ("claude-code", "codex", "agy"):
+        for kit_id in ("claude-code", "codex", "agy", "opencode"):
             entry = self.kit.catalog_entry(kit_id)
             for distro, libc in (("debian", "glibc"), ("alpine", "musl")):
                 steps = self.kit.plan_for(entry, distro, libc)
@@ -2082,7 +2093,7 @@ class KitInstallTests(unittest.TestCase):
         self.assertIn("build-essential", debian[1]["argv"])
         alpine = self.kit.plan_for(self.kit.catalog_entry("core-dev-stack"), "alpine", "musl")
         self.assertIn("build-base", alpine[0]["argv"])
-        for kit_id in ("claude-code", "codex", "agy", "zai-glm"):
+        for kit_id in ("claude-code", "codex", "agy", "opencode", "zai-glm"):
             steps = self.kit.plan_for(self.kit.catalog_entry(kit_id), "debian", "glibc")
             self.assertFalse(any(step["sudo"] for step in steps))
             steps_musl = self.kit.plan_for(self.kit.catalog_entry(kit_id), "alpine", "musl")
@@ -2430,6 +2441,50 @@ class KitInstallTests(unittest.TestCase):
         }
         self.assertIsNone(self.kit.parse_codex_release(bad_codex_no_digest))
 
+        good_opencode = {
+            "tag_name": "v2.5.1",
+            "assets": [
+                {
+                    "name": self.kit.OPENCODE_ASSET_GLIBC,
+                    "browser_download_url": self.kit.OPENCODE_DOWNLOAD_PREFIX + "v2.5.1/" + self.kit.OPENCODE_ASSET_GLIBC,
+                    "digest": "sha256:" + good_sha256,
+                    "size": 4096,
+                },
+                {
+                    "name": self.kit.OPENCODE_ASSET_MUSL,
+                    "browser_download_url": self.kit.OPENCODE_DOWNLOAD_PREFIX + "v2.5.1/" + self.kit.OPENCODE_ASSET_MUSL,
+                    "digest": "sha256:" + good_sha256,
+                    "size": 4096,
+                },
+            ],
+        }
+        parsed_oc_glibc = self.kit.parse_opencode_release(good_opencode, "glibc")
+        self.assertEqual(parsed_oc_glibc["version"], "2.5.1")
+        self.assertEqual(parsed_oc_glibc["asset"], self.kit.OPENCODE_ASSET_GLIBC)
+        parsed_oc_musl = self.kit.parse_opencode_release(good_opencode, "musl")
+        self.assertEqual(parsed_oc_musl["asset"], self.kit.OPENCODE_ASSET_MUSL)
+        bad_oc_host = {
+            "tag_name": "v2.5.1",
+            "assets": [
+                {
+                    "name": self.kit.OPENCODE_ASSET_GLIBC,
+                    "browser_download_url": "https://evil.invalid/" + self.kit.OPENCODE_ASSET_GLIBC,
+                    "digest": "sha256:" + good_sha256,
+                }
+            ],
+        }
+        self.assertIsNone(self.kit.parse_opencode_release(bad_oc_host, "glibc"))
+        bad_oc_no_digest = {
+            "tag_name": "v2.5.1",
+            "assets": [
+                {
+                    "name": self.kit.OPENCODE_ASSET_GLIBC,
+                    "browser_download_url": self.kit.OPENCODE_DOWNLOAD_PREFIX + "v2.5.1/" + self.kit.OPENCODE_ASSET_GLIBC,
+                }
+            ],
+        }
+        self.assertIsNone(self.kit.parse_opencode_release(bad_oc_no_digest, "glibc"))
+
         good_sha512 = "f" * 128
         good_agy = {
             "version": "1.2.3",
@@ -2556,6 +2611,59 @@ class KitInstallTests(unittest.TestCase):
         self.assertIn("Accept: application/vnd.github+json", seen_headers)
         self.assertTrue(os.access(os.path.join(self.home, ".local", "bin", "codex"), os.X_OK))
         self.assertEqual(os.listdir(self.kit.staging_root("codex")), [])
+
+    def test_install_vendor_opencode_verifies_sha256_extracts_and_cleans_staging(self):
+        source = os.path.join(self.home, "opencode-src")
+        os.makedirs(source, exist_ok=True)
+        member_path = os.path.join(source, self.kit.OPENCODE_BINARY_MEMBER)
+        with open(member_path, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        archive = os.path.join(self.home, self.kit.OPENCODE_ASSET_GLIBC)
+        with tarfile.open(archive, "w:gz") as bundle:
+            bundle.add(member_path, arcname=self.kit.OPENCODE_BINARY_MEMBER)
+        digest = self.kit.sha256_file(archive)
+        release = {
+            "tag_name": "v2.5.1",
+            "assets": [
+                {
+                    "name": self.kit.OPENCODE_ASSET_GLIBC,
+                    "browser_download_url": self.kit.OPENCODE_DOWNLOAD_PREFIX + "v2.5.1/" + self.kit.OPENCODE_ASSET_GLIBC,
+                    "digest": "sha256:" + digest,
+                    "size": os.path.getsize(archive),
+                }
+            ],
+        }
+
+        def fake_run_step(argv, _env, interactive=False):
+            if argv[0] == "curl":
+                dst = argv[-2]
+                url = argv[-1]
+                if url == self.kit.OPENCODE_RELEASE_API:
+                    with open(dst, "w", encoding="utf-8") as fh:
+                        json.dump(release, fh)
+                    return True
+                if url.endswith(self.kit.OPENCODE_ASSET_GLIBC):
+                    shutil.copyfile(archive, dst)
+                    return True
+                return False
+            if argv[0] == "install":
+                os.makedirs(os.path.dirname(argv[-1]), exist_ok=True)
+                shutil.copyfile(argv[-2], argv[-1])
+                os.chmod(argv[-1], 0o755)
+                return True
+            return False
+
+        self.kit.run_step = fake_run_step
+        self.kit.emit = lambda _line: None
+        entry = self.kit.catalog_entry("opencode")
+        outcome = self.kit.install_vendor_opencode(entry, "glibc")
+        self.assertIsNotNone(outcome)
+        version, _url, checksum, alg = outcome
+        self.assertEqual(version, "2.5.1")
+        self.assertEqual(checksum, digest)
+        self.assertEqual(alg, "sha256")
+        self.assertTrue(os.access(os.path.join(self.home, ".local", "bin", "opencode"), os.X_OK))
+        self.assertEqual(os.listdir(self.kit.staging_root("opencode")), [])
 
     def test_install_vendor_agy_verifies_sha512_and_handles_post_install_non_fatally(self):
         source = os.path.join(self.home, "agy-src")

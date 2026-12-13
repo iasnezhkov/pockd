@@ -488,10 +488,10 @@ class QrEncoderTests(unittest.TestCase):
                     self.assertEqual(positions[-1], version * 4 + 10)
                     self.assertEqual(sorted(positions), positions)
 
-    def test_round_trips_a_representative_version_sweep(self):
-        generator = random.Random(4242)
+    def _check_version_sweep(self, versions, seed):
+        generator = random.Random(seed)
         checked = 0
-        for version in list(range(1, 13)) + [20, 27, 40]:
+        for version in versions:
             for level in ("L", "M"):
                 capacity = pockd_qr.data_codewords(version, level) * 8
                 count_bits = pockd_qr.character_count_bits(pockd_qr.MODE_ALNUM, version)
@@ -506,7 +506,19 @@ class QrEncoderTests(unittest.TestCase):
                     self.assertEqual(code.version, version)
                     self.assertEqual(decode_matrix(code), text)
                     checked += 1
-        self.assertGreaterEqual(checked, 90)
+        return checked
+
+    def test_round_trips_version_sweep_v1_to_v6(self):
+        self.assertGreaterEqual(self._check_version_sweep(range(1, 7), 4242), 40)
+
+    def test_round_trips_version_sweep_v7_to_v12(self):
+        self.assertGreaterEqual(self._check_version_sweep(range(7, 13), 4243), 44)
+
+    def test_round_trips_version_sweep_v20_and_v27(self):
+        self.assertEqual(self._check_version_sweep((20, 27), 4244), 8)
+
+    def test_round_trips_version_sweep_v40(self):
+        self.assertEqual(self._check_version_sweep((40,), 4245), 4)
 
     def test_byte_mode_round_trips_at_the_boundaries(self):
         generator = random.Random(99)

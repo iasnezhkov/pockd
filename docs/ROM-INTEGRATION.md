@@ -34,35 +34,33 @@ A native namespace container requires kernel privileges no normal Android app do
 
 ## 3. Soong build (`Android.bp`)
 
-Vendor `daemon/` into your device tree and copy `rom-integration/pockd.rc` next to `Android.bp`, adding `init_rc: ["pockd.rc"]` to the `cc_binary` module:
+Build the standalone `arm64` Rust daemon first (`bash daemon/build-daemon.sh`, which outputs `daemon/build/pockd-arm64`), vendor `daemon/build/pockd-arm64` and `daemon/Android.bp` into your device tree, and copy `rom-integration/pockd.rc` next to `Android.bp`, adding `init_rc: ["pockd.rc"]` to the `cc_prebuilt_binary` module:
 
 ```bp
-cc_binary {
+cc_prebuilt_binary {
     name: "pockd",
-    srcs: [
-        "pockd.cpp",
-        "ContainerRuntime.cpp",
-        "ContainerRuntimeFs.cpp",
-        "ContainerRuntimeUsb.cpp",
-        "Server.cpp",
-        "ServerBridge.cpp",
-        "ServerUsb.cpp",
-    ],
-    local_include_dirs: ["."],
     system_ext_specific: true,
     compile_multilib: "64",
-    cpp_std: "c++20",
-    cflags: [
-        "-Wall",
-        "-Wextra",
-        "-Werror",
+    check_elf_files: true,
+    shared_libs: [
+        "libc",
+        "libdl",
     ],
-    stl: "libc++_static",
+    strip: {
+        none: true,
+    },
+    enabled: false,
+    arch: {
+        arm64: {
+            enabled: true,
+            srcs: ["build/pockd-arm64"],
+        },
+    },
     init_rc: ["pockd.rc"],
 }
 ```
 
-`stl: "libc++_static"` avoids depending on `libc++_shared.so` (which is absent from standard system partitions). The standalone NDK build (`daemon/build-daemon.sh`) enforces the same rule and compiles with 16 KB ELF `PT_LOAD` alignment (`-Wl,-z,max-page-size=16384`) for compatibility with both 4 KB and 16 KB page kernels.
+The standalone Rust NDK build (`daemon/build-daemon.sh`) links only against `libc.so` and `libdl.so` (never `libc++_shared.so`, which is absent from standard system partitions) and enforces 16 KB ELF `PT_LOAD` alignment (`-Wl,-z,max-page-size=16384`) for compatibility with both 4 KB and 16 KB page kernels.
 
 ## 4. `init` service (`rom-integration/pockd.rc`)
 
@@ -127,4 +125,4 @@ Before shipping Mode B in a ROM build, verify end-to-end behavior on hardware (n
 | `rom-integration/pockd.rc` | `init` service gated on `persist.pockd.enabled` |
 | `rom-integration/pockd.te` | SELinux domain for `pockd` |
 | `rom-integration/file_contexts` | Labels for `/system_ext/bin/pockd`, `/dev/socket/pockd`, and `/data/misc/pockd` |
-| `daemon/Android.bp` | Soong build definitions for `pockd` and `pockd-tests` |
+| `daemon/Android.bp` | Soong prebuilt binary definition for `pockd` |

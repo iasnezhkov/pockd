@@ -28,10 +28,12 @@ class TerminalSurfaceView(context: Context) : View(context) {
     }.getOrDefault(Typeface.MONOSPACE)
 
     private var fontSizePx: Float = DEFAULT_FONT_PX
+    private var terminalFont: TerminalFont = TerminalFont.NERD
     private var renderContext: TerminalRenderContext = buildRenderContext(fontSizePx, nerdTypeface)
     private var cursorOn: Boolean = true
     private var stickyCtrl: Boolean = false
     private var stickyAlt: Boolean = false
+    private var interactive: Boolean = true
     private var appCursorKeys: () -> Boolean = { false }
     private var accessibilityLabel: String = ""
     private var onGeometry: (Int, Int) -> Unit = { _, _ -> }
@@ -41,6 +43,7 @@ class TerminalSurfaceView(context: Context) : View(context) {
     private var onPasteCallback: () -> Unit = {}
     private var onLongPressCallback: (Float, Float, Int, Int) -> Unit = { _, _, _, _ -> }
     private var onSingleTapCallback: (Int, Int, Int) -> Boolean = { _, _, _ -> false }
+    private var onTabShortcutCallback: (TabShortcut) -> Unit = {}
     private var drawCallback: ((Canvas, TerminalRenderContext, Int, Boolean) -> Unit)? = null
 
     private var dragCarry: Float = 0f
@@ -58,6 +61,9 @@ class TerminalSurfaceView(context: Context) : View(context) {
                 val visibleRow = floor(e.y / renderContext.cellHeight).toInt()
                 val visibleRows = if (height > 0) rowsFor(height, renderContext) else 0
                 if (visibleRows > 0 && onSingleTapCallback(visibleRow, col, visibleRows)) {
+                    return true
+                }
+                if (!interactive) {
                     return true
                 }
                 requestFocus()
@@ -114,10 +120,18 @@ class TerminalSurfaceView(context: Context) : View(context) {
         }
     }
 
+    fun requestTerminalFocus() {
+        if (interactive) {
+            requestFocus()
+        }
+    }
+
     fun updateState(
         fontSizePx: Float,
+        terminalFont: TerminalFont = TerminalFont.NERD,
         stickyCtrl: Boolean,
         stickyAlt: Boolean,
+        interactive: Boolean = true,
         appCursorKeys: () -> Boolean,
         accessibilityLabel: String,
         onGeometry: (Int, Int) -> Unit,
@@ -127,17 +141,32 @@ class TerminalSurfaceView(context: Context) : View(context) {
         onPaste: () -> Unit,
         onLongPress: (Float, Float, Int, Int) -> Unit,
         onSingleTap: (Int, Int, Int) -> Boolean,
+        onTabShortcut: (TabShortcut) -> Unit = {},
         drawCallback: (Canvas, TerminalRenderContext, Int, Boolean) -> Unit,
     ) {
-        val fontChanged = abs(this.fontSizePx - fontSizePx) > 0.25f
+        val fontChanged = abs(this.fontSizePx - fontSizePx) > 0.25f || this.terminalFont != terminalFont
+        val wasInteractive = this.interactive
         this.stickyCtrl = stickyCtrl
         this.stickyAlt = stickyAlt
+        this.interactive = interactive
+        if (!interactive) {
+            if (isFocused) {
+                clearFocus()
+            }
+            if (wasInteractive) {
+                windowToken?.let { token ->
+                    context.getSystemService(InputMethodManager::class.java)
+                        ?.hideSoftInputFromWindow(token, 0)
+                }
+            }
+        }
         this.appCursorKeys = appCursorKeys
         this.accessibilityLabel = accessibilityLabel
         this.contentDescription = accessibilityLabel
         this.onGeometry = onGeometry
         this.onKeyPayload = onKeyPayload
         this.onScrollCallback = onScroll
+        this.onTabShortcutCallback = onTabShortcut
         this.onStickyConsumed = onStickyConsumed
         this.onPasteCallback = onPaste
         this.onLongPressCallback = onLongPress
@@ -145,7 +174,9 @@ class TerminalSurfaceView(context: Context) : View(context) {
         this.drawCallback = drawCallback
         if (fontChanged) {
             this.fontSizePx = fontSizePx
-            this.renderContext = buildRenderContext(fontSizePx, nerdTypeface)
+            this.terminalFont = terminalFont
+            val typeface = if (terminalFont == TerminalFont.SYSTEM) Typeface.MONOSPACE else nerdTypeface
+            this.renderContext = buildRenderContext(fontSizePx, typeface)
         }
         reportGeometryIfNeeded()
         postInvalidateOnAnimation()
@@ -153,7 +184,7 @@ class TerminalSurfaceView(context: Context) : View(context) {
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        post { requestFocus() }
+        post { requestTerminalFocus() }
     }
 
     override fun onFocusChanged(gainFocus: Boolean, direction: Int, previouslyFocusedRect: android.graphics.Rect?) {
@@ -301,10 +332,15 @@ class TerminalSurfaceView(context: Context) : View(context) {
         if (action != KeyEvent.ACTION_DOWN) {
             return false
         }
+        if (!interactive) {
+            return false
+        }
         if (isSystemPassThroughKey(event.keyCode)) {
             return false
         }
         val ctrl = event.isCtrlPressed || stickyCtrl
+        val leftAltOnly = (event.metaState and KeyEvent.META_ALT_LEFT_ON) != 0 &&
+            (event.metaState and KeyEvent.META_ALT_RIGHT_ON) == 0
         val altChord = event.isAltPressed || stickyAlt
         if (TerminalInputLogic.isPasteShortcut(
                 keyCode = event.keyCode,
@@ -331,6 +367,23 @@ class TerminalSurfaceView(context: Context) : View(context) {
             alt = altChord,
             shift = event.isShiftPressed,
         )
+        val shortcutStroke = if (!event.isMetaPressed) {
+            stroke.copy(alt = leftAltOnly || stickyAlt)
+        } else {
+            null
+        }
+        val tabShortcut = shortcutStroke?.let { HardwareKeyMapper.mapTabShortcut(it) }
+        if (tabShortcut != null) {
+            val allowRepeat = tabShortcut is TabShortcut.PreviousTab || tabShortcut is TabShortcut.NextTab
+            if (event.repeatCount == 0 || allowRepeat) {
+                onTabShortcutCallback(tabShortcut)
+            }
+            if (stickyCtrl || stickyAlt) {
+                onStickyConsumed()
+            }
+            consumedKeys.add(event.keyCode)
+            return true
+        }
         val payload = HardwareKeyMapper.map(stroke, appCursorKeys()) ?: return false
         onKeyPayload(payload)
         if (stickyCtrl || stickyAlt) {

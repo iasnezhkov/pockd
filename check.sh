@@ -10,11 +10,22 @@ ARM64_BINARY="$SCRIPT_DIR/daemon/build/pockd-arm64"
 APK="$SCRIPT_DIR/app/build/outputs/apk/debug/app-debug.apk"
 LIVE_MARKER="$SCRIPT_DIR/app/build/pockd-live-e2e.ok"
 HYGIENE="$SCRIPT_DIR/tools/hygiene-check.py"
+AFFECTED_TOOL="$SCRIPT_DIR/tools/affected.py"
+PYTEST_RUNNER="$SCRIPT_DIR/tools/run-pytests.py"
 
+START_SECONDS="$SECONDS"
+CHANGED_ONLY=0
+CHANGED_BASE=""
+FAST_MODE=0
 SKIP_DAEMON=0
 SKIP_NDK=0
 SKIP_ROOTFS=0
+SKIP_TOOLS=0
 SKIP_APP=0
+SKIP_WEB=0
+SKIP_SHELL=0
+SKIP_PY_SYNTAX=0
+DAEMON_CRATES=""
 ONLINE=0
 
 usage() {
@@ -23,19 +34,27 @@ Usage: check.sh [options]
 
 Device-free verification suite for pockd.
 
+Modes:
+  (default) / --full  Run every stage with full release NDK build, lintDebug, and assembleDebug.
+  --changed [ref]     Detect changed files via tools/affected.py and run only affected stages in
+                      fast iterative mode (dev-fast daemon build without NDK, parallel Python tests,
+                      Kotlin unit tests without lintDebug/assembleDebug, plus hygiene).
+  --fast              Fast iterative mode (dev-fast daemon build without NDK, skip lintDebug and
+                      assembleDebug); can be combined with --changed or full stage selection.
+
 Stages:
-  1. daemon/build-daemon.sh                 sanitized C++20 suite and NDK arm64 16 KB check
-  2. rootfs/tests, tools/tests              live bridge, rootfs plan, and battery
-                                            benchmark harness tests
-  3. gradlew testDebugUnitTest assembleDebug lintDebug
-                                            Kotlin unit tests, live Kotlin-to-C++ PTY/bridge
-                                            integration test, debug APK, and lint
-  4. syntax & web-installer                 bash -n (including xdg-open), install.sh pipe test,
-                                            py_compile, and web-installer Node unit tests
+  1. daemon/build-daemon.sh                 Rust fmt, clippy, workspace tests, and arm64 16 KB check
+  2. rootfs/tests, tools/tests              parallel Python bridge, handoff, rootfs, and tools tests
+  3. gradlew :app:testDebugUnitTest ...     Kotlin unit tests, live E2E, debug APK, and lint
+  4. syntax & web-installer                 bash -n, installer pipe/dry-run, py_compile, Node tests
   5. hygiene                                license, path, and secret leak checks
 
 Options:
-  --skip-daemon   Skip stage 1 (the host binary must already exist for stage 3)
+  --full          Force full verification across every stage (default)
+  --changed       Run only stages affected by git changes (fast iterative mode)
+  --base <ref>    Git base ref for --changed (default: auto-detected working tree or merge-base)
+  --fast          Skip release LTO, NDK cross-compile, lintDebug, and assembleDebug
+  --skip-daemon   Skip stage 1 (the host binary must already exist for stages 2 and 3)
   --skip-ndk      Pass --skip-ndk to daemon/build-daemon.sh
   --skip-rootfs   Skip stage 2
   --skip-app      Skip stage 3
@@ -51,6 +70,34 @@ USAGE
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --full)
+      CHANGED_ONLY=0
+      FAST_MODE=0
+      shift
+      ;;
+    --changed)
+      CHANGED_ONLY=1
+      FAST_MODE=1
+      shift
+      if [ "$#" -gt 0 ] && [[ "$1" != -* ]]; then
+        CHANGED_BASE="$1"
+        shift
+      fi
+      ;;
+    --base)
+      shift
+      [ "$#" -gt 0 ] || { printf '--base requires a git ref\n' >&2; exit 2; }
+      CHANGED_BASE="$1"
+      shift
+      ;;
+    --base=*)
+      CHANGED_BASE="${1#--base=}"
+      shift
+      ;;
+    --fast)
+      FAST_MODE=1
+      shift
+      ;;
     --skip-daemon)
       SKIP_DAEMON=1
       shift
@@ -61,6 +108,7 @@ while [ "$#" -gt 0 ]; do
       ;;
     --skip-rootfs)
       SKIP_ROOTFS=1
+      SKIP_TOOLS=1
       shift
       ;;
     --skip-app)
@@ -99,6 +147,26 @@ fail() {
   exit 1
 }
 
+if [ "$CHANGED_ONLY" -eq 1 ]; then
+  AFFECTED_ARGS=(--repo-root "$SCRIPT_DIR" --shell)
+  if [ -n "$CHANGED_BASE" ]; then
+    AFFECTED_ARGS+=(--base "$CHANGED_BASE")
+  fi
+  AFFECTED_ENV="$(python3 "$AFFECTED_TOOL" "${AFFECTED_ARGS[@]}")" || fail "tools/affected.py"
+  eval "$AFFECTED_ENV"
+  log "changed mode: $AFFECTED_COUNT files (daemon=$AFFECTED_DAEMON rootfs=$AFFECTED_ROOTFS tools=$AFFECTED_TOOLS app=$AFFECTED_APP web=$AFFECTED_WEB shell=$AFFECTED_SHELL py=$AFFECTED_PYTHON_SYNTAX)"
+  if [ "$AFFECTED_ALL" -eq 0 ]; then
+    [ "$AFFECTED_DAEMON" -eq 1 ] || SKIP_DAEMON=1
+    [ "$AFFECTED_ROOTFS" -eq 1 ] || SKIP_ROOTFS=1
+    [ "$AFFECTED_TOOLS" -eq 1 ] || SKIP_TOOLS=1
+    [ "$AFFECTED_APP" -eq 1 ] || SKIP_APP=1
+    [ "$AFFECTED_WEB" -eq 1 ] || SKIP_WEB=1
+    [ "$AFFECTED_SHELL" -eq 1 ] || SKIP_SHELL=1
+    [ "$AFFECTED_PYTHON_SYNTAX" -eq 1 ] || SKIP_PY_SYNTAX=1
+    DAEMON_CRATES="$AFFECTED_DAEMON_CRATES"
+  fi
+fi
+
 detect_java_home() {
   if [ -n "${JAVA_HOME:-}" ] && [ -d "$JAVA_HOME" ]; then
     printf '%s' "$JAVA_HOME"
@@ -133,30 +201,61 @@ detect_java_home() {
 }
 
 if [ "$SKIP_DAEMON" -eq 0 ]; then
-  stage "daemon: sanitized C++20 suite and arm64 16 KB alignment"
+  if [ "$FAST_MODE" -eq 1 ]; then
+    stage "daemon: Rust fast host build, fmt, clippy, and tests"
+  else
+    stage "daemon: Rust workspace tests, fmt, clippy, and arm64 16 KB alignment"
+  fi
   DAEMON_ARGS=()
-  if [ "$SKIP_NDK" -eq 1 ]; then
+  if [ "$FAST_MODE" -eq 1 ]; then
+    DAEMON_ARGS+=(--fast)
+  elif [ "$SKIP_NDK" -eq 1 ]; then
     DAEMON_ARGS+=(--skip-ndk)
   fi
-  bash "$SCRIPT_DIR/daemon/build-daemon.sh" "${DAEMON_ARGS[@]}" || fail "daemon/build-daemon.sh"
+  if [ -n "$DAEMON_CRATES" ] && [ "$FAST_MODE" -eq 1 ]; then
+    DAEMON_ARGS+=(--crates "$DAEMON_CRATES")
+  fi
+  bash "$SCRIPT_DIR/daemon/build-daemon.sh" ${DAEMON_ARGS[@]+"${DAEMON_ARGS[@]}"} || fail "daemon/build-daemon.sh"
 else
   stage "daemon: skipped"
 fi
 
-[ -x "$HOST_BINARY" ] || fail "missing host daemon $HOST_BINARY, run without --skip-daemon"
+if [ "$SKIP_ROOTFS" -eq 0 ] || [ "$SKIP_APP" -eq 0 ]; then
+  EFFECTIVE_HOST_BIN="${POCKD_HOST_BIN:-$HOST_BINARY}"
+  NEED_HOST_REBUILD=0
+  if [ ! -x "$EFFECTIVE_HOST_BIN" ]; then
+    NEED_HOST_REBUILD=1
+  elif [ "$EFFECTIVE_HOST_BIN" = "$HOST_BINARY" ] && [ "$SKIP_DAEMON" -eq 1 ]; then
+    if [ -n "$(find "$SCRIPT_DIR/daemon/crates" "$SCRIPT_DIR/daemon/Cargo.toml" "$SCRIPT_DIR/daemon/Cargo.lock" -type f -newer "$HOST_BINARY" 2>/dev/null | head -n 1)" ]; then
+      NEED_HOST_REBUILD=1
+    fi
+  fi
+  if [ "$NEED_HOST_REBUILD" -eq 1 ]; then
+    if [ "$CHANGED_ONLY" -eq 1 ] && [ "$EFFECTIVE_HOST_BIN" = "$HOST_BINARY" ]; then
+      log "building pockd-host for live rootfs/app tests"
+      bash "$SCRIPT_DIR/daemon/build-daemon.sh" --fast --host-only || fail "daemon/build-daemon.sh --fast --host-only"
+    elif [ ! -x "$EFFECTIVE_HOST_BIN" ]; then
+      fail "missing host daemon $EFFECTIVE_HOST_BIN, run without --skip-daemon"
+    fi
+  fi
+fi
 
-if [ "$SKIP_ROOTFS" -eq 0 ]; then
-  stage "rootfs and tools: live bridge, rootfs plan, and battery bench harness tests"
-  (cd "$SCRIPT_DIR" && python3 -m unittest discover -s "rootfs/tests" -v) ||
-    fail "rootfs/tests"
-  (cd "$SCRIPT_DIR" && python3 -m unittest discover -s "tools/tests" -v) ||
-    fail "tools/tests"
+if [ "$SKIP_ROOTFS" -eq 0 ] || [ "$SKIP_TOOLS" -eq 0 ]; then
+  stage "rootfs and tools: parallel Python test suite"
+  PY_TEST_DIRS=()
+  [ "$SKIP_ROOTFS" -eq 0 ] && PY_TEST_DIRS+=("rootfs/tests")
+  [ "$SKIP_TOOLS" -eq 0 ] && PY_TEST_DIRS+=("tools/tests")
+  (cd "$SCRIPT_DIR" && python3 "$PYTEST_RUNNER" "${PY_TEST_DIRS[@]}") || fail "Python tests (${PY_TEST_DIRS[*]})"
 else
   stage "rootfs and tools: skipped"
 fi
 
 if [ "$SKIP_APP" -eq 0 ]; then
-  stage "app: Kotlin unit tests, live daemon end-to-end, debug APK and lint"
+  if [ "$FAST_MODE" -eq 1 ]; then
+    stage "app: Kotlin unit tests and live daemon end-to-end (fast)"
+  else
+    stage "app: Kotlin unit tests, live daemon end-to-end, debug APK and lint"
+  fi
   DETECTED_JAVA="$(detect_java_home)"
   [ -n "$DETECTED_JAVA" ] && [ -d "$DETECTED_JAVA" ] || fail "JAVA_HOME could not be detected; set JAVA_HOME to a JDK 17+ installation"
   export JAVA_HOME="$DETECTED_JAVA"
@@ -175,15 +274,18 @@ if [ "$SKIP_APP" -eq 0 ]; then
   if [ "$ONLINE" -eq 0 ]; then
     GRADLE_ARGS+=(--offline)
   fi
+  GRADLE_TASKS=(:app:testDebugUnitTest)
+  if [ "$FAST_MODE" -eq 0 ]; then
+    GRADLE_TASKS+=(:app:assembleDebug :app:lintDebug)
+  fi
   GRADLE_STATUS=0
-  (cd "$SCRIPT_DIR" && ./gradlew "${GRADLE_ARGS[@]}" :app:testDebugUnitTest :app:assembleDebug :app:lintDebug) ||
+  (cd "$SCRIPT_DIR" && ./gradlew "${GRADLE_ARGS[@]}" "${GRADLE_TASKS[@]}") ||
     GRADLE_STATUS=$?
   log "stopping the Gradle daemon"
   (cd "$SCRIPT_DIR" && ./gradlew --stop) || true
-  [ "$GRADLE_STATUS" -eq 0 ] || fail "gradlew testDebugUnitTest assembleDebug lintDebug"
+  [ "$GRADLE_STATUS" -eq 0 ] || fail "gradlew ${GRADLE_TASKS[*]}"
 
-  [ -f "$APK" ] || fail "missing debug APK $APK"
-  [ -f "$LIVE_MARKER" ] || fail "the live Kotlin to C++ end-to-end test did not run"
+  [ -f "$LIVE_MARKER" ] || fail "the live Kotlin to Rust daemon end-to-end test did not run"
   log "live end-to-end evidence: $(cat "$LIVE_MARKER")"
 
   TOTALS="$(python3 - "$SCRIPT_DIR/app/build/test-results/testDebugUnitTest" <<'PYTHON'
@@ -213,21 +315,22 @@ sys.stdout.write("%d tests across %d classes (%s)\n" % (tests, len(files), " ".j
 PYTHON
   )" || fail "Kotlin unit test results report failures, errors or skips"
   log "kotlin: $TOTALS"
-  log "apk: $APK ($(du -h "$APK" | cut -f1))"
-  [ -f "$ARM64_BINARY" ] || log "note: arm64 daemon missing; build with daemon/build-daemon.sh"
+  if [ "$FAST_MODE" -eq 0 ]; then
+    [ -f "$APK" ] || fail "missing debug APK $APK"
+    log "apk: $APK ($(du -h "$APK" | cut -f1))"
+    [ -f "$ARM64_BINARY" ] || log "note: arm64 daemon missing; build with daemon/build-daemon.sh"
+  fi
 else
   stage "app: skipped"
 fi
 
-stage "syntax and web-installer: bash -n, install.sh pipe smoke, py_compile, and Node tests"
-SHELL_COUNT=0
-while IFS= read -r candidate; do
-  bash -n "$candidate" || fail "bash -n $candidate"
-  SHELL_COUNT=$((SHELL_COUNT + 1))
-done < <(python3 - "$SCRIPT_DIR" <<'PYTHON'
+if [ "$SKIP_SHELL" -eq 0 ] || [ "$SKIP_PY_SYNTAX" -eq 0 ] || [ "$SKIP_WEB" -eq 0 ]; then
+  stage "syntax and web-installer: bash -n, installer smoke, py_compile, and Node tests"
+  if [ "$SKIP_SHELL" -eq 0 ]; then
+    SHELL_FILES="$(python3 - "$SCRIPT_DIR" <<'PYTHON'
 import os, sys
 root = sys.argv[1]
-skip = {"build", ".gradle", ".kotlin", "__pycache__", ".git", "node_modules", "dist"}
+skip = {"build", "target", ".gradle", ".kotlin", "__pycache__", ".git", "node_modules", "dist"}
 found = []
 for directory, folders, files in os.walk(root):
     folders[:] = [name for name in folders if name not in skip]
@@ -247,71 +350,40 @@ for directory, folders, files in os.walk(root):
             found.append(path)
 sys.stdout.write("\n".join(found) + ("\n" if found else ""))
 PYTHON
-)
-log "bash -n passed on $SHELL_COUNT shell files"
+    )" || fail "shell file discovery"
+    SHELL_COUNT=0
+    while IFS= read -r candidate; do
+      [ -n "$candidate" ] || continue
+      bash -n "$candidate" || fail "bash -n $candidate"
+      SHELL_COUNT=$((SHELL_COUNT + 1))
+    done <<< "$SHELL_FILES"
+    [ "$SHELL_COUNT" -gt 0 ] || fail "bash -n checked 0 shell files"
+    log "bash -n passed on $SHELL_COUNT shell files"
 
-cat "$SCRIPT_DIR/install.sh" | bash -s -- --help >/dev/null || fail "install.sh pipe --help"
-bash "$SCRIPT_DIR/install.sh" --dry-run --from-release --distro debian >/dev/null || fail "install.sh --dry-run"
-cat "$SCRIPT_DIR/install-handoff.sh" | bash -s -- --help >/dev/null || fail "install-handoff.sh pipe --help"
-bash "$SCRIPT_DIR/install-handoff.sh" --dry-run >/dev/null || fail "install-handoff.sh --dry-run"
-log "install.sh and install-handoff.sh pipe and dry-run smoke tests passed"
+    cat "$SCRIPT_DIR/install.sh" | bash -s -- --help >/dev/null || fail "install.sh pipe --help"
+    bash "$SCRIPT_DIR/install.sh" --dry-run --from-release --distro debian >/dev/null || fail "install.sh --dry-run"
+    cat "$SCRIPT_DIR/install-handoff.sh" | bash -s -- --help >/dev/null || fail "install-handoff.sh pipe --help"
+    bash "$SCRIPT_DIR/install-handoff.sh" --dry-run >/dev/null || fail "install-handoff.sh --dry-run"
+    log "install.sh and install-handoff.sh pipe and dry-run smoke tests passed"
+  fi
 
-PY_CACHE="$(mktemp -d "${TMPDIR:-/tmp}/pockd-pycompile.XXXXXX")"
-PY_COUNT=0
-while IFS= read -r candidate; do
-  python3 - "$candidate" "$PY_CACHE" <<'PYTHON' || fail "py_compile $candidate"
-import hashlib
-import os
-import py_compile
-import sys
+  if [ "$SKIP_PY_SYNTAX" -eq 0 ]; then
+    PY_COUNT="$(python3 "$PYTEST_RUNNER" --compile-check --repo-root "$SCRIPT_DIR")" || fail "py_compile"
+    log "py_compile passed on $PY_COUNT python files"
+  fi
 
-source = sys.argv[1]
-cache = sys.argv[2]
-target = os.path.join(cache, hashlib.sha256(source.encode("utf-8")).hexdigest() + ".pyc")
-try:
-    py_compile.compile(source, cfile=target, doraise=True)
-except py_compile.PyCompileError as problem:
-    sys.stderr.write("%s\n" % problem)
-    sys.exit(1)
-PYTHON
-  PY_COUNT=$((PY_COUNT + 1))
-done < <(python3 - "$SCRIPT_DIR" <<'PYTHON'
-import os
-import sys
-
-root = sys.argv[1]
-skip = {"build", ".gradle", ".kotlin", "__pycache__", ".git", "node_modules", "dist"}
-found = []
-for directory, folders, files in os.walk(root):
-    folders[:] = [name for name in folders if name not in skip]
-    for name in sorted(files):
-        path = os.path.join(directory, name)
-        if name.endswith(".py"):
-            found.append(path)
-            continue
-        if "." in name:
-            continue
-        try:
-            with open(path, "rb") as handle:
-                head = handle.readline(120).decode("utf-8", "replace")
-        except OSError:
-            continue
-        if head.startswith("#!") and "python" in head:
-            found.append(path)
-sys.stdout.write("\n".join(found) + ("\n" if found else ""))
-PYTHON
-)
-rm -rf "$PY_CACHE"
-log "py_compile passed on $PY_COUNT python files"
-
-if [ -d "$SCRIPT_DIR/web-installer/tests" ]; then
-  command -v node >/dev/null 2>&1 || fail "node is required to run web-installer/tests"
-  node --test "$SCRIPT_DIR"/web-installer/tests/*.test.mjs || fail "web-installer/tests"
-  log "web-installer Node unit tests passed"
+  if [ "$SKIP_WEB" -eq 0 ] && [ -d "$SCRIPT_DIR/web-installer/tests" ]; then
+    command -v node >/dev/null 2>&1 || fail "node is required to run web-installer/tests"
+    node --test "$SCRIPT_DIR"/web-installer/tests/*.test.mjs || fail "web-installer/tests"
+    log "web-installer Node unit tests passed"
+  fi
+else
+  stage "syntax and web-installer: skipped"
 fi
 
 stage "hygiene: license, path, and secret leak checks"
 [ -f "$HYGIENE" ] || fail "missing $HYGIENE"
 python3 "$HYGIENE" || fail "tools/hygiene-check.py"
 
-printf '\n[check] every stage passed\n'
+ELAPSED="$((SECONDS - START_SECONDS))"
+printf '\n[check] every stage passed in %ds\n' "$ELAPSED"

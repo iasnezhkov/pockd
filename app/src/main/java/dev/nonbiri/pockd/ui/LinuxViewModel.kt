@@ -20,8 +20,12 @@ import dev.nonbiri.pockd.service.PockdRelease
 import dev.nonbiri.pockd.service.PtySessionController
 import dev.nonbiri.pockd.service.PtyState
 import dev.nonbiri.pockd.service.TabActivitySignals
+import dev.nonbiri.pockd.service.TabColor
 import dev.nonbiri.pockd.service.UsbStateRules
+import dev.nonbiri.pockd.terminal.TerminalCursorStyle
+import dev.nonbiri.pockd.terminal.TerminalFont
 import dev.nonbiri.pockd.terminal.TerminalInputLogic
+import dev.nonbiri.pockd.terminal.TerminalTheme
 
 class LinuxViewModel(private val repository: LinuxRepository) : ViewModel() {
     val state: StateFlow<LinuxState> = repository.state
@@ -59,13 +63,51 @@ class LinuxViewModel(private val repository: LinuxRepository) : ViewModel() {
 
     fun startContainer() {
         viewModelScope.launch {
-            report(Feedback.CONTAINER_STARTED) { repository.startContainer().map { } }
+            repository.startContainer().fold(
+                onSuccess = { outcome ->
+                    if (outcome.restoredTabs == 0) {
+                        repository.publishFeedback(Feedback.CONTAINER_STARTED)
+                    }
+                },
+                onFailure = { error ->
+                    repository.publishFeedback(Feedback.FAILED, error.message)
+                },
+            )
         }
     }
 
     fun stopContainer() {
         viewModelScope.launch {
             report(Feedback.CONTAINER_STOPPED) { repository.stopContainer() }
+        }
+    }
+
+    fun restartContainer() {
+        viewModelScope.launch {
+            repository.restartContainer().fold(
+                onSuccess = { outcome ->
+                    if (outcome.restoredTabs == 0) {
+                        repository.publishFeedback(Feedback.CONTAINER_RESTARTED)
+                    }
+                },
+                onFailure = { error ->
+                    repository.publishFeedback(Feedback.FAILED, error.message)
+                },
+            )
+        }
+    }
+
+    fun refreshContainerStats() {
+        viewModelScope.launch { repository.refreshContainerStats() }
+    }
+
+    suspend fun pollContainerStats() {
+        repository.refreshContainerStats()
+    }
+
+    fun clearWorkspaceSnapshot() {
+        viewModelScope.launch {
+            report(Feedback.WORKSPACE_CLEARED) { repository.clearWorkspaceSnapshot() }
         }
     }
 
@@ -151,6 +193,61 @@ class LinuxViewModel(private val repository: LinuxRepository) : ViewModel() {
 
     fun toggleOsc52Clipboard() {
         repository.setOsc52Clipboard(!state.value.osc52Clipboard)
+    }
+
+    fun toggleRestoreWorkspace() {
+        repository.setRestoreWorkspace(!state.value.restoreWorkspace)
+    }
+
+    fun toggleRestoreScrollback() {
+        repository.setRestoreScrollback(!state.value.restoreScrollback)
+    }
+
+    fun toggleAutoResumeAgents() {
+        repository.setAutoResumeAgents(!state.value.autoResumeAgents)
+    }
+
+    fun toggleRestoreOnBoot() {
+        repository.setRestoreOnBoot(!state.value.restoreOnBoot)
+    }
+
+    fun toggleNotifyTabDone() {
+        repository.setNotifyTabDone(!state.value.notifyTabDone)
+    }
+
+    fun requestOpenSession(session: String) {
+        repository.requestOpenSession(session)
+    }
+
+    fun consumePendingOpenSession() {
+        repository.consumePendingOpenSession()
+    }
+
+    fun customizeTab(oldName: String, newName: String, color: TabColor) {
+        val clean = newName.trim()
+        if (clean == oldName) {
+            repository.setTabColor(oldName, color)
+            return
+        }
+        viewModelScope.launch {
+            repository.renameTab(oldName, clean).fold(
+                onSuccess = { renamed ->
+                    repository.setTabColor(renamed, color)
+                    repository.publishFeedback(Feedback.TAB_RENAMED, renamed)
+                },
+                onFailure = { error ->
+                    repository.publishFeedback(Feedback.FAILED, error.message)
+                },
+            )
+        }
+    }
+
+    fun resumeRestoredAgent(session: String) {
+        repository.resumeRestoredAgent(session)
+    }
+
+    fun dismissRestoredBanner(session: String) {
+        repository.dismissRestoredBanner(session)
     }
 
     fun toggleIncludePrereleases() {
@@ -456,6 +553,18 @@ class LinuxViewModel(private val repository: LinuxRepository) : ViewModel() {
 
     fun stepFontSize(delta: Int) {
         repository.setFontSize(state.value.fontSizeSp + delta)
+    }
+
+    fun setTerminalTheme(theme: TerminalTheme) {
+        repository.setTerminalTheme(theme)
+    }
+
+    fun setTerminalCursorStyle(style: TerminalCursorStyle) {
+        repository.setTerminalCursorStyle(style)
+    }
+
+    fun setTerminalFont(font: TerminalFont) {
+        repository.setTerminalFont(font)
     }
 
     fun toggleSoftKeys() {
