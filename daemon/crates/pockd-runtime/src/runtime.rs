@@ -2606,7 +2606,15 @@ pub fn capture_workspace_snapshot_detached(
                 &ctx.config.container_user,
                 &ctx.config.container_path,
                 &ctx.config.tmux_path,
-                &["capture-pane", "-p", "-t", target.as_str(), "-S", "-200"],
+                &[
+                    "capture-pane",
+                    "-p",
+                    "-e",
+                    "-t",
+                    target.as_str(),
+                    "-S",
+                    "-200",
+                ],
                 800,
                 32768,
             )

@@ -487,12 +487,11 @@
     <string name="label_restore_workspace">Восстанавливать вкладки</string>
     <string name="subtitle_restore_workspace">Открывать сохранённые вкладки и каталоги при запуске</string>
     <string name="label_restore_scrollback">Показывать прошлый вывод</string>
-    <string name="subtitle_restore_scrollback">Приглушённая история вывода над новым приглашением</string>
+    <string name="subtitle_restore_scrollback">Сохранять прошлый вывод терминала над новым приглашением</string>
     <string name="label_auto_resume_agents">Автопродолжение агентов</string>
     <string name="subtitle_auto_resume_agents">Автоматически запускать Claude, Codex, OpenCode, Antigravity или Gemini</string>
     <string name="label_restore_on_boot">Запуск после перезагрузки</string>
     <string name="subtitle_restore_on_boot">Открывать Linux и присылать уведомление после старта телефона</string>
-    <string name="label_previous_session_divider">предыдущая сессия</string>
     <string name="banner_resume_agent_label">%1$s · %2$s</string>
     <string name="action_resume_agent">Продолжить</string>
     <string name="cd_dismiss_banner">Скрыть</string>

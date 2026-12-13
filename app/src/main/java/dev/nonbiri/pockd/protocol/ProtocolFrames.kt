@@ -360,7 +360,8 @@ object ProtocolFrames {
     const val MAX_WORKSPACE_TABS: Int = 16
     const val MAX_WORKSPACE_CWD_BYTES: Int = 512
     const val MAX_WORKSPACE_SCROLLBACK_LINES: Int = 200
-    const val MAX_WORKSPACE_SCROLLBACK_LINE_BYTES: Int = 256
+    const val MAX_WORKSPACE_SCROLLBACK_LINE_BYTES: Int = 1024
+    private const val MAX_WORKSPACE_SGR_PARAM_BYTES: Int = 60
     val ALLOWED_WORKSPACE_AGENTS: Set<String> = setOf("claude", "codex", "agy", "gemini", "opencode")
     val ALLOWED_TAB_COLORS: Set<String> = setOf("blue", "emerald", "amber", "rose", "violet", "cyan")
 
@@ -802,6 +803,103 @@ object ProtocolFrames {
         return out.toString().trimEnd(' ')
     }
 
+    private fun isSafeSgrParams(raw: String, start: Int, end: Int): Boolean {
+        if (end - start > MAX_WORKSPACE_SGR_PARAM_BYTES) {
+            return false
+        }
+        for (idx in start until end) {
+            val c = raw[idx]
+            if (c !in '0'..'9' && c != ';' && c != ':') {
+                return false
+            }
+        }
+        return true
+    }
+
+    fun sanitizeWorkspaceScrollbackLine(raw: String): String {
+        val out = StringBuilder(raw.length.coerceAtMost(MAX_WORKSPACE_SCROLLBACK_LINE_BYTES))
+        var utf8Bytes = 0
+        var hasVisibleNonSpace = false
+        var index = 0
+        while (index < raw.length) {
+            val ch = raw[index]
+            if (ch.code == 0x1B) {
+                val escStart = index
+                index += 1
+                if (index >= raw.length) {
+                    break
+                }
+                when (raw[index]) {
+                    '[' -> {
+                        index += 1
+                        val paramStart = index
+                        while (index < raw.length && raw[index].code !in 0x40..0x7E) {
+                            index += 1
+                        }
+                        if (index < raw.length) {
+                            val finalChar = raw[index]
+                            val paramEnd = index
+                            index += 1
+                            if (finalChar == 'm' && isSafeSgrParams(raw, paramStart, paramEnd)) {
+                                val seqLen = index - escStart
+                                if (utf8Bytes + seqLen > MAX_WORKSPACE_SCROLLBACK_LINE_BYTES) {
+                                    break
+                                }
+                                out.append(raw, escStart, index)
+                                utf8Bytes += seqLen
+                            }
+                        }
+                    }
+
+                    ']', 'P', 'X', '^', '_' -> {
+                        index += 1
+                        while (index < raw.length) {
+                            if (raw[index].code == 0x07) {
+                                index += 1
+                                break
+                            }
+                            if (raw[index].code == 0x1B && index + 1 < raw.length && raw[index + 1] == '\\') {
+                                index += 2
+                                break
+                            }
+                            index += 1
+                        }
+                    }
+
+                    else -> index += 1
+                }
+                continue
+            }
+            val cp = raw.codePointAt(index)
+            index += Character.charCount(cp)
+            val cleanCp = if (cp == '\t'.code) {
+                ' '.code
+            } else if (cp <= 0xFFFF && isForbiddenControlOrBidi(cp.toChar(), allowNewline = false)) {
+                continue
+            } else {
+                cp
+            }
+            val width = when {
+                cleanCp <= 0x7F -> 1
+                cleanCp <= 0x7FF -> 2
+                cleanCp <= 0xFFFF -> 3
+                else -> 4
+            }
+            if (utf8Bytes + width > MAX_WORKSPACE_SCROLLBACK_LINE_BYTES) {
+                break
+            }
+            if (cleanCp != ' '.code) {
+                hasVisibleNonSpace = true
+            }
+            out.appendCodePoint(cleanCp)
+            utf8Bytes += width
+        }
+        if (!hasVisibleNonSpace) {
+            return ""
+        }
+        return out.toString().trimEnd(' ')
+    }
+
     fun workspaceSnapshotGetLine(): String = "WORKSPACE_SNAPSHOT\n"
 
     fun workspaceSnapshotSaveLine(
@@ -952,7 +1050,7 @@ object ProtocolFrames {
                 if (item !is String) {
                     throw ProtocolException("workspace tab scrollback carries non-string entry")
                 }
-                scrollback.add(sanitizeWorkspaceLine(item))
+                scrollback.add(sanitizeWorkspaceScrollbackLine(item))
             }
         }
         return WorkspaceTab(

@@ -11,7 +11,7 @@ pub const WORKSPACE_SNAPSHOT_FILE: &str = "session-snapshot.json";
 pub const MAX_WORKSPACE_TABS: usize = 16;
 pub const MAX_WORKSPACE_CWD_BYTES: usize = 512;
 pub const MAX_WORKSPACE_SCROLLBACK_LINES: usize = 200;
-pub const MAX_WORKSPACE_SCROLLBACK_LINE_BYTES: usize = 256;
+pub const MAX_WORKSPACE_SCROLLBACK_LINE_BYTES: usize = 1024;
 pub const MAX_WORKSPACE_TOTAL_SCROLLBACK_BYTES: usize = 36864;
 pub const MAX_WORKSPACE_WIRE_JSON_BYTES: usize = JSON_MAX_LENGTH - 64;
 pub const MAX_WORKSPACE_SNAPSHOT_BYTES: usize = MAX_WORKSPACE_WIRE_JSON_BYTES;
@@ -134,27 +134,89 @@ pub fn is_safe_cwd(cwd: &str) -> bool {
     true
 }
 
+const MAX_SGR_PARAM_BYTES: usize = 60;
+
+fn is_safe_sgr_params(params: &[u8]) -> bool {
+    params.len() <= MAX_SGR_PARAM_BYTES
+        && params
+            .iter()
+            .all(|b| b.is_ascii_digit() || *b == b';' || *b == b':')
+}
+
+fn push_sanitized_text_chunk(
+    chunk: &[u8],
+    out: &mut String,
+    has_visible_non_space: &mut bool,
+) -> bool {
+    let text = String::from_utf8_lossy(chunk);
+    for ch in text.chars() {
+        let clean = if ch == '\t' {
+            ' '
+        } else if is_forbidden_char(ch) {
+            continue;
+        } else {
+            ch
+        };
+        if out.len() + clean.len_utf8() > MAX_WORKSPACE_SCROLLBACK_LINE_BYTES {
+            return false;
+        }
+        if clean != ' ' {
+            *has_visible_non_space = true;
+        }
+        out.push(clean);
+    }
+    true
+}
+
 pub fn sanitize_scrollback_line(raw: &str) -> String {
     let bytes = raw.as_bytes();
-    let mut stripped = Vec::with_capacity(bytes.len().min(MAX_WORKSPACE_SCROLLBACK_LINE_BYTES));
+    let mut out = String::with_capacity(bytes.len().min(MAX_WORKSPACE_SCROLLBACK_LINE_BYTES));
+    let mut has_visible_non_space = false;
+    let mut chunk_start = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == 0x1B {
+            if chunk_start < i
+                && !push_sanitized_text_chunk(
+                    &bytes[chunk_start..i],
+                    &mut out,
+                    &mut has_visible_non_space,
+                )
+            {
+                chunk_start = bytes.len();
+                break;
+            }
+            let esc_start = i;
             i += 1;
             if i >= bytes.len() {
+                chunk_start = i;
                 break;
             }
             match bytes[i] {
                 b'[' => {
                     i += 1;
+                    let param_start = i;
                     while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
                         i += 1;
                     }
                     if i < bytes.len() {
+                        let final_byte = bytes[i];
+                        let params = &bytes[param_start..i];
                         i += 1;
+                        if final_byte == b'm' && is_safe_sgr_params(params) {
+                            let seq = &bytes[esc_start..i];
+                            if out.len() + seq.len() <= MAX_WORKSPACE_SCROLLBACK_LINE_BYTES {
+                                if let Ok(sgr) = std::str::from_utf8(seq) {
+                                    out.push_str(sgr);
+                                }
+                            } else {
+                                chunk_start = bytes.len();
+                                break;
+                            }
+                        }
                     }
                 }
-                b']' => {
+                b']' | b'P' | b'X' | b'^' | b'_' => {
                     i += 1;
                     while i < bytes.len() {
                         if bytes[i] == 0x07 {
@@ -172,25 +234,16 @@ pub fn sanitize_scrollback_line(raw: &str) -> String {
                     i += 1;
                 }
             }
+            chunk_start = i;
             continue;
         }
-        stripped.push(bytes[i]);
         i += 1;
     }
-    let text = String::from_utf8_lossy(&stripped);
-    let mut out = String::with_capacity(text.len().min(MAX_WORKSPACE_SCROLLBACK_LINE_BYTES));
-    for ch in text.chars() {
-        let clean = if ch == '\t' {
-            ' '
-        } else if is_forbidden_char(ch) {
-            continue;
-        } else {
-            ch
-        };
-        if out.len() + clean.len_utf8() > MAX_WORKSPACE_SCROLLBACK_LINE_BYTES {
-            break;
-        }
-        out.push(clean);
+    if chunk_start < bytes.len() {
+        push_sanitized_text_chunk(&bytes[chunk_start..], &mut out, &mut has_visible_non_space);
+    }
+    if !has_visible_non_space {
+        return String::new();
     }
     while out.ends_with(' ') {
         out.pop();
@@ -746,15 +799,25 @@ pub fn format_restore_preview_bytes(scrollback: &[String]) -> Vec<u8> {
     if scrollback.is_empty() {
         return Vec::new();
     }
-    let mut out = String::new();
-    for line in scrollback.iter().take(MAX_WORKSPACE_SCROLLBACK_LINES) {
-        let clean = sanitize_scrollback_line(line);
-        out.push_str("\x1b[2m");
-        out.push_str(&clean);
-        out.push_str("\x1b[0m\n");
+    let mut cleaned: Vec<String> = scrollback
+        .iter()
+        .take(MAX_WORKSPACE_SCROLLBACK_LINES)
+        .map(|line| sanitize_scrollback_line(line))
+        .collect();
+    while cleaned.last().is_some_and(|line| line.is_empty()) {
+        cleaned.pop();
     }
-    out.push_str(
-        "\x1b[2m\u{2500}\u{2500}\u{2500} previous session \u{2500}\u{2500}\u{2500}\x1b[0m\n",
-    );
+    if cleaned.is_empty() {
+        return Vec::new();
+    }
+    let mut out = String::new();
+    for clean in cleaned {
+        let has_sgr = clean.contains('\x1b');
+        out.push_str(&clean);
+        if has_sgr && !clean.ends_with("\x1b[0m") && !clean.ends_with("\x1b[m") {
+            out.push_str("\x1b[0m");
+        }
+        out.push('\n');
+    }
     out.into_bytes()
 }

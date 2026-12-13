@@ -478,8 +478,9 @@ fn workspace_snapshot_validation_sanitization_and_detection() {
         parse_restore_options, parse_snapshot, parse_snapshot_action, sanitize_scrollback,
         sanitize_scrollback_line, serialize_restore_reply, serialize_snapshot,
         snapshots_semantically_equal, WorkspaceSnapshot, WorkspaceSnapshotAction, WorkspaceTab,
-        MAX_WORKSPACE_SCROLLBACK_LINES, MAX_WORKSPACE_TABS, MAX_WORKSPACE_TOTAL_SCROLLBACK_BYTES,
-        MAX_WORKSPACE_WIRE_JSON_BYTES, WORKSPACE_SNAPSHOT_SCHEMA,
+        MAX_WORKSPACE_SCROLLBACK_LINES, MAX_WORKSPACE_SCROLLBACK_LINE_BYTES, MAX_WORKSPACE_TABS,
+        MAX_WORKSPACE_TOTAL_SCROLLBACK_BYTES, MAX_WORKSPACE_WIRE_JSON_BYTES,
+        WORKSPACE_SNAPSHOT_SCHEMA,
     };
 
     for ok in ["claude", "codex", "agy", "gemini"] {
@@ -514,11 +515,18 @@ fn workspace_snapshot_validation_sanitization_and_detection() {
     assert!(!is_safe_cwd(&format!("/{}", "a".repeat(600))));
 
     assert_eq!(
-        sanitize_scrollback_line("\x1b[31merror:\x1b[0m \x1b]52;c;YWJj\x07ok\u{202E}\tline   "),
-        "error: ok line"
+        sanitize_scrollback_line(
+            "\x1b[31merror:\x1b[0m \x1b[2J\x1b]52;c;YWJj\x07\x1bP1$r0m\x1b\\ok\u{202E}\tline   "
+        ),
+        "\x1b[31merror:\x1b[0m ok line"
     );
-    let scrolled = sanitize_scrollback("a\n\x1b[1mb\x1b[0m\n\n");
-    assert_eq!(scrolled, vec!["a", "b"]);
+    assert_eq!(sanitize_scrollback_line("\x1b[0m   \x1b[39;49m"), "");
+    assert_eq!(
+        sanitize_scrollback_line("\x1b[?25l\x1b[>0q\x1b[38:2::10:20:30mhi\x1b[0m"),
+        "\x1b[38:2::10:20:30mhi\x1b[0m"
+    );
+    let scrolled = sanitize_scrollback("a\n\x1b[1mb\x1b[0m\n\x1b[0m   \n\n");
+    assert_eq!(scrolled, vec!["a", "\x1b[1mb\x1b[0m"]);
 
     assert_eq!(
         compute_claude_slug("/home/pockd/work/pockd"),
@@ -713,11 +721,23 @@ fn workspace_snapshot_validation_sanitization_and_detection() {
     assert!(parse_restore_options("{\"cmd\":\"rm\"}").is_err());
 
     let preview = String::from_utf8(format_restore_preview_bytes(&[
-        "\x1b[31mhi\x1b[0m".to_string()
+        "\x1b[31mhi\x1b[0m".to_string(),
+        "\x1b[32munclosed".to_string(),
+        "\x1b[0m   ".to_string(),
     ]))
     .unwrap();
-    assert!(preview.contains("\x1b[2mhi\x1b[0m\n"));
-    assert!(preview.contains("previous session"));
+    assert_eq!(preview, "\x1b[31mhi\x1b[0m\n\x1b[32munclosed\x1b[0m\n");
+    assert!(!preview.contains("\x1b[2m"));
+    assert!(!preview.contains("previous session"));
+    assert!(format_restore_preview_bytes(&["\x1b[0m   ".to_string()]).is_empty());
+
+    let near_cap = format!(
+        "{}\x1b[38;2;255;128;0mZ",
+        "a".repeat(MAX_WORKSPACE_SCROLLBACK_LINE_BYTES - 4)
+    );
+    let truncated = sanitize_scrollback_line(&near_cap);
+    assert!(truncated.len() <= MAX_WORKSPACE_SCROLLBACK_LINE_BYTES);
+    assert!(!truncated.contains('\x1b'));
 
     let bidi_clean = sanitize_scrollback("a\u{061C}b\u{200E}c\u{2028}d\u{FEFF}e\u{200B}f");
     assert_eq!(bidi_clean, vec!["abcdef".to_string()]);

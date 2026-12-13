@@ -59,18 +59,30 @@ object WorkspaceRestoreRules {
         }
     }
 
-    fun formatDimmedScrollbackBytes(scrollback: List<String>, dividerLabel: String): ByteArray {
+    fun formatRestoredScrollbackBytes(scrollback: List<String>): ByteArray {
         if (scrollback.isEmpty()) {
             return ByteArray(0)
         }
-        val safeDivider = ProtocolFrames.sanitizeWorkspaceLine(dividerLabel).ifEmpty { "previous session" }
-        val out = StringBuilder()
         val limit = scrollback.size.coerceAtMost(ProtocolFrames.MAX_WORKSPACE_SCROLLBACK_LINES)
+        val cleaned = ArrayList<String>(limit)
         for (index in 0 until limit) {
-            val clean = ProtocolFrames.sanitizeWorkspaceLine(scrollback[index])
-            out.append("\u001b[2m").append(clean).append("\u001b[0m\r\n")
+            cleaned.add(ProtocolFrames.sanitizeWorkspaceScrollbackLine(scrollback[index]))
         }
-        out.append("\u001b[2m\u2500\u2500\u2500 ").append(safeDivider).append(" \u2500\u2500\u2500\u001b[0m\r\n")
+        while (cleaned.isNotEmpty() && cleaned.last().isEmpty()) {
+            cleaned.removeAt(cleaned.lastIndex)
+        }
+        if (cleaned.isEmpty()) {
+            return ByteArray(0)
+        }
+        val out = StringBuilder()
+        for (clean in cleaned) {
+            val hasSgr = clean.indexOf('\u001b') >= 0
+            out.append(clean)
+            if (hasSgr && !clean.endsWith("\u001b[0m") && !clean.endsWith("\u001b[m")) {
+                out.append("\u001b[0m")
+            }
+            out.append("\r\n")
+        }
         return out.toString().toByteArray(Charsets.UTF_8)
     }
 

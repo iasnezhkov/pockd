@@ -18,6 +18,7 @@ import dev.nonbiri.pockd.service.WorkspaceRestoreRules
 import dev.nonbiri.pockd.terminal.AnsiParser
 import dev.nonbiri.pockd.terminal.CellAttr
 import dev.nonbiri.pockd.terminal.TerminalBuffer
+import dev.nonbiri.pockd.terminal.TerminalColor
 
 class WorkspaceRestoreTest {
     @Test
@@ -66,7 +67,7 @@ class WorkspaceRestoreTest {
         val uuid = "550e8400-e29b-41d4-a716-446655440000"
         val reply = "OK {\"schema\":1,\"saved_at\":1796950000,\"active_tab\":\"work\",\"tabs\":[" +
             "{\"session\":\"main\",\"cwd\":\"/home/pockd\",\"agent\":\"\",\"agent_session_id\":\"\",\"scrollback\":[\"ok\"]}," +
-            "{\"session\":\"work\",\"cwd\":\"/home/pockd/work/pockd\",\"agent\":\"claude\",\"agent_session_id\":\"$uuid\",\"scrollback\":[\"\\u001b[31mhi\\u001b[0m\"]}" +
+            "{\"session\":\"work\",\"cwd\":\"/home/pockd/work/pockd\",\"agent\":\"claude\",\"agent_session_id\":\"$uuid\",\"scrollback\":[\"\\u001b[31m\\u001b[2J\\u001b]52;c;YWJj\\u0007hi\\u001b[0m\"]}" +
             "]}"
         val snap = ProtocolFrames.parseWorkspaceSnapshot(reply)
         assertEquals(1, snap.schema)
@@ -74,7 +75,7 @@ class WorkspaceRestoreTest {
         assertEquals(2, snap.tabs.size)
         assertEquals("claude", snap.tabs[1].agent)
         assertEquals(uuid, snap.tabs[1].agentSessionId)
-        assertEquals(listOf("hi"), snap.tabs[1].scrollback)
+        assertEquals(listOf("\u001b[31mhi\u001b[0m"), snap.tabs[1].scrollback)
 
         val restoreReply = "OK {\"active_tab\":\"work\",\"restored\":[" +
             "{\"session\":\"work\",\"cwd\":\"/home/pockd/work\",\"agent\":\"codex\",\"agent_session_id\":\"sess_1\",\"scrollback\":[\"line1\"]}" +
@@ -181,13 +182,13 @@ class WorkspaceRestoreTest {
     }
 
     @Test
-    fun dimmedScrollbackSanitizesEscapeSequencesAndRendersDimmedInBuffer() {
-        val bytes = WorkspaceRestoreRules.formatDimmedScrollbackBytes(
+    fun restoredScrollbackPreservesSafeSgrStripsDangerousEscapesWithoutDimOrDivider() {
+        val bytes = WorkspaceRestoreRules.formatRestoredScrollbackBytes(
             listOf(
-                "\u001b[31merror:\u001b[0m \u001b]52;c;YWJj\u0007hello\u202E",
-                "second line",
+                "\u001b[31merror:\u001b[0m \u001b[2J\u001b]52;c;YWJj\u0007\u001bP1\$r0m\u001b\\hello\u202E",
+                "\u001b[32msecond line",
+                "\u001b[0m   ",
             ),
-            "previous session",
         )
         val buffer = TerminalBuffer(60, 10)
         val parser = AnsiParser(buffer)
@@ -195,9 +196,14 @@ class WorkspaceRestoreTest {
 
         assertEquals("error: hello", buffer.activeLine(0).trimmedText())
         assertEquals("second line", buffer.activeLine(1).trimmedText())
-        assertTrue(buffer.activeLine(2).trimmedText().contains("previous session"))
-        assertTrue((buffer.activeLine(0).attributes[0] and CellAttr.DIM) != 0)
+        assertEquals("", buffer.activeLine(2).trimmedText())
+        assertEquals(TerminalColor.palette(1), buffer.activeLine(0).foreground[0])
+        assertEquals(TerminalColor.palette(2), buffer.activeLine(1).foreground[0])
+        assertEquals(0, buffer.activeLine(0).attributes[0] and CellAttr.DIM)
+        assertEquals(0, buffer.activeLine(1).attributes[0] and CellAttr.DIM)
         assertEquals(CellAttr.NONE, buffer.currentAttributes)
+        assertEquals(TerminalColor.DEFAULT, buffer.currentForeground)
+        assertTrue(WorkspaceRestoreRules.formatRestoredScrollbackBytes(listOf("\u001b[0m   ")).isEmpty())
     }
 
     @Test

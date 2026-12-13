@@ -1975,10 +1975,7 @@ class LinuxRepository(context: Context) {
             snapshotState.restoreScrollback &&
             snapshotState.status.state == DaemonStatus.STATE_HOST_PTY
         ) {
-            val divider = runCatching {
-                appContext.getString(R.string.label_previous_session_divider)
-            }.getOrDefault("previous session")
-            WorkspaceRestoreRules.formatDimmedScrollbackBytes(pendingTab.scrollback, divider)
+            WorkspaceRestoreRules.formatRestoredScrollbackBytes(pendingTab.scrollback)
         } else {
             null
         }
