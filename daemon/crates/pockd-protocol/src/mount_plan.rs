@@ -5,6 +5,9 @@ pub const DEFAULT_SHARED_HOST_PATH: &str = "/data/media/0/Linux";
 pub const DEV_TMPFS_OPTIONS: &str = "mode=0755,size=16m";
 pub const DEV_PTS_OPTIONS: &str = "newinstance,ptmxmode=0666,gid=5,mode=620";
 pub const DEV_SHM_OPTIONS: &str = "mode=1777,size=256m";
+pub const XDG_RUNTIME_TMPFS_SIZE: &str = "64m";
+pub const DEFAULT_XDG_RUNTIME_UID: u32 = 6500;
+pub const DEFAULT_XDG_RUNTIME_GID: u32 = 6500;
 pub const EXT4_ROOTFS_OPTIONS: &str = "errors=remount-ro";
 pub const ANDROID_MEDIA_RW_GID: u32 = 1023;
 pub const ANDROID_INET_GID: u32 = 3003;
@@ -58,6 +61,8 @@ pub struct MountPlanConfig {
     pub mount_shared: bool,
     pub mount_sysfs: bool,
     pub allow_sudo: bool,
+    pub container_uid: u32,
+    pub container_gid: u32,
 }
 
 impl Default for MountPlanConfig {
@@ -73,8 +78,14 @@ impl Default for MountPlanConfig {
             mount_shared: true,
             mount_sysfs: true,
             allow_sudo: true,
+            container_uid: DEFAULT_XDG_RUNTIME_UID,
+            container_gid: DEFAULT_XDG_RUNTIME_GID,
         }
     }
+}
+
+pub fn xdg_runtime_guest_path(uid: u32) -> String {
+    format!("/run/user/{uid}")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -340,6 +351,25 @@ pub fn build(config: &MountPlanConfig) -> Vec<MountEntry> {
         source: runtime_source,
         target: join_path(&config.mount_point, &config.runtime_guest_path),
         data: String::new(),
+        read_only: false,
+        no_suid: true,
+        no_dev: true,
+        no_exec: true,
+        no_atime: false,
+        optional: false,
+        create_target: true,
+    });
+    let xdg_guest_path = xdg_runtime_guest_path(config.container_uid);
+    entries.push(MountEntry {
+        label: "xdg-runtime".to_string(),
+        scope: MountScope::Container,
+        mount_type: MountType::Tmpfs,
+        source: "tmpfs".to_string(),
+        target: join_path(&config.mount_point, &xdg_guest_path),
+        data: format!(
+            "mode=0700,uid={},gid={},size={XDG_RUNTIME_TMPFS_SIZE}",
+            config.container_uid, config.container_gid
+        ),
         read_only: false,
         no_suid: true,
         no_dev: true,

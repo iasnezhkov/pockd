@@ -19,7 +19,8 @@ use pockd_protocol::json::{json_escape, json_quote, parse_json, JsonValue};
 use pockd_protocol::log_sink::{clamp_keep, clamp_max_bytes, disk_bound_for, path_collides};
 use pockd_protocol::mount_plan::{
     base_name, build, is_safe_absolute_path, is_same_or_ancestor_path, join_path, parent_directory,
-    unmount_order, validate, MountPlanConfig, MountScope, MountType, RootfsKind,
+    unmount_order, validate, xdg_runtime_guest_path, MountPlanConfig, MountScope, MountType,
+    RootfsKind,
 };
 use pockd_protocol::protocol::{
     decode_frame, encode_data_frame, encode_error_frame, encode_exit_frame, encode_heartbeat_frame,
@@ -357,10 +358,32 @@ fn dns_sync_and_mount_plan_and_log_sink() {
     };
     assert!(validate(&cfg).is_ok());
     let entries = build(&cfg);
-    assert_eq!(entries.len(), 8);
+    assert_eq!(entries.len(), 9);
     assert_eq!(entries[0].mount_type, MountType::Ext4Image);
     assert!(entries[0].no_suid);
     assert!(entries[0].no_dev);
+    assert_eq!(entries[8].label, "xdg-runtime");
+    assert_eq!(entries[8].mount_type, MountType::Tmpfs);
+    assert_eq!(entries[8].target, "/data/local/tmp/root/run/user/6500");
+    assert_eq!(entries[8].data, "mode=0700,uid=6500,gid=6500,size=64m");
+    assert!(entries[8].no_suid);
+    assert!(entries[8].no_dev);
+    assert!(entries[8].no_exec);
+    assert_eq!(xdg_runtime_guest_path(6500), "/run/user/6500");
+    let custom_xdg = MountPlanConfig {
+        container_uid: 7000,
+        container_gid: 7001,
+        ..cfg.clone()
+    };
+    let custom_entries = build(&custom_xdg);
+    assert_eq!(
+        custom_entries[8].target,
+        "/data/local/tmp/root/run/user/7000"
+    );
+    assert_eq!(
+        custom_entries[8].data,
+        "mode=0700,uid=7000,gid=7001,size=64m"
+    );
     assert_eq!(
         unmount_order(&entries, Some(MountScope::Host)),
         vec!["/data/local/tmp/root"]

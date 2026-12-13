@@ -541,6 +541,8 @@ pub fn parse_args(args: &[String]) -> CliAction {
             return CliAction::Exit(2);
         }
     }
+    cfg.runtime.mount.container_uid = cfg.runtime.container_uid;
+    cfg.runtime.mount.container_gid = cfg.runtime.container_gid;
     CliAction::Run(Box::new(cfg))
 }
 

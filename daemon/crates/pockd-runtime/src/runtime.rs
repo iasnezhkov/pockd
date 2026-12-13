@@ -8,8 +8,8 @@ use pockd_crypto::token_auth::sha256_hex;
 use pockd_protocol::dns::{build_dns_candidate_list, format_resolv_conf};
 use pockd_protocol::handoff::HANDOFF_RELATIVE_DIR;
 use pockd_protocol::mount_plan::{
-    base_name, join_path, parent_directory, unmount_order, MountEntry, MountPlanConfig, MountScope,
-    RootfsKind,
+    base_name, join_path, parent_directory, unmount_order, xdg_runtime_guest_path, MountEntry,
+    MountPlanConfig, MountScope, RootfsKind,
 };
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use pockd_protocol::mount_plan::{build as build_mount_plan, validate as validate_mount_plan};
@@ -519,6 +519,8 @@ impl ContainerRuntime {
                 return Err("container start requires uid 0".to_string());
             }
             self.config.mount.allow_sudo = self.config.allow_sudo;
+            self.config.mount.container_uid = self.config.container_uid;
+            self.config.mount.container_gid = self.config.container_gid;
             validate_mount_plan(&self.config.mount)?;
             self.entries = build_mount_plan(&self.config.mount);
             self.active_allow_sudo = self.config.allow_sudo;
@@ -2357,7 +2359,10 @@ fn open_container_home_only(
     }
 }
 
-fn build_container_session_env_for_config(config: &RuntimeConfig, session: &str) -> Vec<String> {
+pub fn build_container_session_env_for_config(
+    config: &RuntimeConfig,
+    session: &str,
+) -> Vec<String> {
     let mut env = vec![
         "TERM=xterm-256color".to_string(),
         "COLORTERM=truecolor".to_string(),
@@ -2366,6 +2371,10 @@ fn build_container_session_env_for_config(config: &RuntimeConfig, session: &str)
         "LANG=C.UTF-8".to_string(),
         "LC_ALL=C.UTF-8".to_string(),
         format!("POCKD_BRIDGE_SOCK={}", config.bridge_socket_guest_path),
+        format!(
+            "XDG_RUNTIME_DIR={}",
+            xdg_runtime_guest_path(config.container_uid)
+        ),
         "BROWSER=/usr/local/bin/xdg-open".to_string(),
         "DISPLAY=:0".to_string(),
         "NODE_OPTIONS=--dns-result-order=ipv4first".to_string(),

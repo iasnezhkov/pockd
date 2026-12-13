@@ -16,7 +16,8 @@ use pockd_runtime::helpers::{
     KIT_HELPER_SCRIPT, KIT_HELPER_VERSION,
 };
 use pockd_runtime::runtime::{
-    is_safe_timezone, parse_live_session_line, ContainerRuntime, RuntimeConfig,
+    build_container_session_env_for_config, is_safe_timezone, parse_live_session_line,
+    ContainerRuntime, RuntimeConfig,
 };
 use pockd_runtime::usb::{usb_resolve_within_root, UsbSysfs, UsbUeventMonitor};
 
@@ -375,4 +376,15 @@ work\t../unsafe\tcodex\t205\t1\t1\t%12\n\
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn container_session_env_exports_xdg_runtime_dir_for_uid() {
+    let mut cfg = RuntimeConfig::default();
+    let default_env = build_container_session_env_for_config(&cfg, "main");
+    assert!(default_env.contains(&"XDG_RUNTIME_DIR=/run/user/6500".to_string()));
+
+    cfg.container_uid = 7000;
+    let custom_env = build_container_session_env_for_config(&cfg, "dev");
+    assert!(custom_env.contains(&"XDG_RUNTIME_DIR=/run/user/7000".to_string()));
 }

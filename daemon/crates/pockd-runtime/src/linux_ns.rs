@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use pockd_protocol::mount_plan::{
-    MountEntry, MountScope, MountType, ANDROID_INET_GID, ANDROID_MEDIA_RW_GID,
+    xdg_runtime_guest_path, MountEntry, MountScope, MountType, ANDROID_INET_GID,
+    ANDROID_MEDIA_RW_GID,
 };
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use pockd_protocol::proc_util::{
@@ -1352,6 +1353,7 @@ fn run_container_init_child(
 ) -> ! {
     set_process_name_cstr(c"pockd-init");
     reset_child_signals();
+    unsafe { libc::umask(0o022) };
     close_descriptors_above(libc::STDERR_FILENO, ready_fd, -1);
     apply_oom_score_adjust(CONTAINER_INIT_OOM_SCORE_ADJUST);
 
@@ -1944,6 +1946,7 @@ pub fn run_container_program_captured_with_env(
             CString::new(format!("USER={container_user}")).ok()?,
             CString::new(format!("LOGNAME={container_user}")).ok()?,
             CString::new(format!("PATH={container_path}")).ok()?,
+            CString::new(format!("XDG_RUNTIME_DIR={}", xdg_runtime_guest_path(uid))).ok()?,
             CString::new("LANG=C.UTF-8").unwrap(),
             CString::new("LC_ALL=C.UTF-8").unwrap(),
         ]
