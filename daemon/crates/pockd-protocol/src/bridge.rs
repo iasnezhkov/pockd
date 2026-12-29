@@ -5,6 +5,9 @@ use crate::handoff::{
     validate_show_qr_payload, BRIEF_MODE, BUNDLE_MODE, MAX_EXPIRES_SECONDS, MIN_EXPIRES_SECONDS,
 };
 use crate::json::{json_quote, parse_json, JsonValue};
+use crate::phone::{
+    parse_phone_rpc_from_doc, parse_phone_rpc_poll_from_doc, PhoneRpcPollRequest, PhoneRpcRequest,
+};
 use crate::protocol::is_valid_session_name;
 
 pub const MAX_URL_LENGTH: usize = 2048;
@@ -32,6 +35,8 @@ pub enum BridgeCommandKind {
     Ask,
     FocusApp,
     ShowQr,
+    PhoneRpc,
+    PhoneRpcPoll,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,7 +46,7 @@ pub enum KeepAwakeAction {
     Status,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BridgeRequest {
     pub kind: BridgeCommandKind,
     pub url: String,
@@ -59,6 +64,8 @@ pub struct BridgeRequest {
     pub qr_mode: String,
     pub qr_payload: String,
     pub expires_sec: i32,
+    pub phone_rpc: Option<PhoneRpcRequest>,
+    pub phone_rpc_poll: Option<PhoneRpcPollRequest>,
 }
 
 impl Default for BridgeRequest {
@@ -80,6 +87,8 @@ impl Default for BridgeRequest {
             qr_mode: String::new(),
             qr_payload: String::new(),
             expires_sec: DEFAULT_SHOW_QR_EXPIRES_SECONDS,
+            phone_rpc: None,
+            phone_rpc_poll: None,
         }
     }
 }
@@ -577,8 +586,20 @@ pub fn parse_request(raw_json: &str) -> Result<BridgeRequest, String> {
             }
             Ok(out)
         }
+        "phone_rpc" => {
+            let parsed = parse_phone_rpc_from_doc(&doc)?;
+            out.kind = BridgeCommandKind::PhoneRpc;
+            out.phone_rpc = Some(parsed);
+            Ok(out)
+        }
+        "phone_rpc_poll" => {
+            let parsed = parse_phone_rpc_poll_from_doc(&doc)?;
+            out.kind = BridgeCommandKind::PhoneRpcPoll;
+            out.phone_rpc_poll = Some(parsed);
+            Ok(out)
+        }
         _ => Err(
-            "unsupported cmd, expected open_url, notify, keep_awake, ask, focus_app or show_qr"
+            "unsupported cmd, expected open_url, notify, keep_awake, ask, focus_app, show_qr, phone_rpc or phone_rpc_poll"
                 .to_string(),
         ),
     }

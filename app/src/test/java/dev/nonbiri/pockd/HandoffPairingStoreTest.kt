@@ -183,6 +183,8 @@ class HandoffPairingStoreTest {
                 assertTrue(permissions.none { it.startsWith("OTHERS") })
                 assertTrue(permissions.none { it.startsWith("GROUP") })
             }
+            val leftovers = file.parentFile?.listFiles()?.filter { it.name.endsWith(".tmp") }.orEmpty()
+            assertTrue(leftovers.isEmpty())
         }
     }
 

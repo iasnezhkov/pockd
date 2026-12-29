@@ -33,7 +33,7 @@ EXIT_TIMEOUT = 5
 EXIT_SECRET = 6
 EXIT_VERIFY = 7
 
-HANDOFF_VERSION = "0.4.0"
+HANDOFF_VERSION = "0.5.0-rc3"
 UPDATE_REPO_DEFAULT = "iasnezhkov/pockd"
 UPDATE_ALLOWED_HOSTS = frozenset({
     "api.github.com",
@@ -117,7 +117,27 @@ MAX_TTL_SECONDS = 300
 HTTP_HEADER_MAX = 8192
 HTTP_REQUEST_CAP = 3
 HTTP_UPLOAD_REQUEST_CAP = 1
+HTTP_INVALID_PROBE_CAP = 3
+HTTP_HEAD_TIMEOUT_SECONDS = 5.0
+HTTP_BODY_TIMEOUT_SECONDS = 15.0
 CLOCK_SKEW_SECONDS = 30
+
+SENSITIVE_DIFF_DIR_PARTS = frozenset({
+    ".claude",
+    ".agents",
+    ".git",
+    ".githooks",
+    ".husky",
+    ".vscode",
+})
+SENSITIVE_DIFF_BASENAMES = frozenset({
+    ".gitattributes",
+    ".gitmodules",
+    ".gitconfig",
+    ".envrc",
+    "makefile",
+    "gnumakefile",
+})
 
 
 class HandoffError(Exception):
@@ -601,7 +621,7 @@ def build_pointer(role, ip, port, key, nonce, digest, size, expires_at, pair_key
                                      if name in fields)
 
 
-def parse_pointer(text, pair_keys=None):
+def parse_pointer(text, pair_keys=None, now=None):
     stripped = text.strip()
     if not stripped.startswith(POINTER_PREFIX):
         raise HandoffError("handoff pointer must start with %s" % POINTER_PREFIX)
@@ -637,6 +657,7 @@ def parse_pointer(text, pair_keys=None):
         "expires_at": _require_decimal(fields["x"], "x", 1, 1 << 41),
         "kid": None,
         "verified": False,
+        "sender": None,
     }
     if ("kid" in fields) != ("m" in fields):
         raise HandoffError("handoff pointer must carry kid and m together")
@@ -646,14 +667,18 @@ def parse_pointer(text, pair_keys=None):
         pointer["kid"] = kid.hex()
         canonical = "&".join("%s=%s" % (name, fields[name]) for name in POINTER_CANONICAL
                              if name in fields)
-        for pair_key in (pair_keys or {}).values():
+        for label, pair_key in (pair_keys or {}).items():
             if not hmac.compare_digest(derive_kid(pair_key), kid):
                 continue
             expected = hmac_raw(pair_key, POINTER_MAC_LABEL + canonical.encode("ascii"))
             if not hmac.compare_digest(expected[:MAC_SIZE], mac):
                 raise VerifyError("handoff pointer mac does not match the paired sender key")
             pointer["verified"] = True
+            pointer["sender"] = label
             break
+    now_sec = int(time.time()) if now is None else int(now)
+    if now_sec - CLOCK_SKEW_SECONDS > pointer["expires_at"]:
+        raise HandoffError("handoff pointer has expired", EXIT_TIMEOUT)
     return pointer
 
 
@@ -909,6 +934,55 @@ def _recv_exact(connection, prefix, length, deadline):
     return bytes(buffer)
 
 
+def _normalize_diff_path(raw_path):
+    cleaned = raw_path.strip()
+    if cleaned.startswith('"') and cleaned.endswith('"') and len(cleaned) >= 2:
+        cleaned = cleaned[1:-1]
+    if cleaned in ("", "/dev/null"):
+        return ""
+    if cleaned.startswith("a/") or cleaned.startswith("b/"):
+        cleaned = cleaned[2:]
+    return cleaned.lstrip("/")
+
+
+def _is_sensitive_diff_path(rel_path):
+    if not rel_path:
+        return False
+    norm = rel_path.replace("\\", "/")
+    parts = [part for part in norm.split("/") if part]
+    if not parts:
+        return False
+    lower_parts = [part.lower() for part in parts]
+    if any(part in SENSITIVE_DIFF_DIR_PARTS for part in lower_parts[:-1]):
+        return True
+    if len(lower_parts) >= 2 and lower_parts[0] == ".github" and lower_parts[1] == "workflows":
+        return True
+    base = lower_parts[-1]
+    if base in SENSITIVE_DIFF_BASENAMES or base.endswith(".mk"):
+        return True
+    return False
+
+
+def find_sensitive_diff_paths(patch_text):
+    touched = set()
+    for line in patch_text.splitlines():
+        if line.startswith("diff --git "):
+            tokens = line[len("diff --git "):].split()
+            for token in tokens[:2]:
+                rel = _normalize_diff_path(token)
+                if _is_sensitive_diff_path(rel):
+                    touched.add(rel)
+        elif line.startswith("--- ") or line.startswith("+++ "):
+            rel = _normalize_diff_path(line[4:].split("\t", 1)[0])
+            if _is_sensitive_diff_path(rel):
+                touched.add(rel)
+        elif line.startswith("rename from ") or line.startswith("rename to "):
+            rel = _normalize_diff_path(line.split(" ", 2)[2])
+            if _is_sensitive_diff_path(rel):
+                touched.add(rel)
+    return sorted(touched)
+
+
 def serve_bundle_once(blob, path_token, bind_ip, port, ttl, report=None, on_tick=None):
     listener = socket.socket(socket.AF_INET6 if ":" in bind_ip else socket.AF_INET,
                              socket.SOCK_STREAM)
@@ -920,8 +994,9 @@ def serve_bundle_once(blob, path_token, bind_ip, port, ttl, report=None, on_tick
             report(bound_port)
         deadline = time.monotonic() + ttl
         served = False
-        requests = 0
-        while requests < HTTP_REQUEST_CAP:
+        invalid_probes = 0
+        valid_attempts = 0
+        while invalid_probes < HTTP_INVALID_PROBE_CAP and valid_attempts < 1:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False
@@ -933,20 +1008,30 @@ def serve_bundle_once(blob, path_token, bind_ip, port, ttl, report=None, on_tick
                     on_tick(max(0.0, deadline - time.monotonic()))
                     continue
                 return False
-            requests += 1
+            now = time.monotonic()
+            head_deadline = min(deadline, now + HTTP_HEAD_TIMEOUT_SECONDS)
+            body_deadline = min(deadline, now + HTTP_BODY_TIMEOUT_SECONDS)
+            counted_valid = False
             try:
-                method, path, _, _ = _read_http_head(connection, deadline)
+                method, path, _, _ = _read_http_head(connection, head_deadline)
                 if method != "GET":
-                    _write_http(connection, 405, b"")
+                    invalid_probes += 1
+                    _write_http(connection, 405, b"", head_deadline)
                 elif path != "/h/" + path_token:
-                    _write_http(connection, 404, b"")
+                    invalid_probes += 1
+                    _write_http(connection, 404, b"", head_deadline)
                 elif served:
-                    _write_http(connection, 410, b"")
+                    valid_attempts += 1
+                    counted_valid = True
+                    _write_http(connection, 410, b"", head_deadline)
                 else:
-                    _write_http(connection, 200, blob)
+                    valid_attempts += 1
+                    counted_valid = True
+                    _write_http(connection, 200, blob, body_deadline)
                     served = True
             except HandoffError:
-                pass
+                if not counted_valid:
+                    invalid_probes += 1
             finally:
                 connection.close()
             if served:
@@ -983,8 +1068,9 @@ def receive_bundle_once(key, nonce, expires_at, kid_hex, bind_ip, port, ttl, rep
         if report is not None:
             report(listener.getsockname()[1])
         deadline = time.monotonic() + ttl
-        requests = 0
-        while requests < HTTP_UPLOAD_REQUEST_CAP:
+        upload_attempts = 0
+        invalid_probes = 0
+        while upload_attempts < HTTP_UPLOAD_REQUEST_CAP and invalid_probes < HTTP_INVALID_PROBE_CAP:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None
@@ -996,24 +1082,33 @@ def receive_bundle_once(key, nonce, expires_at, kid_hex, bind_ip, port, ttl, rep
                     on_tick(max(0.0, deadline - time.monotonic()))
                     continue
                 return None
-            requests += 1
+            now = time.monotonic()
+            head_deadline = min(deadline, now + HTTP_HEAD_TIMEOUT_SECONDS)
+            body_deadline = min(deadline, now + HTTP_BODY_TIMEOUT_SECONDS)
+            counted_upload = False
             try:
-                method, path, headers, rest = _read_http_head(connection, deadline)
+                method, path, headers, rest = _read_http_head(connection, head_deadline)
                 if method != "POST":
-                    _write_http(connection, 405, b"")
+                    invalid_probes += 1
+                    _write_http(connection, 405, b"", head_deadline)
                 elif path != "/h/" + path_token:
-                    _write_http(connection, 404, b"")
+                    invalid_probes += 1
+                    _write_http(connection, 404, b"", head_deadline)
                 else:
+                    upload_attempts += 1
+                    counted_upload = True
                     declared = headers.get("content-length", "")
                     if not declared.isdigit() or not 1 <= int(declared) <= BUNDLE_SERVED_MAX:
-                        _write_http(connection, 400, b"")
+                        _write_http(connection, 400, b"", head_deadline)
                     else:
-                        blob = _recv_exact(connection, rest, int(declared), deadline)
+                        blob = _recv_exact(connection, rest, int(declared), body_deadline)
                         tar_bytes = open_uploaded_bundle(blob, key, nonce, expires_at, kid_hex)
-                        _write_http(connection, 204, b"")
+                        _write_http(connection, 204, b"", body_deadline)
                         return tar_bytes
             except HandoffError:
-                _write_http(connection, 400, b"")
+                if not counted_upload:
+                    invalid_probes += 1
+                _write_http(connection, 400, b"", min(deadline, time.monotonic() + HTTP_HEAD_TIMEOUT_SECONDS))
             finally:
                 connection.close()
         return None
@@ -1021,13 +1116,15 @@ def receive_bundle_once(key, nonce, expires_at, kid_hex, bind_ip, port, ttl, rep
         listener.close()
 
 
-def _write_http(connection, status, body):
+def _write_http(connection, status, body, deadline=None):
     reason = {200: "OK", 204: "No Content", 400: "Bad Request", 404: "Not Found",
               405: "Method Not Allowed", 410: "Gone"}.get(status, "Error")
     head = "HTTP/1.1 %d %s\r\nContent-Length: %d\r\nConnection: close\r\n" \
            "Content-Type: application/octet-stream\r\nCache-Control: no-store\r\n\r\n" % (
                status, reason, len(body))
     try:
+        if deadline is not None:
+            connection.settimeout(max(0.05, deadline - time.monotonic()))
         connection.sendall(head.encode("ascii") + body)
     except OSError:
         pass

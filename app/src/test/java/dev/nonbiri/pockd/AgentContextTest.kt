@@ -56,6 +56,27 @@ class AgentContextTest {
     }
 
     @Test
+    fun phoneControlFragmentAdvertisesOnlyEnabledCategories() {
+        val disabled = AgentContext.compose(
+            includeSystem = true,
+            userPrompt = "",
+            capabilities = setOf(AgentCapability.PHONE_CONTROL),
+            phoneControlCategories = emptySet(),
+        )
+        assertFalse(disabled.contains("pockd-phone"))
+
+        val enabled = AgentContext.compose(
+            includeSystem = true,
+            userPrompt = "",
+            capabilities = setOf(AgentCapability.PHONE_CONTROL),
+            phoneControlCategories = setOf("telemetry", "intents"),
+        )
+        assertTrue(enabled.contains("pockd-phone"))
+        assertTrue(enabled.contains("intents, telemetry"))
+        assertFalse(enabled.contains("clipboard"))
+    }
+
+    @Test
     fun systemPromptLeavesRoomForTheUserPrompt() {
         val composed = AgentContext.compose(includeSystem = true, userPrompt = "")
         val bytes = composed.toByteArray(Charsets.UTF_8).size

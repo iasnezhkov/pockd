@@ -237,7 +237,7 @@ detect_toolchain() {
 mkdir -p "$BUILD_DIR"
 
 log "compiling host daemon binary ($(rustc --version), profile=$([ "$FAST_MODE" -eq 1 ] && printf 'dev-fast' || printf 'release'))"
-(cd "$SCRIPT_DIR" && cargo build "${HOST_PROFILE_ARGS[@]}" --features test-hooks --bin pockd) \
+(cd "$SCRIPT_DIR" && cargo build --locked "${HOST_PROFILE_ARGS[@]}" --features test-hooks --bin pockd) \
   || fail "cargo build host daemon"
 HOST_TMP="$HOST_BINARY.tmp.$$"
 cp "$HOST_ARTIFACT_DIR/pockd" "$HOST_TMP"
@@ -252,13 +252,13 @@ if [ "$SKIP_TESTS" -eq 0 ] && [ "$HOST_ONLY" -eq 0 ]; then
   fi
 
   log "running clippy on host (${SCOPE_ARGS[*]})"
-  (cd "$SCRIPT_DIR" && cargo clippy "${SCOPE_ARGS[@]}" --all-targets ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"} -- -D warnings) \
+  (cd "$SCRIPT_DIR" && cargo clippy --locked "${SCOPE_ARGS[@]}" --all-targets ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"} -- -D warnings) \
     || fail "cargo clippy host workspace"
 
   if [ "$NEED_CANDIDATE" -eq 1 ]; then
     log "compiling the self-update candidate binary at version $CANDIDATE_VERSION"
     (cd "$SCRIPT_DIR" && POCKD_DAEMON_VERSION="$CANDIDATE_VERSION" \
-      cargo build "${HOST_PROFILE_ARGS[@]}" --features test-hooks --bin pockd --target-dir "$SCRIPT_DIR/target/candidate") \
+      cargo build --locked "${HOST_PROFILE_ARGS[@]}" --features test-hooks --bin pockd --target-dir "$SCRIPT_DIR/target/candidate") \
       || fail "cargo build self-update candidate"
     CAND_TMP="$CANDIDATE_BINARY.tmp.$$"
     cp "$CANDIDATE_ARTIFACT_DIR/pockd" "$CAND_TMP"
@@ -276,7 +276,7 @@ if [ "$SKIP_TESTS" -eq 0 ] && [ "$HOST_ONLY" -eq 0 ]; then
       POCKD_TEST_SIGN_TOOL="$SIGN_TOOL" \
       POCKD_TEST_KIT_HELPER="$REPO_ROOT/rootfs/bin/pockd-kit" \
       POCKD_TEST_ROOTFS_BIN="$REPO_ROOT/rootfs/bin" \
-      cargo nextest run --profile "$NEXTEST_PROFILE" "${SCOPE_ARGS[@]}" ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}) \
+      cargo nextest run --locked --profile "$NEXTEST_PROFILE" "${SCOPE_ARGS[@]}" ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}) \
       || fail "cargo nextest workspace"
   else
     log "running Rust unit and live integration suite with cargo test"
@@ -286,14 +286,14 @@ if [ "$SKIP_TESTS" -eq 0 ] && [ "$HOST_ONLY" -eq 0 ]; then
       POCKD_TEST_SIGN_TOOL="$SIGN_TOOL" \
       POCKD_TEST_KIT_HELPER="$REPO_ROOT/rootfs/bin/pockd-kit" \
       POCKD_TEST_ROOTFS_BIN="$REPO_ROOT/rootfs/bin" \
-      cargo test "${SCOPE_ARGS[@]}" ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}) || fail "cargo test workspace"
+      cargo test --locked "${SCOPE_ARGS[@]}" ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}) || fail "cargo test workspace"
   fi
   log "tests passed"
 fi
 
 if [ "$SKIP_NDK" -eq 1 ] && [ "$FAST_MODE" -eq 0 ] && [ "$HOST_ONLY" -eq 0 ]; then
   log "checking non-test-hooks workspace compilation"
-  (cd "$SCRIPT_DIR" && cargo check --workspace) || fail "cargo check --workspace"
+  (cd "$SCRIPT_DIR" && cargo check --locked --workspace) || fail "cargo check --workspace"
 fi
 
 if [ "$SKIP_NDK" -eq 0 ]; then
@@ -307,11 +307,11 @@ if [ "$SKIP_NDK" -eq 0 ]; then
   export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
 
   log "running clippy for $ANDROID_TARGET"
-  (cd "$SCRIPT_DIR" && cargo clippy --workspace --target "$ANDROID_TARGET" -- -D warnings) \
+  (cd "$SCRIPT_DIR" && cargo clippy --locked --workspace --target "$ANDROID_TARGET" -- -D warnings) \
     || fail "cargo clippy $ANDROID_TARGET"
 
   log "cross-compiling arm64 daemon binary"
-  (cd "$SCRIPT_DIR" && cargo build --release --target "$ANDROID_TARGET" --bin pockd) \
+  (cd "$SCRIPT_DIR" && cargo build --locked --release --target "$ANDROID_TARGET" --bin pockd) \
     || fail "cargo build $ANDROID_TARGET"
   cp "$SCRIPT_DIR/target/$ANDROID_TARGET/release/pockd" "$ARM64_BINARY"
   chmod 0755 "$ARM64_BINARY"

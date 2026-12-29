@@ -13,6 +13,7 @@ use pockd_protocol::mount_plan::{
 };
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use pockd_protocol::mount_plan::{build as build_mount_plan, validate as validate_mount_plan};
+use pockd_protocol::phone::PHONE_STAGE_RELATIVE_DIR;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use pockd_protocol::proc_util::{get_errno, set_process_name_cstr};
 use pockd_protocol::protocol::{epoch_seconds_now, is_valid_session_name, monotonic_ms_now};
@@ -37,7 +38,7 @@ use crate::fs_ops::{
 use crate::fs_ops::{reap_child_bounded, REFUSE_FREE_BYTES, WARN_FREE_BYTES};
 use crate::helpers::{
     parse_kit_helper_version, BRIDGE_HELPERS, HANDOFF_HELPER_BYTES, HANDOFF_HELPER_SHA256,
-    KIT_HELPER_SCRIPT, KIT_HELPER_VERSION,
+    KIT_HELPER_SCRIPT, KIT_HELPER_VERSION, PHONE_SKILL_BYTES, PHONE_SKILL_SHA256,
 };
 use crate::linux_ns::read_android_property;
 
@@ -1156,8 +1157,120 @@ impl ContainerRuntime {
             return Ok(());
         };
         let res = self.sync_context_targets(home_fd, enforce_dev, expected_dev, content);
+        if res.is_ok() {
+            if let Err(err) = self.install_phone_skill_in_home(home_fd, enforce_dev, expected_dev) {
+                eprintln!("pockd: warning install_phone_skill: {err}");
+            }
+        }
         unsafe { libc::close(home_fd) };
         res
+    }
+
+    fn install_phone_skill_in_home(
+        &self,
+        home_fd: i32,
+        enforce_dev: bool,
+        expected_dev: libc::dev_t,
+    ) -> Result<(), String> {
+        let set_owner = unsafe { libc::geteuid() } == 0;
+        let skill_dir_fd = match open_subtree_no_follow(
+            home_fd,
+            ".agents/skills/pockd-phone",
+            true,
+            set_owner,
+            self.config.container_uid,
+            self.config.container_gid,
+            enforce_dev,
+            expected_dev,
+        ) {
+            Ok(Some(fd)) => fd,
+            _ => {
+                return Err(
+                    "refusing to traverse .agents/skills/pockd-phone inside home".to_string(),
+                );
+            }
+        };
+        let mut need_write = true;
+        if let Ok(Some(existing)) = read_bounded_file_at(
+            skill_dir_fd,
+            "SKILL.md",
+            "SKILL.md",
+            PHONE_SKILL_BYTES.len() + 1,
+        ) {
+            if existing.len() == PHONE_SKILL_BYTES.len()
+                && sha256_hex(&existing) == PHONE_SKILL_SHA256
+            {
+                need_write = false;
+            }
+        }
+        let write_res = if need_write {
+            write_file_atomic_in_dir(
+                skill_dir_fd,
+                "SKILL.md",
+                PHONE_SKILL_BYTES,
+                0o644,
+                set_owner,
+                self.config.container_uid,
+                self.config.container_gid,
+                false,
+            )
+            .map_err(|e| format!("cannot write pockd-phone SKILL.md: {e}"))
+        } else {
+            Ok(())
+        };
+        unsafe { libc::close(skill_dir_fd) };
+        write_res?;
+
+        let symlink_specs = [
+            (".claude/skills", "../../.agents/skills/pockd-phone"),
+            (".gemini/skills", "../../.agents/skills/pockd-phone"),
+            (
+                ".config/opencode/skills",
+                "../../../.agents/skills/pockd-phone",
+            ),
+        ];
+        for (parent_rel, target) in symlink_specs {
+            let Ok(Some(pfd)) = open_subtree_no_follow(
+                home_fd,
+                parent_rel,
+                true,
+                set_owner,
+                self.config.container_uid,
+                self.config.container_gid,
+                enforce_dev,
+                expected_dev,
+            ) else {
+                continue;
+            };
+            let link_name = CString::new("pockd-phone").unwrap();
+            let mut info: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe {
+                libc::fstatat(
+                    pfd,
+                    link_name.as_ptr(),
+                    &mut info,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+            {
+                if let Ok(ctarget) = CString::new(target) {
+                    let _ = unsafe { libc::symlinkat(ctarget.as_ptr(), pfd, link_name.as_ptr()) };
+                    if set_owner {
+                        let _ = unsafe {
+                            libc::fchownat(
+                                pfd,
+                                link_name.as_ptr(),
+                                self.config.container_uid,
+                                self.config.container_gid,
+                                libc::AT_SYMLINK_NOFOLLOW,
+                            )
+                        };
+                    }
+                }
+            }
+            unsafe { libc::close(pfd) };
+        }
+        Ok(())
     }
 
     fn sync_context_targets(
@@ -1349,6 +1462,61 @@ impl ContainerRuntime {
         );
         unsafe { libc::close(parent_fd) };
         write_res.map_err(|e| format!("cannot write {HANDOFF_RELATIVE_DIR}/{file_name}: {e}"))
+    }
+
+    pub fn phone_stage_file_path(&self, file_name: &str) -> String {
+        join_path(
+            &join_path(&self.config.container_home, PHONE_STAGE_RELATIVE_DIR),
+            file_name,
+        )
+    }
+
+    pub fn write_phone_stage_file(&self, file_name: &str, content: &[u8]) -> Result<(), String> {
+        if file_name.is_empty() || file_name.contains('/') || file_name == "." || file_name == ".."
+        {
+            return Err("invalid phone stage file name".to_string());
+        }
+        let Some((home_fd, enforce_dev, expected_dev)) = self.open_context_home()? else {
+            return Err(
+                "phone stage writes need a running container or --context-home".to_string(),
+            );
+        };
+        let set_owner = unsafe { libc::geteuid() } == 0;
+        let stage_res = open_subtree_no_follow(
+            home_fd,
+            PHONE_STAGE_RELATIVE_DIR,
+            true,
+            set_owner,
+            self.config.container_uid,
+            self.config.container_gid,
+            enforce_dev,
+            expected_dev,
+        );
+        unsafe { libc::close(home_fd) };
+        let parent_fd = match stage_res {
+            Ok(Some(fd)) => fd,
+            _ => {
+                return Err(format!(
+                    "refusing to traverse {PHONE_STAGE_RELATIVE_DIR} inside the home"
+                ));
+            }
+        };
+        if unsafe { libc::fchmod(parent_fd, 0o700) } != 0 {
+            unsafe { libc::close(parent_fd) };
+            return Err("cannot tighten the phone stage directory mode".to_string());
+        }
+        let write_res = write_file_atomic_in_dir(
+            parent_fd,
+            file_name,
+            content,
+            0o600,
+            set_owner,
+            self.config.container_uid,
+            self.config.container_gid,
+            false,
+        );
+        unsafe { libc::close(parent_fd) };
+        write_res.map_err(|e| format!("cannot write {PHONE_STAGE_RELATIVE_DIR}/{file_name}: {e}"))
     }
 
     pub fn apply_resize_outcome(&mut self, outcome: &ResizeOutcome) {

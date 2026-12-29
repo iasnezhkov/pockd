@@ -7,6 +7,8 @@ pub mod handoff;
 pub mod json;
 pub mod log_sink;
 pub mod mount_plan;
+pub mod phone;
+pub mod phone_scrub;
 pub mod proc_util;
 pub mod protocol;
 pub mod telemetry;

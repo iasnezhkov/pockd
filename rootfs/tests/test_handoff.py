@@ -1305,6 +1305,56 @@ class PointerTests(unittest.TestCase):
         self.assertNotEqual(handoff.derive_path_token(key),
                             handoff.derive_path_token(bytes(range(1, 33))))
 
+    def test_parse_pointer_enforces_expiry_and_populates_sender_label(self):
+        pair_key = bytes(range(32))
+        now_sec = int(time.time())
+        fresh = handoff.build_pointer("get", "127.0.0.1", 40000, b"\x11" * 32, b"\x22" * 12,
+                                      b"\x33" * 32, 64, now_sec + 60, pair_key)
+        parsed = handoff.parse_pointer(fresh, {"studio": pair_key}, now=now_sec)
+        self.assertTrue(parsed["verified"])
+        self.assertEqual(parsed["sender"], "studio")
+
+        unpaired = handoff.parse_pointer(fresh, {}, now=now_sec)
+        self.assertFalse(unpaired["verified"])
+        self.assertIsNone(unpaired["sender"])
+
+        skew_ok = handoff.parse_pointer(fresh, {"studio": pair_key},
+                                        now=now_sec + 60 + handoff.CLOCK_SKEW_SECONDS)
+        self.assertEqual(skew_ok["sender"], "studio")
+
+        with self.assertRaises(handoff.HandoffError) as ctx:
+            handoff.parse_pointer(fresh, {"studio": pair_key},
+                                  now=now_sec + 60 + handoff.CLOCK_SKEW_SECONDS + 1)
+        self.assertEqual(ctx.exception.code, handoff.EXIT_TIMEOUT)
+
+    def test_sensitive_diff_paths_are_detected(self):
+        patch = "\n".join([
+            "diff --git a/src/app.py b/src/app.py",
+            "--- a/src/app.py",
+            "+++ b/src/app.py",
+            "diff --git a/.claude/settings.json b/.claude/settings.json",
+            "--- /dev/null",
+            "+++ b/.claude/settings.json",
+            "diff --git a/.gitattributes b/.gitattributes",
+            "--- a/.gitattributes",
+            "+++ b/.gitattributes",
+            "diff --git a/build/rules.mk b/build/rules.mk",
+            "--- a/build/rules.mk",
+            "+++ b/build/rules.mk",
+            "diff --git a/Makefile b/Makefile",
+            "--- a/Makefile",
+            "+++ b/Makefile",
+        ])
+        flagged = handoff.find_sensitive_diff_paths(patch)
+        self.assertEqual(
+            flagged,
+            [".claude/settings.json", ".gitattributes", "Makefile", "build/rules.mk"],
+        )
+        self.assertEqual(
+            handoff.find_sensitive_diff_paths("diff --git a/src/main.rs b/src/main.rs\n"),
+            [],
+        )
+
 
 SERVER_TTL = 120
 SERVER_JOIN = 90
@@ -1518,6 +1568,43 @@ class LanTransferTests(unittest.TestCase):
         with self.assertRaises(handoff.VerifyError):
             handoff.fetch_bundle(pointer)
         worker.join(5)
+
+    def test_receiver_separates_invalid_probes_from_valid_upload_attempt(self):
+        tar = handoff.pack_bundle({"manifest.json": b"{}", "brief.md": b"# probe test"})
+        key = handoff.secrets.token_bytes(32)
+        nonce = handoff.secrets.token_bytes(12)
+        expires_at = int(time.time()) + 60
+        state = {}
+        ready = threading.Event()
+
+        def report(port):
+            state["port"] = port
+            ready.set()
+
+        def run():
+            state["tar"] = handoff.receive_bundle_once(key, nonce, expires_at, None,
+                                                       "127.0.0.1", 0, SERVER_TTL, report)
+
+        worker = threading.Thread(target=run)
+        worker.daemon = True
+        worker.start()
+        self.assertTrue(ready.wait(SERVER_JOIN))
+
+        wrong_ptr = handoff.parse_pointer(
+            handoff.build_pointer("put", "127.0.0.1", state["port"],
+                                  handoff.secrets.token_bytes(32), nonce, b"\x00" * 32,
+                                  handoff.BUNDLE_SERVED_MAX, expires_at))
+        frame = handoff.seal_for_upload(tar, key, nonce, expires_at, None)
+        with self.assertRaises(handoff.HandoffError):
+            handoff.upload_bundle(wrong_ptr, frame)
+
+        valid_ptr = handoff.parse_pointer(
+            handoff.build_pointer("put", "127.0.0.1", state["port"], key, nonce, b"\x00" * 32,
+                                  handoff.BUNDLE_SERVED_MAX, expires_at))
+        self.assertTrue(handoff.upload_bundle(valid_ptr, frame))
+        worker.join(SERVER_JOIN)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(state["tar"], tar)
 
 
 class ClaudeSlugTests(unittest.TestCase):
@@ -2182,6 +2269,26 @@ class PackagingTests(unittest.TestCase):
             )
             self.assertEqual(imported.returncode, 0, imported.stderr.decode("utf-8", "replace"))
             self.assertIn(b"brief written to", imported.stdout)
+
+            raw_put = handoff.build_pointer(
+                "put", "127.0.0.1", 40001, b"\x11" * 32, b"\x22" * 12,
+                b"\x00" * 32, handoff.BUNDLE_SERVED_MAX, int(time.time()) + 60,
+            )
+            unverified_push = subprocess.run(
+                [sys.executable, CLI_PATH, "push", raw_put, "--repo-dir", repo,
+                 "--prompt", "test", "--yes"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env=env, check=False,
+            )
+            self.assertEqual(unverified_push.returncode, handoff.EXIT_VERIFY)
+
+            unconfirmed_push = subprocess.run(
+                [sys.executable, CLI_PATH, "push", raw_put, "--repo-dir", repo,
+                 "--prompt", "test", "--allow-unverified"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env=env, check=False,
+            )
+            self.assertEqual(unconfirmed_push.returncode, handoff.EXIT_REJECTED)
             os.makedirs(os.path.join(home, ".claude"), exist_ok=True)
             os.makedirs(os.path.join(home, ".gemini", "config"), exist_ok=True)
             installed = subprocess.run(

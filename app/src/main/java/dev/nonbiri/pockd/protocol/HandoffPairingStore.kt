@@ -3,6 +3,9 @@
 package dev.nonbiri.pockd.protocol
 
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.PosixFilePermissions
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -95,13 +98,32 @@ class HandoffPairingStore(private val file: File) {
             )
         }
         val document = JSONObject().put("v", VERSION).put("senders", array)
-        file.parentFile?.mkdirs()
-        file.writeText(document.toString(), Charsets.UTF_8)
-        runCatching {
-            file.setReadable(false, false)
-            file.setReadable(true, true)
-            file.setWritable(false, false)
-            file.setWritable(true, true)
+        val parentDir = file.parentFile
+        if (parentDir != null && !parentDir.exists()) {
+            parentDir.mkdirs()
+        }
+        val payload = document.toString().toByteArray(Charsets.UTF_8)
+        val dirPath = (parentDir ?: file.absoluteFile.parentFile).toPath()
+        val attrs = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))
+        val tmpPath = Files.createTempFile(dirPath, ".handoff-senders.", ".tmp", attrs)
+        try {
+            Files.write(tmpPath, payload)
+            runCatching {
+                Files.setPosixFilePermissions(tmpPath, PosixFilePermissions.fromString("rw-------"))
+            }
+            runCatching {
+                Files.move(
+                    tmpPath,
+                    file.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            }.getOrElse {
+                Files.move(tmpPath, file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+        } catch (err: Throwable) {
+            runCatching { Files.deleteIfExists(tmpPath) }
+            throw err
         }
         cache = current
         labels = entries

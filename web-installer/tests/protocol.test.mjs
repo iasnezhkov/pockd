@@ -172,7 +172,7 @@ test('command builders match install.sh paths, flags, receiver, and never invoke
   });
   assert.equal(
     startCmd,
-    'nohup setsid /data/local/tmp/pockd --tcp 47351 --token-file /data/local/tmp/pockd.token --state-dir /data/local/tmp/pockd-state --shared-host /data/media/0/Linux --shared-guest /home/pockd/shared --distro debian --rootfs-image /data/misc/pockd/rootfs.img --auto-start >>/data/local/tmp/pockd.log 2>&1 </dev/null &',
+    'nohup setsid /data/local/tmp/pockd --tcp 47351 --token-file /data/local/tmp/pockd.token --state-dir /data/local/tmp/pockd-state --shared-host /data/media/0/Linux --shared-guest /home/pockd/shared --distro debian --rootfs-image /data/misc/pockd/rootfs.img --auto-start >/dev/null 2>&1 </dev/null &',
   );
 
   const noSetsidCmd = buildDaemonStartCommand({
@@ -191,10 +191,10 @@ test('command builders match install.sh paths, flags, receiver, and never invoke
     hasSetsid: true,
     hasLogFile: true,
   });
-  assert.ok(logFileCmd.includes('--log-file /data/local/tmp/pockd.log --log-max-bytes 1048576 >>/data/local/tmp/pockd.log 2>&1'));
-  assert.equal(logFileCmd.includes('>/dev/null 2>&1'), false);
-  assert.ok(logFileCmd.endsWith('>>/data/local/tmp/pockd.log 2>&1 </dev/null &'));
-  assert.ok(startCmd.includes('>>/data/local/tmp/pockd.log 2>&1'));
+  assert.ok(logFileCmd.includes('--log-file /data/local/tmp/pockd.log --log-max-bytes 1048576 >/dev/null 2>&1'));
+  assert.equal(logFileCmd.includes('>>/data/local/tmp/pockd.log'), false);
+  assert.ok(logFileCmd.endsWith('>/dev/null 2>&1 </dev/null &'));
+  assert.ok(startCmd.includes('>/dev/null 2>&1'));
   assert.equal(startCmd.includes('--log-file'), false);
   assert.equal(assertLogMaxBytes('65536'), 65536);
   assert.equal(assertLogMaxBytes(16777216), 16777216);

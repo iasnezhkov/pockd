@@ -116,6 +116,10 @@ After `OK`, the connection accepts any number of commands.
 | `SUBSCRIBE` | `OK`, then an event stream | n/a |
 | `BRIDGE_EMIT <json>` | `OK` | `ERR <message>` |
 | `BRIDGE_REPLY <json>` | `OK` | `ERR <message>` |
+| `BRIDGE_RPC_REPLY <json>` | `OK` | `ERR <message>` |
+| `PENDING_REQUESTS` | `OK {"requests":[...]}` | `ERR <message>` |
+| `PHONE_STAGE_WRITE <id> <png\|webp\|jpg\|json> <bytes>` | `OK {"path":"<path>","bytes":<n>}` | `ERR <message>`, connection closed |
+| `PHONE_CONTROL <subcommand> [json]` | `OK <json>` | `ERR <message>` |
 | `ATTACH <session> <cols> <rows>` | `OK`, then a frame stream | `ERR <message>` |
 | anything else | n/a | `ERR unknown command` |
 
@@ -157,6 +161,9 @@ S: OK {"state":"running","version":"0.4.0","distro":"debian","rootfs":"/data/mis
 | `usb_revision` | number | Lets the app skip `USB_LIST` while nothing changed |
 | `usb_uevents` | bool | `true` when the `NETLINK_KOBJECT_UEVENT` reader is live. When `false` the only unplug detector is the sweep, which then runs every 500 ms instead of every 2 s, and the app says so |
 | `workspace_tabs` | number | Count of tabs saved in `<state-dir>/session-snapshot.json` (`0` when no snapshot exists) |
+| `phone_control_enabled` | bool | `true` when the Phone Control master switch is enabled in the Rust PEP |
+| `phone_leases` | number | Count of currently active Phone Control session leases |
+| `phone_pending_rpcs` | number | Count of currently pending `phone_rpc` requests awaiting app response or owner approval |
 | `uid` | number | Container user UID (default `6500`) |
 | `sessions` | array of string | Known live tmux sessions (attached and detached) |
 | `pid` | number | Host pid of container init, `0` when stopped |
@@ -570,6 +577,24 @@ S: OK {"old":"work","name":"api"}
 - Both names must pass the PTY session name validator (`1..32` chars from `A-Za-z0-9._-`, never starting with `-` or `.`) and must differ.
 - Refuses with `ERR session already exists` when the target session already exists in `tmux`.
 
+### 2.20 `PHONE_CONTROL`, `BRIDGE_RPC_REPLY`, `PENDING_REQUESTS`, and `PHONE_STAGE_WRITE`
+
+All four verbs require an `AUTH_CHALLENGE` / `AUTH_PROOF` mutually authenticated session; legacy `AUTH <token>` sessions are refused fail-closed.
+
+- `PHONE_CONTROL status` returns the daemon Policy Enforcement Point (PEP) state (`enabled`, `categories`, active `leases`, `pending_count`, `kill_epoch`, `approval_ui_active`, `circuit_breaker_trips`, `recent_tier4_denials`, `audit_head_hash`).
+- `PHONE_CONTROL enable {"enabled":<bool>,"categories":[...]}` toggles the master switch (default `false`) and allowed categories. Disabling triggers the Kill Switch immediately.
+- `PHONE_CONTROL lease_grant <json>` creates a time-bounded, call-capped session lease with explicit categories, package allow-list (rejecting all Tier-4 hard-denied packages), TTL (`10..3600` s), call budget (`1..500`), `revoke_on_screen_lock` (default `true`), and optional `chat_scope: {"package":"...","conversation_id":"...","max_messages":1..20}` for scoped autonomous replies in a single chat thread. Only the mutually authenticated Android app can grant or revoke leases; the container bridge has no lease-creation verb.
+- `PHONE_CONTROL lease_revoke {"id":"<id>"}` or `{"all":true}` revokes leases and cancels any pending RPCs bound to them.
+- `PHONE_CONTROL kill` immediately revokes every lease, bumps `kill_epoch`, cancels every pending `phone_rpc`, disconnects active `phone_rpc` bridge sockets, and logs an audit entry without stopping the Linux container.
+- `PHONE_CONTROL screen_lock` revokes all leases with `revoke_on_screen_lock: true` and cancels pending UI RPCs.
+- `PHONE_CONTROL approval_state {"active":<bool>}` enforces the Anti-Self-Approval Lock (`E_APPROVAL_ACTIVE`) while any approval dialog or `ApprovalActivity` is visible.
+- `PHONE_CONTROL audit_tail {"limit":50}` returns recent records from the SHA-256 hash-chained `0600` `<state-dir>/phone-audit.jsonl` log alongside `chain_valid`.
+- `BRIDGE_RPC_REPLY <json>` delivers a structured reply (`id`, `status` in `approved|denied|unavailable|error`, optional `code`, `error`, `data` up to 48 KiB, optional `attestation`, max 60 KiB total) for a pending `phone_rpc` request. For any untrusted-read operation (`clipboard.read`, `notify.list`, `chat.list`, `chat.read`), the Rust PEP deterministically scrubs OTP/2FA codes, Luhn-valid card PANs, JWTs, API keys/tokens, and PEM private keys before forwarding to the container, marks `untrusted_source: true` with `redactions`, arms the session Taint Latch, and appends a hash-chained audit entry.
+- `PENDING_REQUESTS` returns currently open `phone_rpc` requests so the Android app recovers pending approval prompts after a `SUBSCRIBE` reconnect.
+- `PHONE_STAGE_WRITE <id> <png|webp|jpg|json> <bytes>` writes up to 8 MiB atomically at mode `0600` (`6500:6500`) into `<container-home>/.cache/pockd/phone/<id>.<ext>` via the same `O_NOFOLLOW` + `st_dev` walk as `HANDOFF_WRITE`.
+- Safe UI automation operations (`ui.tree`, `ui.screenshot`, `app.open`, `ui.tap`, `ui.swipe`, `ui.type`, `ui.back`) require an active `ui` lease with an explicit package allow-list. Every `ui.tap`, `ui.swipe`, and `ui.type` call is TOCTOU-bound to `(expected_package, window_generation)` from a fresh `ui.tree` snapshot (max 30 s age; `E_TOCTOU_NO_SNAPSHOT`, `E_TOCTOU_STALE`, `E_TOCTOU_WINDOW_CHANGED`, `E_PROTECTED_WINDOW`). Whenever `approval_ui_active` is true or any `requires_approval` RPC is pending, UI operations are hard-blocked (`E_APPROVAL_ACTIVE`). Sensitive or payment UI actions escalate to `requires_biometric: true`, and `BRIDGE_RPC_REPLY` verifies the Keystore attestation (`validity_sec == 0`, matching `approval_nonce`).
+- Location & AppFunctions operations (`location.get`, `appfunction.list`, `appfunction.execute`): `location.get` requires an active `location` lease whose `location_precision` (`coarse` default or `fine`) cannot be upgraded by the caller (`E_LOCATION_PRECISION_DENIED`); Android additionally rounds coarse fixes to ~1.1 km (`0.01°`). `appfunction.execute` requires an `appfunctions` lease with allow-listed package plus `requires_approval` and `requires_biometric`. Optional `pockd-phone mcp` provides a thin stdio JSON-RPC 2.0 adapter (7 coarse tools, `<1,500` schema tokens, 5 s `notifications/progress`, `PENDING_APPROVAL` claim tickets, and path-only screenshots by default).
+
 ## 3. Event stream
 
 `SUBSCRIBE` replies `OK` and switches the connection to newline-delimited JSON, one object per line, until either side closes. Queue depth per subscriber is `512` events; on overflow the oldest event is dropped. A `ping` event is emitted every 15 idle seconds.
@@ -585,6 +610,10 @@ S: OK {"old":"work","name":"api"}
 | `ping` | `event`, `ts` |
 | `usb` | `event`, `action` (`granted`, `revoked`, `unplugged`, or `added`), `id`, `kind`, `revision`, `ts` |
 | `show_qr` | `event`, `mode` (`brief` or `bundle`), `payload`, `title`, `expires_sec`, `ts` |
+| `phone_rpc` | `event`, `id`, `op`, `tier`, `category`, `params`, `caller` (`SO_PEERCRED`), `lease_id`, `package`, `allowed_packages`, `requires_approval`, `requires_biometric`, `auto_reply`, `approval_nonce`, `taint`, `timeout_sec`, `ts` |
+| `phone_rpc_closed` | `event`, `id`, `status`, `ts` |
+| `phone_kill` | `event`, `revoked_leases`, `cancelled_rpcs`, `ts` |
+| `phone_circuit_breaker` | `event`, `package`, `caller`, `ts` |
 
 ```json
 {"event":"open_url","url":"http://127.0.0.1:52341/","ts":1796947200}
@@ -675,6 +704,7 @@ Every text field must be well-formed UTF-8 (no overlong forms, no encoded surrog
 | `5` | `ask-android` timed out waiting for a user reply, or a handoff transfer deadline passed |
 | `6` | `pockd-handoff` only: the secret scanner refused to export the payload |
 | `7` | `pockd-handoff` only: a hash, AEAD tag, MAC, or base commit failed verification |
+| `8` | `pockd-phone --async` only: request accepted and awaiting human approval (`pending_approval` claim ticket) |
 
 ## 5. Interactive PTY frames
 

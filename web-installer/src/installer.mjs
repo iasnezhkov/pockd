@@ -48,6 +48,11 @@ import {
   verifyServerProof,
   wrapRootCommand,
 } from './protocol.mjs';
+import {
+  PINNED_RELEASE_PUBKEY_HEX,
+  validateAssetUrl,
+  verifyDaemonSignatureManifest,
+} from './manifest.mjs';
 import { streamVerifiedArtifactToSink } from './streams.mjs';
 
 export const INSTALL_STEPS = Object.freeze([
@@ -246,6 +251,7 @@ export async function runInstallation({
   fetchImpl = globalThis.fetch,
   zstdFactory = null,
   cryptoObj = globalThis.crypto,
+  releasePubkeyHex = PINNED_RELEASE_PUBKEY_HEX,
   signal = undefined,
   startupDelayMs = 1500,
   verifyAttempts = 10,
@@ -307,6 +313,64 @@ export async function runInstallation({
         controller.close();
       },
     });
+  };
+
+  const verifyRemoteDaemonSignature = async (daemonSource, daemonVerify) => {
+    const sigEntry = daemonSource.daemonSig || artifacts.daemonSig || null;
+    if (!sigEntry) {
+      throw new InstallerError(
+        'Remote daemon release is missing Ed25519 signature manifest (daemon_sig)',
+        'MISSING_DAEMON_SIG',
+      );
+    }
+    if (typeof fetchImpl !== 'function') {
+      throw new InstallerError('Fetch API unavailable for daemon signature verification', 'NO_FETCH');
+    }
+    const { url: sigUrl } = validateAssetUrl(sigEntry.url);
+    const sigResp = await fetchImpl(sigUrl, {
+      mode: 'cors',
+      credentials: 'omit',
+      cache: 'no-store',
+      signal,
+    });
+    if (!sigResp.ok) {
+      throw new InstallerError(
+        `Failed to fetch daemon Ed25519 signature manifest (HTTP ${sigResp.status})`,
+        'DAEMON_SIGNATURE_INVALID',
+      );
+    }
+    const sigBytes = new Uint8Array(await sigResp.arrayBuffer());
+    if (sigBytes.byteLength > 4096) {
+      throw new InstallerError('Daemon signature manifest exceeds 4096 bytes', 'DAEMON_SIGNATURE_INVALID');
+    }
+    if (sigEntry.sha256 && cryptoObj?.subtle) {
+      const digestBuf = await cryptoObj.subtle.digest('SHA-256', sigBytes);
+      const actualHex = Array.from(new Uint8Array(digestBuf))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+      if (actualHex !== sigEntry.sha256.toLowerCase()) {
+        throw new InstallerError(
+          'Daemon signature manifest SHA-256 mismatch',
+          'DAEMON_SIGNATURE_INVALID',
+        );
+      }
+    }
+    const sigText = new TextDecoder().decode(sigBytes);
+    try {
+      const parsed = await verifyDaemonSignatureManifest(sigText, {
+        expectedSha256: daemonVerify.rawSha256,
+        expectedSize: daemonVerify.decompressedBytes,
+        expectedArch: 'arm64',
+        pubkeyHex: releasePubkeyHex,
+        cryptoObj,
+      });
+      log(`[push] verified daemon Ed25519 signature (v${parsed.version} ${parsed.arch})`);
+    } catch (err) {
+      throw new InstallerError(
+        err?.message || 'Daemon Ed25519 signature verification failed',
+        'DAEMON_SIGNATURE_INVALID',
+      );
+    }
   };
 
   const verifyStagedFileSha256 = async (remotePath, expectedSha256, label, { timeoutMs = 60000 } = {}) => {
@@ -429,6 +493,9 @@ export async function runInstallation({
     }
     if (needStart && !artifacts.daemon) {
       throw new InstallerError('Missing arm64 daemon source (load a release manifest or drop pockd-arm64, or check Skip daemon).', 'MISSING_DAEMON');
+    }
+    if (needStart && artifacts.daemon?.kind === 'remote' && !(artifacts.daemon.daemonSig || artifacts.daemonSig)) {
+      throw new InstallerError('Remote daemon release is missing Ed25519 signature manifest (daemon_sig).', 'MISSING_DAEMON_SIG');
     }
     if (rootfsMode === 'install') {
       if (!artifacts.rootfs) {
@@ -617,6 +684,9 @@ export async function runInstallation({
             daemonVerify.rawSha256,
             artifacts.daemon.filename,
           );
+          if (artifacts.daemon.kind === 'remote') {
+            await verifyRemoteDaemonSignature(artifacts.daemon, daemonVerify);
+          }
           const promoDaemon = await runRoot(buildPromoteDaemonCommand(DEVICE_PATHS.ROOT_STAGE_DAEMON));
           if (promoDaemon.exitCode !== 0) {
             throw new InstallerError(
@@ -791,7 +861,7 @@ export async function runInstallation({
     if (err && typeof err.message === 'string' && activeToken) {
       err.message = redactTokenInText(err.message, activeToken);
     }
-    if (err?.code === 'MISSING_APK' || err?.code === 'MISSING_DAEMON' || err?.code === 'MISSING_ROOTFS' || err?.code === 'NO_SPACE' || err?.code === 'CONFLICTING_OPTIONS') {
+    if (err?.code === 'MISSING_APK' || err?.code === 'MISSING_DAEMON' || err?.code === 'MISSING_DAEMON_SIG' || err?.code === 'MISSING_ROOTFS' || err?.code === 'NO_SPACE' || err?.code === 'CONFLICTING_OPTIONS') {
       setStep('plan', 'error', err.message);
     }
     throw err;

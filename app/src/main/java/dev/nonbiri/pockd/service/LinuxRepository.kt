@@ -48,7 +48,16 @@ import dev.nonbiri.pockd.protocol.HandoffPairingStore
 import dev.nonbiri.pockd.protocol.HandoffPointerCodec
 import dev.nonbiri.pockd.protocol.KeepAwakeAction
 import dev.nonbiri.pockd.protocol.ListeningPort
+import dev.nonbiri.pockd.protocol.PhoneAuditTail
+import dev.nonbiri.pockd.protocol.PhoneControlStatus
+import dev.nonbiri.pockd.protocol.PhoneRpcRequestEvent
+import dev.nonbiri.pockd.protocol.PhoneStageKind
+import dev.nonbiri.pockd.protocol.PhoneStageWriteResult
 import dev.nonbiri.pockd.protocol.ProtocolFrames
+import dev.nonbiri.pockd.service.phone.PhoneControlDispatcher
+import dev.nonbiri.pockd.service.phone.PockdAccessibilityService
+import dev.nonbiri.pockd.service.phone.PockdNotificationListener
+import org.json.JSONObject
 import dev.nonbiri.pockd.protocol.ResizeResult
 import dev.nonbiri.pockd.protocol.SessionInfo
 import dev.nonbiri.pockd.protocol.TokenStore
@@ -110,6 +119,9 @@ enum class Feedback {
     WORKSPACE_CLEARED,
     AGENT_RESUMED,
     TAB_RENAMED,
+    PHONE_CONTROL_KILLED,
+    PHONE_LEASE_GRANTED,
+    PHONE_LEASE_REVOKED,
     FAILED,
 }
 
@@ -168,6 +180,9 @@ data class LinuxState(
     val tabColors: Map<String, TabColor> = emptyMap(),
     val notifyTabDone: Boolean = true,
     val pendingOpenSession: String? = null,
+    val phoneControl: PhoneControlStatus = PhoneControlStatus(),
+    val phoneAuditTail: PhoneAuditTail = PhoneAuditTail(),
+    val pendingPhoneApprovals: List<PhoneRpcRequestEvent> = emptyList(),
 ) {
     companion object {
         const val DEFAULT_FONT_SP: Int = 13
@@ -264,6 +279,12 @@ class LinuxRepository(context: Context) {
 
     val pairingStore: HandoffPairingStore =
         HandoffPairingStore(File(appContext.filesDir, HandoffPairingStore.FILE_NAME))
+
+    val phoneDispatcher: PhoneControlDispatcher = PhoneControlDispatcher(appContext) { id, kind, bytes ->
+        client().phoneStageWrite(id, kind, bytes)
+    }
+    private val phoneMutex = Mutex()
+    private val approvalVisible = AtomicBoolean(false)
 
     fun client(): DaemonClient =
         if (File(DaemonEndpoint.DEFAULT_UNIX_PATH).exists()) unixClient else loopbackClient
@@ -1943,10 +1964,17 @@ class LinuxRepository(context: Context) {
 
     private suspend fun syncContext(force: Boolean): Result<Unit> {
         val current = stateFlow.value
+        val capabilities = LinkedHashSet<AgentCapability>().apply {
+            add(AgentCapability.HANDOFF)
+            if (current.phoneControl.enabled && current.phoneControl.categories.isNotEmpty()) {
+                add(AgentCapability.PHONE_CONTROL)
+            }
+        }
         val composed = AgentContext.compose(
             current.includeSystemContext,
             current.userContext,
-            setOf(AgentCapability.HANDOFF),
+            capabilities,
+            phoneControlCategories = if (current.phoneControl.enabled) current.phoneControl.categories else emptySet(),
         )
         val digest = AgentContext.syncFingerprint(composed, current.status.version)
         if (!force && preferences.getString(KEY_SYNCED_CONTEXT_HASH, "") == digest) {
@@ -2254,6 +2282,31 @@ class LinuxRepository(context: Context) {
 
             is DaemonEvent.AskClosed -> {
                 resolveAsk(event.id)
+            }
+
+            is DaemonEvent.PhoneRpcClosed -> {
+                stateFlow.update { current ->
+                    current.copy(
+                        pendingPhoneApprovals = current.pendingPhoneApprovals.filterNot { it.id == event.id },
+                    )
+                }
+            }
+
+            is DaemonEvent.PhoneKill -> {
+                stateFlow.update { current ->
+                    current.copy(
+                        pendingPhoneApprovals = emptyList(),
+                        phoneControl = current.phoneControl.copy(leases = emptyList(), pendingCount = 0),
+                    )
+                }
+                scope.launch { refreshPhoneControl() }
+            }
+
+            is DaemonEvent.PhoneCircuitBreaker -> {
+                stateFlow.update { current ->
+                    current.copy(pendingPhoneApprovals = emptyList())
+                }
+                scope.launch { refreshPhoneControl() }
             }
 
             is DaemonEvent.Usb -> {
@@ -2933,6 +2986,219 @@ class LinuxRepository(context: Context) {
             else -> appContext.getString(blocked.reasonRes)
         }
     }.getOrDefault("the chosen agent kit cannot be installed right now")
+
+    suspend fun refreshPhoneControl(): Result<PhoneControlStatus> = phoneMutex.withLock {
+        val current = stateFlow.value
+        if (!current.paired || !current.reachable) {
+            return@withLock Result.failure(IllegalStateException("daemon offline"))
+        }
+        val statusRes = withContext(Dispatchers.IO) { client().phoneControlStatus() }
+        statusRes.onSuccess { status ->
+            stateFlow.update { st -> st.copy(phoneControl = status) }
+            syncUiOverlay(status)
+        }
+        val auditRes = withContext(Dispatchers.IO) { client().phoneControlAuditTail(50) }
+        auditRes.onSuccess { tail ->
+            stateFlow.update { st -> st.copy(phoneAuditTail = tail) }
+        }
+        statusRes
+    }
+
+    suspend fun setPhoneControlEnabled(
+        enabled: Boolean,
+        categories: Set<String>? = null,
+    ): Result<PhoneControlStatus> = phoneMutex.withLock {
+        val res = withContext(Dispatchers.IO) { client().phoneControlEnable(enabled, categories) }
+        res.onSuccess { status ->
+            stateFlow.update { st ->
+                st.copy(
+                    phoneControl = status,
+                    pendingPhoneApprovals = if (enabled) st.pendingPhoneApprovals else emptyList(),
+                )
+            }
+            syncUiOverlay(status)
+            if (stateFlow.value.status.isRunning) {
+                syncContext(force = true)
+            }
+        }
+        res
+    }
+
+    suspend fun grantPhoneLease(
+        categories: Set<String>,
+        packages: Set<String>,
+        ttlSec: Int = 900,
+        maxCalls: Int = 60,
+        revokeOnScreenLock: Boolean = true,
+        chatScope: JSONObject? = null,
+        locationPrecision: String? = null,
+    ): Result<Unit> {
+        val res = withContext(Dispatchers.IO) {
+            client().phoneControlGrantLease(
+                categories = categories,
+                packages = packages,
+                ttlSec = ttlSec,
+                maxCalls = maxCalls,
+                revokeOnScreenLock = revokeOnScreenLock,
+                chatScope = chatScope,
+                locationPrecision = locationPrecision,
+            )
+        }
+        return res.map {
+            refreshPhoneControl()
+            publishFeedback(Feedback.PHONE_LEASE_GRANTED, it.id)
+        }
+    }
+
+    suspend fun revokePhoneLease(id: String?): Result<Unit> {
+        val res = withContext(Dispatchers.IO) { client().phoneControlRevokeLease(id) }
+        return res.map {
+            refreshPhoneControl()
+            publishFeedback(Feedback.PHONE_LEASE_REVOKED)
+        }
+    }
+
+    suspend fun killPhoneControl(): Result<Unit> {
+        PockdNotificationListener.clearAll()
+        PockdAccessibilityService.onKillSwitch()
+        val res = withContext(Dispatchers.IO) { client().phoneControlKill() }
+        stateFlow.update { st ->
+            st.copy(
+                pendingPhoneApprovals = emptyList(),
+                phoneControl = st.phoneControl.copy(leases = emptyList(), pendingCount = 0),
+            )
+        }
+        refreshPhoneControl()
+        res.onSuccess { publishFeedback(Feedback.PHONE_CONTROL_KILLED) }
+        return res.map { Unit }
+    }
+
+    suspend fun onScreenLocked() {
+        val current = stateFlow.value
+        if (!current.paired || !current.reachable) {
+            return
+        }
+        withContext(Dispatchers.IO) { client().phoneControlScreenLock() }
+        refreshPhoneControl()
+    }
+
+    fun setApprovalActivityVisible(visible: Boolean) {
+        approvalVisible.set(visible)
+        PockdAccessibilityService.setApprovalUiActive(visible)
+        scope.launch {
+            withContext(Dispatchers.IO) { client().phoneControlApprovalState(visible) }
+        }
+    }
+
+    private fun syncUiOverlay(status: PhoneControlStatus) {
+        val activeUiLease = status.enabled &&
+            status.categories.contains("ui") &&
+            status.leases.any { it.categories.contains("ui") }
+        PockdAccessibilityService.setLeaseOverlayVisible(activeUiLease)
+    }
+
+    fun enqueuePendingPhoneApproval(request: PhoneRpcRequestEvent) {
+        stateFlow.update { current ->
+            if (current.pendingPhoneApprovals.any { it.id == request.id }) {
+                current
+            } else {
+                current.copy(pendingPhoneApprovals = current.pendingPhoneApprovals + request)
+            }
+        }
+    }
+
+    suspend fun recoverPendingPhoneRequests(): List<PhoneRpcRequestEvent> {
+        val pending = withContext(Dispatchers.IO) { client().pendingRequests() }.getOrDefault(emptyList())
+        if (pending.isNotEmpty()) {
+            stateFlow.update { current ->
+                val merged = LinkedHashMap<String, PhoneRpcRequestEvent>()
+                current.pendingPhoneApprovals.forEach { merged[it.id] = it }
+                pending.filter { it.requiresApproval }.forEach { merged[it.id] = it }
+                current.copy(pendingPhoneApprovals = merged.values.toList())
+            }
+        }
+        refreshPhoneControl()
+        return pending
+    }
+
+    suspend fun executePhoneRpcNow(
+        request: PhoneRpcRequestEvent,
+        isForeground: Boolean,
+        attestation: JSONObject? = null,
+    ) {
+        val outcome = withContext(Dispatchers.IO) {
+            phoneDispatcher.execute(request, isAppForeground = isForeground, attestation = attestation)
+        }
+        withContext(Dispatchers.IO) {
+            client().bridgeRpcReply(
+                id = request.id,
+                status = outcome.status,
+                code = outcome.code,
+                error = outcome.error,
+                data = outcome.data,
+                attestation = outcome.attestation,
+            )
+        }
+    }
+
+    suspend fun approvePhoneRpc(
+        request: PhoneRpcRequestEvent,
+        isForeground: Boolean,
+        attestation: JSONObject? = null,
+    ) {
+        approvalVisible.set(false)
+        PockdAccessibilityService.setApprovalUiActive(false)
+        stateFlow.update { current ->
+            current.copy(pendingPhoneApprovals = current.pendingPhoneApprovals.filterNot { it.id == request.id })
+        }
+        withContext(Dispatchers.IO) { client().phoneControlApprovalState(false) }
+        executePhoneRpcNow(request, isForeground = isForeground, attestation = attestation)
+    }
+
+    fun approvePhoneRpcDetached(
+        request: PhoneRpcRequestEvent,
+        attestation: JSONObject? = null,
+    ) {
+        approvalVisible.set(false)
+        PockdAccessibilityService.setApprovalUiActive(false)
+        stateFlow.update { current ->
+            current.copy(pendingPhoneApprovals = current.pendingPhoneApprovals.filterNot { it.id == request.id })
+        }
+        scope.launch {
+            withContext(Dispatchers.IO) { client().phoneControlApprovalState(false) }
+            if (request.op.startsWith("ui.")) {
+                repeat(15) {
+                    if (!PockdAccessibilityService.isSelfWindowForeground()) {
+                        return@repeat
+                    }
+                    delay(40L)
+                }
+            }
+            executePhoneRpcNow(request, isForeground = false, attestation = attestation)
+        }
+    }
+
+    suspend fun denyPhoneRpc(request: PhoneRpcRequestEvent, reason: String) {
+        stateFlow.update { current ->
+            current.copy(pendingPhoneApprovals = current.pendingPhoneApprovals.filterNot { it.id == request.id })
+        }
+        withContext(Dispatchers.IO) {
+            client().bridgeRpcReply(
+                id = request.id,
+                status = "denied",
+                code = "E_OWNER_DENIED",
+                error = reason,
+            )
+        }
+    }
+
+    suspend fun stagePhoneArtifact(
+        id: String,
+        kind: PhoneStageKind,
+        bytes: ByteArray,
+    ): Result<PhoneStageWriteResult> = withContext(Dispatchers.IO) {
+        client().phoneStageWrite(id, kind, bytes)
+    }
 
     fun markReachable(reachable: Boolean, upgradeRequired: Boolean = false) {
         stateFlow.update { current ->

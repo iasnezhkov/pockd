@@ -903,3 +903,759 @@ fn telemetry_proc_parsers_and_serialization() {
     assert!(ports_wire.contains("\"port\":5173"));
     assert!(ports_wire.contains("\"loopback\":true"));
 }
+
+#[test]
+fn phone_control_pep_leases_circuit_breaker_and_audit_chain() {
+    use std::collections::BTreeSet;
+
+    use pockd_protocol::bridge::parse_request;
+    use pockd_protocol::phone::{
+        is_tier4_forbidden_package, is_valid_package_name, parse_audit_record_line,
+        parse_bridge_rpc_reply, parse_phone_control_command, parse_phone_stage_write,
+        sanitize_display_text, validate_draft_intent_uri, verify_audit_chain, LeaseGrantRequest,
+        PhoneAuditRecord, PhoneCategory, PhonePolicyEngine, GENESIS_AUDIT_HASH,
+    };
+
+    assert!(is_valid_package_name("com.booking"));
+    assert!(is_valid_package_name("org.telegram.messenger"));
+    assert!(!is_valid_package_name("booking"));
+    assert!(!is_valid_package_name("123.bad"));
+    assert!(!is_valid_package_name("com.bad-pkg"));
+
+    assert!(is_tier4_forbidden_package("dev.nonbiri.pockd"));
+    assert!(is_tier4_forbidden_package("com.android.settings"));
+    assert!(is_tier4_forbidden_package("com.x8bit.bitwarden"));
+    assert!(is_tier4_forbidden_package("com.topjohnwu.magisk"));
+    assert!(is_tier4_forbidden_package("com.example.mybank.app"));
+    assert!(is_tier4_forbidden_package("com.acme.wallet"));
+    assert!(!is_tier4_forbidden_package("com.booking"));
+    assert!(!is_tier4_forbidden_package("org.telegram.messenger"));
+
+    assert!(validate_draft_intent_uri("geo:35.6812,139.7671?q=ramen").is_ok());
+    assert!(validate_draft_intent_uri("https://nonbiri.dev/pockd").is_ok());
+    assert!(validate_draft_intent_uri("tel:+15551234567").is_ok());
+    assert!(validate_draft_intent_uri("mailto:dev@example.com").is_ok());
+    assert!(validate_draft_intent_uri("smsto:+15551234567").is_ok());
+    assert!(validate_draft_intent_uri("javascript:alert(1)").is_err());
+    assert!(validate_draft_intent_uri("file:///etc/passwd").is_err());
+    assert!(validate_draft_intent_uri("intent://foo#Intent;end").is_err());
+
+    assert_eq!(
+        sanitize_display_text("ok\u{202E}spoof\u{2066}end\x07", 64, false),
+        "okspoofend"
+    );
+
+    assert!(parse_request("{\"cmd\":\"phone_rpc\",\"op\":\"device.state\",\"extra\":1}").is_err());
+    assert!(parse_request("{\"cmd\":\"phone_rpc\",\"op\":\"unknown.op\"}").is_err());
+    assert!(parse_request(
+        "{\"cmd\":\"phone_rpc\",\"op\":\"intent.open\",\"params\":{\"action\":\"call\",\"uri\":\"tel:123\"}}"
+    )
+    .is_err());
+    let valid_rpc = parse_request(
+        "{\"cmd\":\"phone_rpc\",\"op\":\"device.state\",\"params\":{},\"timeout_sec\":30,\"wait\":false,\"session\":\"work\"}",
+    )
+    .unwrap();
+    assert_eq!(valid_rpc.phone_rpc.as_ref().unwrap().op, "device.state");
+    assert!(!valid_rpc.phone_rpc.as_ref().unwrap().wait);
+
+    assert!(
+        parse_bridge_rpc_reply("{\"id\":\"rpc-1\",\"status\":\"approved\",\"unknown\":1}").is_err()
+    );
+    assert!(parse_bridge_rpc_reply("{\"id\":\"rpc-1\",\"status\":\"bogus\"}").is_err());
+    let reply = parse_bridge_rpc_reply(
+        "{\"id\":\"rpc-abc-1\",\"status\":\"approved\",\"data\":{\"percent\":85}}",
+    )
+    .unwrap();
+    assert_eq!(reply.status, "approved");
+
+    let stage = parse_phone_stage_write("0123456789abcdef png 1024").unwrap();
+    assert_eq!(stage.file_name, "0123456789abcdef.png");
+    assert!(parse_phone_stage_write("nothex png 1024").is_err());
+    assert!(parse_phone_stage_write("0123456789abcdef sh 1024").is_err());
+
+    assert!(parse_phone_control_command(
+        "lease_grant {\"categories\":[\"ui\"],\"packages\":[\"com.x8bit.bitwarden\"]}"
+    )
+    .is_err());
+    assert!(parse_phone_control_command("enable {\"enabled\":true,\"bad\":1}").is_err());
+
+    let mut engine = PhonePolicyEngine::new();
+    engine.set_enabled(true, None);
+    assert!(engine
+        .enabled_categories
+        .contains(&PhoneCategory::Telemetry));
+    assert!(engine.enabled_categories.contains(&PhoneCategory::Notify));
+    assert!(!engine.enabled_categories.contains(&PhoneCategory::Intents));
+    engine.set_enabled(false, None);
+
+    let rpc_state = parse_request("{\"cmd\":\"phone_rpc\",\"op\":\"device.state\"}")
+        .unwrap()
+        .phone_rpc
+        .unwrap();
+    let err = engine.evaluate_rpc(&rpc_state, 1000, 1000).unwrap_err();
+    assert_eq!(err.code, "E_DISABLED");
+
+    let mut cats = BTreeSet::new();
+    cats.insert(PhoneCategory::Telemetry);
+    cats.insert(PhoneCategory::Intents);
+    cats.insert(PhoneCategory::Clipboard);
+    engine.set_enabled(true, Some(cats));
+    assert!(engine.evaluate_rpc(&rpc_state, 1000, 1000).is_ok());
+
+    let rpc_clip = parse_request("{\"cmd\":\"phone_rpc\",\"op\":\"clipboard.read\"}")
+        .unwrap()
+        .phone_rpc
+        .unwrap();
+    assert_eq!(
+        engine.evaluate_rpc(&rpc_clip, 1000, 1000).unwrap_err().code,
+        "E_NO_LEASE"
+    );
+
+    let mut lease_cats = BTreeSet::new();
+    lease_cats.insert(PhoneCategory::Clipboard);
+    let lease = engine
+        .grant_lease(
+            LeaseGrantRequest {
+                categories: lease_cats,
+                packages: BTreeSet::new(),
+                ttl_sec: 60,
+                max_calls: 2,
+                revoke_on_screen_lock: true,
+                chat_scope: None,
+                location_precision: None,
+            },
+            1000,
+        )
+        .unwrap();
+    let dec = engine.evaluate_rpc(&rpc_clip, 1000, 2000).unwrap();
+    assert_eq!(dec.lease_id, lease.id);
+    assert!(dec.requires_approval);
+    assert!(engine.evaluate_rpc(&rpc_clip, 1000, 3000).is_ok());
+    assert_eq!(
+        engine.evaluate_rpc(&rpc_clip, 1000, 4000).unwrap_err().code,
+        "E_NO_LEASE"
+    );
+
+    let mut lease2_cats = BTreeSet::new();
+    lease2_cats.insert(PhoneCategory::Clipboard);
+    engine
+        .grant_lease(
+            LeaseGrantRequest {
+                categories: lease2_cats,
+                packages: BTreeSet::new(),
+                ttl_sec: 300,
+                max_calls: 10,
+                revoke_on_screen_lock: true,
+                chat_scope: None,
+                location_precision: None,
+            },
+            5000,
+        )
+        .unwrap();
+    let rpc_t4 = parse_request(
+        "{\"cmd\":\"phone_rpc\",\"op\":\"intent.open\",\"params\":{\"action\":\"view\",\"uri\":\"https://example.com\",\"package\":\"com.x8bit.bitwarden\"}}",
+    )
+    .unwrap()
+    .phone_rpc
+    .unwrap();
+    assert!(
+        !engine
+            .evaluate_rpc(&rpc_t4, 1000, 6000)
+            .unwrap_err()
+            .circuit_breaker_tripped
+    );
+    assert!(
+        !engine
+            .evaluate_rpc(&rpc_t4, 1000, 7000)
+            .unwrap_err()
+            .circuit_breaker_tripped
+    );
+    let third = engine.evaluate_rpc(&rpc_t4, 1000, 8000).unwrap_err();
+    assert_eq!(third.code, "E_TIER4_FORBIDDEN");
+    assert!(third.circuit_breaker_tripped);
+    assert!(engine.leases.is_empty());
+
+    let mut rec1 = PhoneAuditRecord {
+        seq: 1,
+        ts: 100,
+        prev_hash: GENESIS_AUDIT_HASH.to_string(),
+        event: "rpc_dispatched".to_string(),
+        op: "device.state".to_string(),
+        tier: 0,
+        decision: "dispatched".to_string(),
+        code: String::new(),
+        caller_pid: 42,
+        caller_comm: "claude".to_string(),
+        package: String::new(),
+        lease_id: String::new(),
+        tainted: false,
+        redactions: 0,
+        hash: String::new(),
+    };
+    rec1.hash = rec1.compute_hash();
+    let mut rec2 = PhoneAuditRecord {
+        seq: 2,
+        ts: 101,
+        prev_hash: rec1.hash.clone(),
+        event: "rpc_reply".to_string(),
+        op: "device.state".to_string(),
+        tier: 0,
+        decision: "approved".to_string(),
+        code: String::new(),
+        caller_pid: 42,
+        caller_comm: "claude".to_string(),
+        package: String::new(),
+        lease_id: String::new(),
+        tainted: false,
+        redactions: 0,
+        hash: String::new(),
+    };
+    rec2.hash = rec2.compute_hash();
+    let parsed1 = parse_audit_record_line(&rec1.to_json()).unwrap();
+    let parsed2 = parse_audit_record_line(&rec2.to_json()).unwrap();
+    assert!(verify_audit_chain(&[parsed1.clone(), parsed2.clone()]));
+    let mut tampered = parsed2;
+    tampered.decision = "denied".to_string();
+    assert!(!verify_audit_chain(&[parsed1, tampered]));
+}
+
+#[test]
+fn phone_otp_scrubber_redacts_secrets_and_preserves_normal_numbers() {
+    use pockd_protocol::json::parse_json;
+    use pockd_protocol::phone_scrub::{scrub_json_value, scrub_text};
+
+    let pem_hdr = format!("{}PRIVATE KEY-----", "-----BEGIN ");
+    let pem_ftr = format!("{}PRIVATE KEY-----", "-----END ");
+    let pem_sample = format!("key:\n{pem_hdr}\nMIIBVQIBADANBgkqhkiG9w0\n{pem_ftr}\ndone");
+    let (pem_out, pem_counts) = scrub_text(&pem_sample);
+    assert!(pem_out.contains("[REDACTED:PRIVATE_KEY]"));
+    assert!(!pem_out.contains("MIIBVQIBADANBgkqhkiG9w0"));
+    assert_eq!(pem_counts.get("PRIVATE_KEY"), Some(&1));
+
+    let jwt = format!(
+        "{}.{}.{}",
+        "eyJhbGciOiJIUzI1NiJ9",
+        "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+        "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    );
+    let (jwt_out, jwt_counts) = scrub_text(&format!("token={jwt}"));
+    assert!(jwt_out.contains("[REDACTED:JWT]"));
+    assert!(!jwt_out.contains("eyJhbGciOiJIUzI1NiJ9"));
+    assert_eq!(jwt_counts.get("JWT"), Some(&1));
+
+    let api_tok = format!("{}{}", "sk-", "proj-1234567890abcdefghij123456");
+    let gh_tok = format!("{}{}", "ghp_", "0123456789abcdefghijklmnopqrstuvwxyz");
+    let (key_out, key_counts) = scrub_text(&format!("use {api_tok} and {gh_tok}"));
+    assert!(!key_out.contains("1234567890abcdefghij"));
+    assert!(!key_out.contains("0123456789abcdefghijklmnopqrstuvwxyz"));
+    assert_eq!(key_counts.get("SECRET"), Some(&2));
+
+    let pan = ["4532", "0151", "1283", "0366"].join(" ");
+    let not_pan = ["4532", "0151", "1283", "0365"].join(" ");
+    let (pan_out, pan_counts) = scrub_text(&format!("card {pan} ref {not_pan}"));
+    assert!(pan_out.contains("[REDACTED:PAN]"));
+    assert!(!pan_out.contains("4532 0151 1283 0366"));
+    assert!(pan_out.contains("4532 0151 1283 0365"));
+    assert_eq!(pan_counts.get("PAN"), Some(&1));
+
+    let (en_out, en_counts) = scrub_text("Your verification code is 482910. Do not share.");
+    assert!(en_out.contains("[REDACTED:OTP]"));
+    assert!(!en_out.contains("482910"));
+    assert_eq!(en_counts.get("OTP"), Some(&1));
+
+    let (split_out, split_counts) = scrub_text("Google G-849201 and OTP: 123-456");
+    assert!(!split_out.contains("849201"));
+    assert!(!split_out.contains("123-456"));
+    assert_eq!(split_counts.get("OTP"), Some(&2));
+
+    let (ru_out, ru_counts) = scrub_text("Код подтверждения: 739204 для входа");
+    assert!(ru_out.contains("[REDACTED:OTP]"));
+    assert!(!ru_out.contains("739204"));
+    assert_eq!(ru_counts.get("OTP"), Some(&1));
+
+    let (ja_out, ja_counts) = scrub_text("認証コードは 654321 です");
+    assert!(ja_out.contains("[REDACTED:OTP]"));
+    assert!(!ja_out.contains("654321"));
+    assert_eq!(ja_counts.get("OTP"), Some(&1));
+
+    let normal = "Meet at 14:30 in room 2045, budget is 12000 yen on 2026-12-16.";
+    let (normal_out, normal_counts) = scrub_text(normal);
+    assert_eq!(normal_out, normal);
+    assert!(normal_counts.is_empty());
+
+    let doc = parse_json(
+        "{\"package\":\"org.telegram.messenger\",\"messages\":[{\"sender\":\"Bot\",\"text\":\"Login code: 908172\"}]}",
+    )
+    .unwrap();
+    let (scrubbed_doc, counts) = scrub_json_value(&doc);
+    assert_eq!(counts.get("OTP"), Some(&1));
+    let serialized = pockd_protocol::json::serialize_json_value(&scrubbed_doc);
+    assert!(serialized.contains("[REDACTED:OTP]"));
+    assert!(!serialized.contains("908172"));
+
+    let cross_field_notif = parse_json(
+        "{\"notifications\":[{\"package\":\"com.google.android.apps.messaging\",\"conversation_id\":\"123456\",\"title\":\"Verification Code\",\"text\":\"482910\"},{\"package\":\"org.telegram.messenger\",\"conversation_id\":\"789012\",\"title\":\"Alice\",\"text\":\"Meet in room 2045\"}]}",
+    )
+    .unwrap();
+    let (scrubbed_notif, notif_counts) = scrub_json_value(&cross_field_notif);
+    assert_eq!(notif_counts.get("OTP"), Some(&1));
+    let notif_wire = pockd_protocol::json::serialize_json_value(&scrubbed_notif);
+    assert!(!notif_wire.contains("482910"));
+    assert!(notif_wire.contains("\"conversation_id\":\"123456\""));
+    assert!(notif_wire.contains("Meet in room 2045"));
+
+    let cross_node_tree = parse_json(
+        "{\"package\":\"com.example.authapp\",\"nodes\":[{\"id\":\"n1\",\"text\":\"Enter your 2FA code\"},{\"id\":\"n2\",\"text\":\"654321\"},{\"id\":\"n3\",\"desc\":\"123-456\"}]}",
+    )
+    .unwrap();
+    let (scrubbed_tree, tree_counts) = scrub_json_value(&cross_node_tree);
+    assert_eq!(tree_counts.get("OTP"), Some(&2));
+    let tree_wire = pockd_protocol::json::serialize_json_value(&scrubbed_tree);
+    assert!(!tree_wire.contains("654321"));
+    assert!(!tree_wire.contains("123-456"));
+    assert!(tree_wire.contains("\"id\":\"n2\""));
+
+    let split_chat = parse_json(
+        "{\"package\":\"org.telegram.messenger\",\"conversation_id\":\"555666\",\"title\":\"Telegram\",\"messages\":[{\"sender\":\"Telegram\",\"text\":\"Login verification code follows\"},{\"sender\":\"Telegram\",\"text\":\"918273\"}]}",
+    )
+    .unwrap();
+    let (scrubbed_chat, chat_counts) = scrub_json_value(&split_chat);
+    assert_eq!(chat_counts.get("OTP"), Some(&1));
+    let chat_wire = pockd_protocol::json::serialize_json_value(&scrubbed_chat);
+    assert!(!chat_wire.contains("918273"));
+    assert!(chat_wire.contains("\"conversation_id\":\"555666\""));
+}
+
+#[test]
+fn phone_chat_scoped_reply_and_taint_latch_enforcement() {
+    use pockd_protocol::bridge::parse_request;
+    use pockd_protocol::phone::{
+        parse_phone_control_command, ChatScopeLease, LeaseGrantRequest, PhoneCategory,
+        PhonePolicyEngine,
+    };
+    use std::collections::BTreeSet;
+
+    assert!(parse_phone_control_command(
+        "lease_grant {\"categories\":[\"chat\"],\"packages\":[\"org.telegram.messenger\"],\"chat_scope\":{\"package\":\"com.x8bit.bitwarden\",\"conversation_id\":\"c1\",\"max_messages\":3}}"
+    )
+    .is_err());
+
+    let mut engine = PhonePolicyEngine::new();
+    let mut cats = BTreeSet::new();
+    cats.insert(PhoneCategory::Notify);
+    cats.insert(PhoneCategory::Chat);
+    cats.insert(PhoneCategory::Intents);
+    engine.set_enabled(true, Some(cats));
+
+    let rpc_notify = parse_request("{\"cmd\":\"phone_rpc\",\"op\":\"notify.list\"}")
+        .unwrap()
+        .phone_rpc
+        .unwrap();
+    assert_eq!(
+        engine
+            .evaluate_rpc(&rpc_notify, 1000, 1000)
+            .unwrap_err()
+            .code,
+        "E_NO_LEASE"
+    );
+
+    let mut lease_cats = BTreeSet::new();
+    lease_cats.insert(PhoneCategory::Chat);
+    lease_cats.insert(PhoneCategory::Notify);
+    let mut pkgs = BTreeSet::new();
+    pkgs.insert("org.telegram.messenger".to_string());
+    engine
+        .grant_lease(
+            LeaseGrantRequest {
+                categories: lease_cats,
+                packages: pkgs,
+                ttl_sec: 300,
+                max_calls: 20,
+                revoke_on_screen_lock: true,
+                chat_scope: Some(ChatScopeLease {
+                    package: "org.telegram.messenger".to_string(),
+                    conversation_id: "conv_42".to_string(),
+                    max_messages: 2,
+                    used_messages: 0,
+                }),
+                location_precision: None,
+            },
+            1000,
+        )
+        .unwrap();
+
+    let rpc_draft = parse_request(
+        "{\"cmd\":\"phone_rpc\",\"op\":\"chat.reply\",\"params\":{\"package\":\"org.telegram.messenger\",\"conversation_id\":\"conv_42\",\"text\":\"On my way\"}}",
+    )
+    .unwrap()
+    .phone_rpc
+    .unwrap();
+    let draft_dec = engine.evaluate_rpc(&rpc_draft, 1000, 2000).unwrap();
+    assert!(draft_dec.requires_approval);
+    assert!(!draft_dec.auto_reply);
+
+    let rpc_auto = parse_request(
+        "{\"cmd\":\"phone_rpc\",\"op\":\"chat.reply\",\"params\":{\"package\":\"org.telegram.messenger\",\"conversation_id\":\"conv_42\",\"text\":\"See you\",\"mode\":\"auto\"},\"session\":\"writer\"}",
+    )
+    .unwrap()
+    .phone_rpc
+    .unwrap();
+    let auto_dec = engine.evaluate_rpc(&rpc_auto, 1000, 3000).unwrap();
+    assert!(!auto_dec.requires_approval);
+    assert!(auto_dec.auto_reply);
+
+    engine.arm_taint(1000, "org.telegram.messenger", "conv_42", "chat.read", 3500);
+    let same_conv_dec = engine.evaluate_rpc(&rpc_auto, 1000, 4000).unwrap();
+    assert!(same_conv_dec.auto_reply);
+
+    assert_eq!(
+        engine.evaluate_rpc(&rpc_auto, 1000, 4500).unwrap_err().code,
+        "E_NO_SCOPED_CHAT_LEASE"
+    );
+
+    let mut lease2_cats = BTreeSet::new();
+    lease2_cats.insert(PhoneCategory::Chat);
+    let mut pkgs2 = BTreeSet::new();
+    pkgs2.insert("org.telegram.messenger".to_string());
+    engine
+        .grant_lease(
+            LeaseGrantRequest {
+                categories: lease2_cats,
+                packages: pkgs2,
+                ttl_sec: 300,
+                max_calls: 10,
+                revoke_on_screen_lock: true,
+                chat_scope: Some(ChatScopeLease {
+                    package: "org.telegram.messenger".to_string(),
+                    conversation_id: "conv_42".to_string(),
+                    max_messages: 5,
+                    used_messages: 0,
+                }),
+                location_precision: None,
+            },
+            70_000,
+        )
+        .unwrap();
+
+    engine.arm_taint(
+        1000,
+        "org.telegram.messenger",
+        "conv_99",
+        "chat.read",
+        70_100,
+    );
+    assert_eq!(
+        engine
+            .evaluate_rpc(&rpc_auto, 1000, 70_200)
+            .unwrap_err()
+            .code,
+        "E_CROSS_APP_TAINT"
+    );
+
+    engine.arm_taint(1000, "com.whatsapp", "wa_1", "chat.read", 130_000);
+    engine.arm_taint(
+        1000,
+        "org.telegram.messenger",
+        "conv_42",
+        "chat.read",
+        130_050,
+    );
+    assert_eq!(
+        engine
+            .evaluate_rpc(&rpc_auto, 1000, 130_100)
+            .unwrap_err()
+            .code,
+        "E_CROSS_APP_TAINT"
+    );
+    let tainted_draft = engine.evaluate_rpc(&rpc_draft, 1000, 130_200).unwrap();
+    assert!(tainted_draft.requires_approval);
+    assert!(tainted_draft.requires_biometric);
+    assert!(tainted_draft.taint.active);
+
+    let rpc_intent = parse_request(
+        "{\"cmd\":\"phone_rpc\",\"op\":\"intent.open\",\"params\":{\"action\":\"view\",\"uri\":\"https://example.com\"},\"session\":\"other-session\"}",
+    )
+    .unwrap()
+    .phone_rpc
+    .unwrap();
+    let tainted_intent = engine.evaluate_rpc(&rpc_intent, 1000, 130_300).unwrap();
+    assert!(tainted_intent.requires_approval);
+
+    for uid in 2000u32..2100u32 {
+        engine.arm_taint(uid, "com.whatsapp", "c1", "chat.read", 140_000 + uid as i64);
+    }
+    assert!(engine.taints.len() <= pockd_protocol::phone::MAX_TAINT_ENTRIES);
+}
+
+#[test]
+fn phone_ui_toctou_flag_secure_approval_lock_and_biometric_attestation() {
+    use pockd_protocol::bridge::parse_request;
+    use pockd_protocol::json::parse_json;
+    use pockd_protocol::phone::{
+        parse_biometric_attestation, parse_dumpsys_window_secure, LeaseGrantRequest, PhoneCategory,
+        PhonePolicyEngine, SecureWindowProbe,
+    };
+    use std::collections::BTreeSet;
+
+    assert!(parse_request(
+        "{\"cmd\":\"phone_rpc\",\"op\":\"ui.swipe\",\"params\":{\"expected_package\":\"com.booking\",\"window_generation\":7,\"x1\":500,\"y1\":500,\"x2\":505,\"y2\":505}}"
+    )
+    .is_err());
+    let valid_swipe = parse_request(
+        "{\"cmd\":\"phone_rpc\",\"op\":\"ui.swipe\",\"params\":{\"expected_package\":\"com.booking\",\"window_generation\":7,\"x1\":500,\"y1\":900,\"x2\":500,\"y2\":300}}",
+    )
+    .unwrap()
+    .phone_rpc
+    .unwrap();
+
+    let mut engine = PhonePolicyEngine::new();
+    let mut cats = BTreeSet::new();
+    cats.insert(PhoneCategory::Ui);
+    engine.set_enabled(true, Some(cats));
+
+    let mut lease_cats = BTreeSet::new();
+    lease_cats.insert(PhoneCategory::Ui);
+    let mut pkgs = BTreeSet::new();
+    pkgs.insert("com.booking".to_string());
+    engine
+        .grant_lease(
+            LeaseGrantRequest {
+                categories: lease_cats,
+                packages: pkgs,
+                ttl_sec: 300,
+                max_calls: 30,
+                revoke_on_screen_lock: true,
+                chat_scope: None,
+                location_precision: None,
+            },
+            1000,
+        )
+        .unwrap();
+
+    let tap_req = parse_request(
+        "{\"cmd\":\"phone_rpc\",\"op\":\"ui.tap\",\"params\":{\"expected_package\":\"com.booking\",\"window_generation\":7,\"x\":540,\"y\":600}}",
+    )
+    .unwrap()
+    .phone_rpc
+    .unwrap();
+    assert_eq!(
+        engine.evaluate_rpc(&tap_req, 1000, 2000).unwrap_err().code,
+        "E_TOCTOU_NO_SNAPSHOT"
+    );
+
+    engine.record_ui_window("com.booking", 7, true, 2100);
+    assert_eq!(
+        engine
+            .evaluate_rpc(&tap_req, 1000, 65_000)
+            .unwrap_err()
+            .code,
+        "E_PROTECTED_WINDOW"
+    );
+
+    engine.record_ui_window("com.booking", 8, false, 66_000);
+    assert_eq!(
+        engine
+            .evaluate_rpc(&tap_req, 1000, 130_000)
+            .unwrap_err()
+            .code,
+        "E_TOCTOU_STALE"
+    );
+
+    engine.record_ui_window("com.booking", 8, false, 130_500);
+    assert_eq!(
+        engine
+            .evaluate_rpc(&tap_req, 1000, 131_000)
+            .unwrap_err()
+            .code,
+        "E_TOCTOU_WINDOW_CHANGED"
+    );
+
+    engine.record_ui_window("com.booking", 7, false, 195_000);
+    let ok_dec = engine.evaluate_rpc(&tap_req, 1000, 196_000).unwrap();
+    assert!(!ok_dec.requires_approval);
+    assert!(!ok_dec.requires_biometric);
+
+    engine.approval_ui_active = true;
+    assert_eq!(
+        engine
+            .evaluate_rpc(&tap_req, 1000, 197_000)
+            .unwrap_err()
+            .code,
+        "E_APPROVAL_ACTIVE"
+    );
+    engine.approval_ui_active = false;
+
+    engine.record_ui_window("com.booking", 7, false, 259_000);
+    let pay_tap = parse_request(
+        "{\"cmd\":\"phone_rpc\",\"op\":\"ui.tap\",\"params\":{\"expected_package\":\"com.booking\",\"window_generation\":7,\"text\":\"Complete Booking\"}}",
+    )
+    .unwrap()
+    .phone_rpc
+    .unwrap();
+    let pay_dec = engine.evaluate_rpc(&pay_tap, 1000, 260_000).unwrap();
+    assert!(pay_dec.requires_approval);
+    assert!(pay_dec.requires_biometric);
+
+    engine.arm_taint(1000, "com.whatsapp", "wa_1", "chat.read", 260_500);
+    let tainted_swipe = engine.evaluate_rpc(&valid_swipe, 1000, 261_000).unwrap();
+    assert!(tainted_swipe.requires_approval);
+    assert!(tainted_swipe.requires_biometric);
+
+    assert!(parse_biometric_attestation(None, "rpc-1", "ui.tap", "nonce123").is_err());
+    let unsigned_dc = parse_json(
+        "{\"alg\":\"DEVICE_CREDENTIAL\",\"rpc_id\":\"rpc-1\",\"op\":\"ui.tap\",\"nonce\":\"nonce123\",\"validity_sec\":0}",
+    )
+    .unwrap();
+    assert!(
+        parse_biometric_attestation(Some(&unsigned_dc), "rpc-1", "ui.tap", "nonce123").is_err()
+    );
+    let bad_nonce = parse_json(
+        "{\"alg\":\"ES256\",\"rpc_id\":\"rpc-1\",\"op\":\"ui.tap\",\"nonce\":\"wrong\",\"validity_sec\":0,\"pubkey_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\",\"sig_b64\":\"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\"}",
+    )
+    .unwrap();
+    assert!(parse_biometric_attestation(Some(&bad_nonce), "rpc-1", "ui.tap", "nonce123").is_err());
+    let bad_op = parse_json(
+        "{\"alg\":\"ES256\",\"rpc_id\":\"rpc-1\",\"op\":\"chat.reply\",\"nonce\":\"nonce123\",\"validity_sec\":0,\"pubkey_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\",\"sig_b64\":\"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\"}",
+    )
+    .unwrap();
+    assert!(parse_biometric_attestation(Some(&bad_op), "rpc-1", "ui.tap", "nonce123").is_err());
+    let bad_val = parse_json(
+        "{\"alg\":\"ES256\",\"rpc_id\":\"rpc-1\",\"op\":\"ui.tap\",\"nonce\":\"nonce123\",\"validity_sec\":30,\"pubkey_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\",\"sig_b64\":\"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\"}",
+    )
+    .unwrap();
+    assert!(parse_biometric_attestation(Some(&bad_val), "rpc-1", "ui.tap", "nonce123").is_err());
+    let good_att = parse_json(
+        "{\"alg\":\"ES256\",\"rpc_id\":\"rpc-1\",\"op\":\"ui.tap\",\"nonce\":\"nonce123\",\"validity_sec\":0,\"pubkey_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\",\"sig_b64\":\"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\"}",
+    )
+    .unwrap();
+    assert!(parse_biometric_attestation(Some(&good_att), "rpc-1", "ui.tap", "nonce123").is_ok());
+
+    let dumpsys_clear = "\
+  Window #0 Window{aaa u0 StatusBar}:\n\
+    mAttrs={ty=STATUS_BAR fl=LAYOUT_IN_SCREEN}\n\
+    isOnScreen=true\n\
+    isVisible=true\n\
+  Window #1 Window{bbb u0 com.booking/Main}:\n\
+    mAttrs={ty=BASE_APPLICATION fl=LAYOUT_IN_SCREEN HARDWARE_ACCELERATED}\n\
+    isOnScreen=true\n\
+    isVisible=true\n\
+  Window #2 Window{ccc u0 com.bank/Hidden}:\n\
+    mAttrs={ty=BASE_APPLICATION fl=LAYOUT_IN_SCREEN SECURE}\n\
+    isOnScreen=false\n\
+    isVisible=false\n";
+    assert_eq!(
+        parse_dumpsys_window_secure(dumpsys_clear),
+        SecureWindowProbe::Clear
+    );
+
+    let dumpsys_sec = "\
+  Window #1 Window{bbb u0 com.example.secure/Auth}:\n\
+    mAttrs={ty=BASE_APPLICATION\n\
+      fl=LAYOUT_IN_SCREEN SECURE HARDWARE_ACCELERATED}\n\
+    isOnScreen=true\n\
+    isVisible=true\n";
+    assert!(matches!(
+        parse_dumpsys_window_secure(dumpsys_sec),
+        SecureWindowProbe::SecureVisible { .. }
+    ));
+
+    let dumpsys_hex_sec = "\
+  Window #0 Window{ddd u0 com.example.hex/Screen}:\n\
+    mAttrs={ty=BASE_APPLICATION fl=0x81012000}\n\
+    mViewVisibility=0x0 mHasSurface=true\n";
+    assert!(matches!(
+        parse_dumpsys_window_secure(dumpsys_hex_sec),
+        SecureWindowProbe::SecureVisible { .. }
+    ));
+
+    assert!(matches!(
+        parse_dumpsys_window_secure(""),
+        SecureWindowProbe::Unavailable(_)
+    ));
+}
+
+#[test]
+fn phone_location_precision_and_appfunctions_pep() {
+    use pockd_protocol::bridge::parse_request;
+    use pockd_protocol::phone::{
+        parse_phone_control_command, LeaseGrantRequest, PhoneCategory, PhonePolicyEngine,
+    };
+    use std::collections::BTreeSet;
+
+    assert!(parse_phone_control_command(
+        "lease_grant {\"categories\":[\"location\"],\"location_precision\":\"pinpoint\"}"
+    )
+    .is_err());
+
+    let mut engine = PhonePolicyEngine::new();
+    let mut cats = BTreeSet::new();
+    cats.insert(PhoneCategory::Location);
+    cats.insert(PhoneCategory::AppFunctions);
+    engine.set_enabled(true, Some(cats));
+
+    let mut loc_cats = BTreeSet::new();
+    loc_cats.insert(PhoneCategory::Location);
+    engine
+        .grant_lease(
+            LeaseGrantRequest {
+                categories: loc_cats,
+                packages: BTreeSet::new(),
+                ttl_sec: 300,
+                max_calls: 10,
+                revoke_on_screen_lock: true,
+                chat_scope: None,
+                location_precision: Some("coarse".to_string()),
+            },
+            1000,
+        )
+        .unwrap();
+
+    let coarse_req = parse_request(
+        "{\"cmd\":\"phone_rpc\",\"op\":\"location.get\",\"params\":{\"precision\":\"coarse\"}}",
+    )
+    .unwrap()
+    .phone_rpc
+    .unwrap();
+    let coarse_dec = engine.evaluate_rpc(&coarse_req, 1000, 2000).unwrap();
+    assert_eq!(coarse_dec.location_precision, "coarse");
+
+    let fine_req = parse_request(
+        "{\"cmd\":\"phone_rpc\",\"op\":\"location.get\",\"params\":{\"precision\":\"fine\"}}",
+    )
+    .unwrap()
+    .phone_rpc
+    .unwrap();
+    assert_eq!(
+        engine.evaluate_rpc(&fine_req, 1000, 3000).unwrap_err().code,
+        "E_LOCATION_PRECISION_DENIED"
+    );
+
+    let mut af_cats = BTreeSet::new();
+    af_cats.insert(PhoneCategory::AppFunctions);
+    let mut pkgs = BTreeSet::new();
+    pkgs.insert("com.google.android.apps.maps".to_string());
+    engine
+        .grant_lease(
+            LeaseGrantRequest {
+                categories: af_cats,
+                packages: pkgs,
+                ttl_sec: 300,
+                max_calls: 10,
+                revoke_on_screen_lock: true,
+                chat_scope: None,
+                location_precision: None,
+            },
+            4000,
+        )
+        .unwrap();
+
+    let af_exec = parse_request(
+        "{\"cmd\":\"phone_rpc\",\"op\":\"appfunction.execute\",\"params\":{\"package\":\"com.google.android.apps.maps\",\"function_id\":\"maps.search\",\"arguments\":{\"query\":\"ramen\"}}}",
+    )
+    .unwrap()
+    .phone_rpc
+    .unwrap();
+    let af_dec = engine.evaluate_rpc(&af_exec, 1000, 5000).unwrap();
+    assert!(af_dec.requires_approval);
+    assert!(af_dec.requires_biometric);
+}

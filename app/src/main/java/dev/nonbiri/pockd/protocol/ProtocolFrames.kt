@@ -62,6 +62,9 @@ data class DaemonStatus(
     val usbRevision: Long = 0L,
     val usbUevents: Boolean = false,
     val workspaceTabs: Int = 0,
+    val phoneControlEnabled: Boolean = false,
+    val phoneLeases: Int = 0,
+    val phonePendingRpcs: Int = 0,
 ) {
     val isRunning: Boolean get() = state == STATE_RUNNING || state == STATE_HOST_PTY
 
@@ -291,6 +294,29 @@ sealed class DaemonEvent {
         override val timestamp: Long,
     ) : DaemonEvent()
 
+    data class PhoneRpc(
+        val request: PhoneRpcRequestEvent,
+        override val timestamp: Long,
+    ) : DaemonEvent()
+
+    data class PhoneRpcClosed(
+        val id: String,
+        val status: String,
+        override val timestamp: Long,
+    ) : DaemonEvent()
+
+    data class PhoneKill(
+        val revokedLeases: Int,
+        val cancelledRpcs: Int,
+        override val timestamp: Long,
+    ) : DaemonEvent()
+
+    data class PhoneCircuitBreaker(
+        val targetPackage: String,
+        val callerComm: String,
+        override val timestamp: Long,
+    ) : DaemonEvent()
+
     data class Unsupported(val name: String, override val timestamp: Long) : DaemonEvent()
 }
 
@@ -324,6 +350,10 @@ object ProtocolFrames {
     const val EVENT_FOCUS_APP: String = "focus_app"
     const val EVENT_USB: String = "usb"
     const val EVENT_SHOW_QR: String = "show_qr"
+    const val EVENT_PHONE_RPC: String = "phone_rpc"
+    const val EVENT_PHONE_RPC_CLOSED: String = "phone_rpc_closed"
+    const val EVENT_PHONE_KILL: String = "phone_kill"
+    const val EVENT_PHONE_CIRCUIT_BREAKER: String = "phone_circuit_breaker"
 
     const val MAX_USB_GRANTS: Int = 8
     const val USB_KIND_USBFS: String = "usbfs"
@@ -1616,6 +1646,9 @@ object ProtocolFrames {
             usbRevision = json.optLong("usb_revision", 0L).coerceAtLeast(0L),
             usbUevents = json.optBoolean("usb_uevents", false),
             workspaceTabs = json.optInt("workspace_tabs", 0).coerceIn(0, MAX_WORKSPACE_TABS),
+            phoneControlEnabled = json.optBoolean("phone_control_enabled", false),
+            phoneLeases = json.optInt("phone_leases", 0).coerceAtLeast(0),
+            phonePendingRpcs = json.optInt("phone_pending_rpcs", 0).coerceAtLeast(0),
         )
     }
 
@@ -1821,6 +1854,38 @@ object ProtocolFrames {
                         timestamp = timestamp,
                     )
                 }
+            }
+
+            EVENT_PHONE_RPC -> {
+                val parsed = PhoneControlProtocol.parsePhoneRpcObject(json, timestamp)
+                DaemonEvent.PhoneRpc(request = parsed, timestamp = timestamp)
+            }
+
+            EVENT_PHONE_RPC_CLOSED -> {
+                val id = json.optString("id", "")
+                if (!isValidTag(id)) {
+                    throw ProtocolException("phone_rpc_closed carries an invalid id")
+                }
+                DaemonEvent.PhoneRpcClosed(
+                    id = id,
+                    status = json.optString("status", ""),
+                    timestamp = timestamp,
+                )
+            }
+
+            EVENT_PHONE_KILL -> DaemonEvent.PhoneKill(
+                revokedLeases = json.optInt("revoked_leases", 0).coerceAtLeast(0),
+                cancelledRpcs = json.optInt("cancelled_rpcs", 0).coerceAtLeast(0),
+                timestamp = timestamp,
+            )
+
+            EVENT_PHONE_CIRCUIT_BREAKER -> {
+                val caller = json.optJSONObject("caller")
+                DaemonEvent.PhoneCircuitBreaker(
+                    targetPackage = json.optString("package", ""),
+                    callerComm = caller?.optString("comm", "").orEmpty(),
+                    timestamp = timestamp,
+                )
             }
 
             else -> DaemonEvent.Unsupported(name, timestamp)

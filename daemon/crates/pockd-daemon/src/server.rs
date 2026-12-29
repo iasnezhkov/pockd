@@ -29,6 +29,7 @@ use pockd_protocol::handoff::parse_write as parse_handoff_write;
 use pockd_protocol::json::{json_bool, json_number, json_quote};
 use pockd_protocol::log_sink::LogSink;
 use pockd_protocol::mount_plan::parent_directory;
+use pockd_protocol::phone::PhonePolicyEngine;
 use pockd_protocol::proc_util::{
     clear_signal_stop_fd, get_errno, set_errno, set_signal_stop_fd, signal_stop_fd,
 };
@@ -69,6 +70,8 @@ use crate::io_util::{
     set_nonblocking, set_send_timeout, set_tcp_nodelay, write_all_socket, ExactReadResult,
     LineReadResult,
 };
+use crate::phone_audit::PhoneAuditLog;
+use crate::phone_server::PendingPhoneRpcState;
 
 pub const MAX_CLIENTS: usize = 32;
 pub const MAX_UNAUTH_CLIENTS: usize = 8;
@@ -147,6 +150,8 @@ pub struct RateLimiters {
     pub keep_awake: TokenBucket,
     pub show_qr: TokenBucket,
     pub handoff_write: TokenBucket,
+    pub phone_stage_write: TokenBucket,
+    pub phone_poll: TokenBucket,
 }
 
 impl Default for RateLimiters {
@@ -159,6 +164,8 @@ impl Default for RateLimiters {
             keep_awake: TokenBucket::new(3.0, 1.0),
             show_qr: TokenBucket::new(2.0, 0.2),
             handoff_write: TokenBucket::new(4.0, 0.5),
+            phone_stage_write: TokenBucket::new(6.0, 1.0),
+            phone_poll: TokenBucket::new(20.0, 5.0),
         }
     }
 }
@@ -255,6 +262,13 @@ pub struct DaemonInner {
     pub pending_asks: Mutex<BTreeMap<String, PendingAskState>>,
     pub pending_asks_cv: Condvar,
     pub next_ask_id: AtomicU64,
+    pub phone_policy: Mutex<PhonePolicyEngine>,
+    pub phone_audit: Mutex<PhoneAuditLog>,
+    pub pinned_attestation_pubkey: Mutex<Option<Vec<u8>>>,
+    pub pending_phone_rpcs: Mutex<BTreeMap<String, PendingPhoneRpcState>>,
+    pub pending_phone_rpcs_cv: Condvar,
+    pub next_phone_rpc_id: AtomicU64,
+    pub phone_rpc_bridge_fds: Mutex<BTreeMap<u64, i32>>,
     pub last_focus_ms: Mutex<i64>,
     pub focus_helper_active: Arc<AtomicBool>,
     pub focus_helper_thread: Mutex<Option<JoinHandle<()>>>,
@@ -370,6 +384,9 @@ impl Daemon {
             periodic_in_flight: false,
             generation: 0,
         };
+        let phone_audit = PhoneAuditLog::open(&config.state_dir);
+        let pinned_attestation_pubkey =
+            crate::phone_server::load_pinned_attestation_pubkey(&config.state_dir);
         let runtime = ContainerRuntime::new(config.runtime.clone());
 
         let inner = Arc::new(DaemonInner {
@@ -393,6 +410,13 @@ impl Daemon {
             pending_asks: Mutex::new(BTreeMap::new()),
             pending_asks_cv: Condvar::new(),
             next_ask_id: AtomicU64::new(1),
+            phone_policy: Mutex::new(PhonePolicyEngine::new()),
+            phone_audit: Mutex::new(phone_audit),
+            pinned_attestation_pubkey: Mutex::new(pinned_attestation_pubkey),
+            pending_phone_rpcs: Mutex::new(BTreeMap::new()),
+            pending_phone_rpcs_cv: Condvar::new(),
+            next_phone_rpc_id: AtomicU64::new(1),
+            phone_rpc_bridge_fds: Mutex::new(BTreeMap::new()),
             last_focus_ms: Mutex::new(0),
             focus_helper_active: Arc::new(AtomicBool::new(false)),
             focus_helper_thread: Mutex::new(None),
@@ -620,6 +644,7 @@ impl DaemonInner {
         }
         self.event_bus.wake_all();
         self.pending_asks_cv.notify_all();
+        self.pending_phone_rpcs_cv.notify_all();
     }
 
     fn bind_tcp(&self) -> Result<(), String> {
@@ -694,6 +719,22 @@ impl DaemonInner {
         let parent = parent_directory(path);
         if !ensure_directory(&parent, 0o755) {
             return Err(format!("cannot create socket directory {parent}"));
+        }
+        if chown_gid.is_some() {
+            if let Ok(cparent) = CString::new(parent.as_str()) {
+                let pfd = unsafe {
+                    libc::open(
+                        cparent.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if pfd >= 0 {
+                    unsafe {
+                        libc::fchmod(pfd, 0o755);
+                        libc::close(pfd);
+                    }
+                }
+            }
         }
         let cpath = CString::new(path).map_err(|_| format!("invalid unix path {path}"))?;
         let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
@@ -996,6 +1037,7 @@ impl DaemonInner {
         }
 
         self.cancel_all_pending_asks("cancelled");
+        self.cancel_all_pending_phone_rpcs("E_STOPPING", "daemon shutting down", true);
         self.stop_usb_monitor();
         self.event_bus.wake_all();
 
@@ -1117,6 +1159,8 @@ impl DaemonInner {
         self.invalidate_kit_probe_cache();
         self.invalidate_stats_cache();
         self.cancel_all_pending_asks("cancelled");
+        let _ = self.phone_policy.lock().unwrap().trigger_kill();
+        self.cancel_all_pending_phone_rpcs("E_STOPPING", "container stopping", true);
         if self.config.runtime.host_pty_mode {
             return;
         }
@@ -1251,6 +1295,7 @@ impl DaemonInner {
             .as_ref()
             .map(|s| s.tabs.len())
             .unwrap_or(0);
+        let (phone_enabled, phone_leases, phone_pending) = self.phone_status_summary();
 
         let session_names: Vec<String> = self.sessions.lock().unwrap().keys().cloned().collect();
         let mut sessions_arr = String::from("[");
@@ -1263,7 +1308,7 @@ impl DaemonInner {
         sessions_arr.push(']');
 
         format!(
-            "{{\"state\":{},\"version\":{},\"distro\":{},\"rootfs\":{},\"keep_awake\":{},\"allow_sudo\":{},\"active_allow_sudo\":{},\"pivot_root\":{},\"pid_ns\":{},\"ipc_ns\":{},\"uts_ns\":{},\"hidepid\":{},\"direct_io\":{},\"fsck_status\":{},\"fsck_message\":{},\"rootfs_total_bytes\":{},\"rootfs_used_bytes\":{},\"rootfs_free_bytes\":{},\"rootfs_image_bytes\":{},\"data_free_bytes\":{},\"self_update_supported\":{},\"usb_supported\":{},\"usb_policy\":{},\"usb_grants\":{},\"usb_revision\":{},\"usb_uevents\":{},\"workspace_tabs\":{},\"uid\":{},\"sessions\":{},\"pid\":{},\"uptime_sec\":{}}}",
+            "{{\"state\":{},\"version\":{},\"distro\":{},\"rootfs\":{},\"keep_awake\":{},\"allow_sudo\":{},\"active_allow_sudo\":{},\"pivot_root\":{},\"pid_ns\":{},\"ipc_ns\":{},\"uts_ns\":{},\"hidepid\":{},\"direct_io\":{},\"fsck_status\":{},\"fsck_message\":{},\"rootfs_total_bytes\":{},\"rootfs_used_bytes\":{},\"rootfs_free_bytes\":{},\"rootfs_image_bytes\":{},\"data_free_bytes\":{},\"self_update_supported\":{},\"usb_supported\":{},\"usb_policy\":{},\"usb_grants\":{},\"usb_revision\":{},\"usb_uevents\":{},\"workspace_tabs\":{},\"phone_control_enabled\":{},\"phone_leases\":{},\"phone_pending_rpcs\":{},\"uid\":{},\"sessions\":{},\"pid\":{},\"uptime_sec\":{}}}",
             json_quote(phase.as_str()),
             json_quote(DAEMON_VERSION),
             json_quote(&distro),
@@ -1291,6 +1336,9 @@ impl DaemonInner {
             json_number(usb_revision as i64),
             json_bool(usb_uevents),
             json_number(workspace_tabs as i64),
+            json_bool(phone_enabled),
+            json_number(phone_leases as i64),
+            json_number(phone_pending as i64),
             json_number(uid as i64),
             sessions_arr,
             json_number(pid as i64),
@@ -1720,6 +1768,30 @@ impl DaemonInner {
                         break;
                     }
                 }
+                "PHONE_STAGE_WRITE" => {
+                    if !self.handle_phone_stage_write_command(
+                        fd,
+                        &mut reader,
+                        &cmd.argument,
+                        mutually_authenticated,
+                    ) {
+                        break;
+                    }
+                }
+                "PHONE_CONTROL" => {
+                    let reply =
+                        self.handle_phone_control_command(&cmd.argument, mutually_authenticated);
+                    if !write_all_socket(fd, reply.as_bytes()) {
+                        break;
+                    }
+                }
+                "PENDING_REQUESTS" => {
+                    let reply =
+                        self.handle_pending_requests_command(&cmd.argument, mutually_authenticated);
+                    if !write_all_socket(fd, reply.as_bytes()) {
+                        break;
+                    }
+                }
                 "SELF_UPDATE" => {
                     self.handle_self_update_command(
                         fd,
@@ -1735,6 +1807,14 @@ impl DaemonInner {
                         Ok(req) if req.kind == BridgeCommandKind::Ask => {
                             "ERR ask must be sent on the bridge socket\n".to_string()
                         }
+                        Ok(req)
+                            if matches!(
+                                req.kind,
+                                BridgeCommandKind::PhoneRpc | BridgeCommandKind::PhoneRpcPoll
+                            ) =>
+                        {
+                            "ERR phone_rpc must be sent on the bridge socket\n".to_string()
+                        }
                         Ok(req) => {
                             let _ = self.dispatch_non_blocking_bridge(&req);
                             "OK\n".to_string()
@@ -1746,6 +1826,17 @@ impl DaemonInner {
                 }
                 "BRIDGE_REPLY" => {
                     let reply = match self.handle_bridge_reply_command(&cmd.argument) {
+                        Ok(()) => "OK\n".to_string(),
+                        Err(e) => format!("ERR {}\n", sanitize_message(&e)),
+                    };
+                    if !write_all_socket(fd, reply.as_bytes()) {
+                        break;
+                    }
+                }
+                "BRIDGE_RPC_REPLY" => {
+                    let reply = match self
+                        .handle_bridge_rpc_reply_command(&cmd.argument, mutually_authenticated)
+                    {
                         Ok(()) => "OK\n".to_string(),
                         Err(e) => format!("ERR {}\n", sanitize_message(&e)),
                     };

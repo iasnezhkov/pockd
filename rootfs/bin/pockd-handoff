@@ -748,6 +748,31 @@ def command_recv(args):
     return handoff.EXIT_OK
 
 
+def preview_patch_diff(patch_bytes, repo_dir, identifier, patch_path=None):
+    patch_text = patch_bytes.decode("utf-8", "replace")
+    sensitive = handoff.find_sensitive_diff_paths(patch_text)
+    if repo_dir and os.path.isdir(repo_dir):
+        temp_path = None
+        use_path = patch_path
+        if use_path is None:
+            temp_path = handoff.write_handoff_file(identifier, ".patch", patch_bytes)
+            use_path = temp_path
+        try:
+            code, stat_out = handoff.git_output(
+                ["apply", "--stat", use_path], repo_dir, allow_failure=True)
+            if code == 0 and stat_out.strip():
+                emit("diff stat:")
+                for line in stat_out.strip().splitlines():
+                    emit("  %s" % handoff.sanitize_for_display(line))
+        finally:
+            if temp_path is not None and os.path.exists(temp_path):
+                os.unlink(temp_path)
+    if sensitive:
+        emit("WARNING: diff touches sensitive files: %s"
+             % ", ".join(handoff.sanitize_for_display(item) for item in sensitive))
+    return sensitive
+
+
 def command_apply(args):
     identifier = handoff.validate_handoff_id(args.identifier)
     compressed = handoff.read_handoff_file(identifier, ".pkdz")
@@ -799,6 +824,7 @@ def command_apply(args):
                                              "pockd-handoff " + identifier], repo_dir)
             emit("stashed the dirty worktree: %s" % stashed.strip())
         patch_path = handoff.write_handoff_file(identifier, ".patch", patch)
+        preview_patch_diff(patch, repo_dir, identifier, patch_path=patch_path)
         check, output = handoff.git_output(
             ["apply", "--check", "--3way", "--whitespace=nowarn", patch_path], repo_dir,
             allow_failure=True)
@@ -1038,6 +1064,23 @@ def command_import(args):
         emit("verified %d bundle member(s):" % len(entries))
         for entry in entries:
             emit("  %s (%d bytes)" % (entry["name"], entry["size"]))
+        patch_preview = handoff.read_bundle_member(tar_bytes, "diff/work.patch")
+        if patch_preview is not None:
+            raw_manifest = handoff.read_bundle_member(tar_bytes, "manifest.json") or b"{}"
+            try:
+                preview_manifest = json.loads(raw_manifest.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                preview_manifest = {}
+            preview_repo = None
+            try:
+                preview_repo = handoff.resolve_repo_directory(
+                    args.repo_dir,
+                    str(preview_manifest.get("repo", "")) if isinstance(preview_manifest, dict) else "",
+                    require_git=False,
+                )
+            except handoff.HandoffError:
+                preview_repo = None
+            preview_patch_diff(patch_preview, preview_repo, handoff.new_handoff_id())
         if not confirm_prompt("Apply bundle to %s?" % os.path.abspath(args.repo_dir), args.yes):
             return handoff.EXIT_REJECTED
         identifier = handoff.new_handoff_id()
@@ -1052,8 +1095,14 @@ def command_import(args):
             no_launch=args.no_launch,
         )
         return command_apply(apply_args)
-    brief, verified, sender = handoff.decode_brief(payload, keys)
-    emit("sender: %s" % (sender if verified else "UNVERIFIED SENDER"))
+    brief, kid_hex, verified = handoff.decode_brief(payload, keys)
+    sender = None
+    if verified and kid_hex:
+        for label, pair_key in keys.items():
+            if handoff.hmac.compare_digest(handoff.derive_kid(pair_key).hex(), kid_hex):
+                sender = label
+                break
+    emit("sender: %s" % ((sender or kid_hex) if verified else "UNVERIFIED SENDER"))
     emit("repo:   %s (%s%s)"
          % (brief["repo"], brief["branch"],
             (" @ " + brief["commit"][:12]) if brief.get("commit") else ""))
@@ -1083,11 +1132,24 @@ def command_push(args):
             "push requires an r=put pointer minted by \"pockd-handoff recv\"",
             handoff.EXIT_USAGE,
         )
+    if not pointer["verified"] and not getattr(args, "allow_unverified", False):
+        raise handoff.VerifyError(
+            "refusing unverified r=put upload pointer; pair first or pass --allow-unverified"
+        )
     snapshot = handoff.repo_snapshot(args.repo_dir, allow_non_git=not (args.diff or args.staged))
     members, manifest = build_bundle_members(args, snapshot, allowed)
     tar_bytes = handoff.pack_bundle(members)
     blob = handoff.seal_for_upload(tar_bytes, pointer["key"], pointer["nonce"],
                                    pointer["expires_at"], pointer.get("kid"))
+    target_label = pointer["sender"] or "UNVERIFIED RECEIVER"
+    emit("upload target %s (%s:%d, %d bytes, diffstat %s)"
+         % (target_label, pointer["ip"], pointer["port"], len(blob),
+            json.dumps(manifest.get("diff", {}), separators=(",", ":"))))
+    if not confirm_prompt(
+        "Upload encrypted bundle to %s:%d?" % (pointer["ip"], pointer["port"]),
+        getattr(args, "yes", False),
+    ):
+        return handoff.EXIT_REJECTED
     handoff.upload_bundle(pointer, blob)
     emit("uploaded %d bytes to %s:%d (diffstat %s)"
          % (len(blob), pointer["ip"], pointer["port"],
@@ -1491,6 +1553,8 @@ def build_parser():
     push.add_argument("--diff", action="store_true")
     push.add_argument("--staged", action="store_true")
     push.add_argument("--tail", type=int, default=TAIL_DEFAULT)
+    push.add_argument("--yes", action="store_true")
+    push.add_argument("--allow-unverified", action="store_true")
     add_secret_options(push)
     push.set_defaults(handler=command_push)
 

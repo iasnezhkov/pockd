@@ -46,7 +46,10 @@ import dev.nonbiri.pockd.protocol.DaemonClient
 import dev.nonbiri.pockd.protocol.DaemonEvent
 import dev.nonbiri.pockd.protocol.DaemonStatus
 import dev.nonbiri.pockd.protocol.EventStreamItem
+import dev.nonbiri.pockd.protocol.PhoneRpcRequestEvent
 import dev.nonbiri.pockd.protocol.ProtocolFrames
+import dev.nonbiri.pockd.service.phone.PhonePolicy
+import dev.nonbiri.pockd.ui.ApprovalActivity
 import dev.nonbiri.pockd.ui.MainActivity
 
 private data class GuardTrigger(
@@ -77,6 +80,8 @@ class LinuxContainerService : Service() {
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var batteryReceiver: BroadcastReceiver? = null
+    private var screenOffReceiver: BroadcastReceiver? = null
+    private val phoneRpcNotificationIds = LinkedHashMap<String, Int>()
     private var battery = BatteryReading()
     private var guard = GuardState()
     private var plan = WakeLockPlan()
@@ -94,6 +99,7 @@ class LinuxContainerService : Service() {
         createChannels()
         registerNetworkDnsCallback()
         registerBatteryReceiver()
+        registerScreenOffReceiver()
         scope.launch {
             repository.state
                 .map { state -> GuardTrigger(state) }
@@ -184,6 +190,8 @@ class LinuxContainerService : Service() {
             ACTION_ASK_CHOICE -> handleAskChoiceIntent(intent)
 
             ACTION_ASK_TEXT_REPLY -> handleAskTextReplyIntent(intent)
+
+            ACTION_PHONE_KILL -> scope.launch { repository.killPhoneControl() }
         }
         ensureEventStream()
         return if (inForeground) START_STICKY else START_NOT_STICKY
@@ -194,9 +202,11 @@ class LinuxContainerService : Service() {
     override fun onDestroy() {
         unregisterNetworkDnsCallback()
         unregisterBatteryReceiver()
+        unregisterScreenOffReceiver()
         stopGuardTick()
         tabDoneTracker.reset()
         clearAskNotifications()
+        clearPhoneRpcNotifications()
         cancelEventStream()
         applyWakeLock(false)
         scope.cancel()
@@ -274,6 +284,10 @@ class LinuxContainerService : Service() {
                 if (dnsServers.isNotEmpty() && repository.state.value.status.isRunning) {
                     repository.syncDnsBackground(dnsServers)
                 }
+                val recovered = repository.recoverPendingPhoneRequests()
+                for (req in recovered) {
+                    handlePhoneRpc(req)
+                }
             }
 
             is EventStreamItem.Disconnected -> {
@@ -312,6 +326,18 @@ class LinuxContainerService : Service() {
                 if (unpluggedGrantedLabel != null && !repository.foreground.value) {
                     handleUsbUnplugged(unpluggedGrantedLabel)
                 }
+            }
+            is DaemonEvent.PhoneRpc -> handlePhoneRpc(event.request)
+            is DaemonEvent.PhoneRpcClosed -> {
+                val id = phoneRpcNotificationIds.remove(event.id)
+                if (id != null) {
+                    runCatching { notifications.cancel(id) }
+                }
+            }
+            is DaemonEvent.PhoneKill -> clearPhoneRpcNotifications()
+            is DaemonEvent.PhoneCircuitBreaker -> {
+                clearPhoneRpcNotifications()
+                postCircuitBreakerAlert(event.targetPackage, event.callerComm)
             }
             else -> Unit
         }
@@ -413,6 +439,109 @@ class LinuxContainerService : Service() {
         batteryReceiver = null
         if (receiver != null) {
             runCatching { unregisterReceiver(receiver) }
+        }
+    }
+
+    private fun registerScreenOffReceiver() {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                    scope.launch { repository.onScreenLocked() }
+                }
+            }
+        }
+        screenOffReceiver = receiver
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                receiver,
+                IntentFilter(Intent.ACTION_SCREEN_OFF),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+        }
+    }
+
+    private fun unregisterScreenOffReceiver() {
+        val receiver = screenOffReceiver
+        screenOffReceiver = null
+        if (receiver != null) {
+            runCatching { unregisterReceiver(receiver) }
+        }
+    }
+
+    private fun handlePhoneRpc(request: PhoneRpcRequestEvent) {
+        if (!request.requiresApproval) {
+            scope.launch {
+                repository.executePhoneRpcNow(
+                    request = request,
+                    isForeground = repository.foreground.value,
+                )
+            }
+            return
+        }
+        repository.enqueuePendingPhoneApproval(request)
+        if (!repository.foreground.value) {
+            postPhoneApprovalNotification(request)
+        }
+    }
+
+    private fun postPhoneApprovalNotification(request: PhoneRpcRequestEvent) {
+        val identifier = phoneRpcNotificationIds[request.id] ?: nextAlertId().also {
+            phoneRpcNotificationIds[request.id] = it
+        }
+        val intent = Intent(this, ApprovalActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            putExtra(ApprovalActivity.EXTRA_RPC_ID, request.id)
+        }
+        val pending = PendingIntent.getActivity(
+            this,
+            REQUEST_PHONE_APPROVAL_BASE + (request.id.hashCode() and 0xFFFF),
+            intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val callerLabel = PhonePolicy.sanitizeDisplay(request.caller.comm, 24, false)
+        val body = getString(R.string.notification_phone_approval_body, callerLabel, request.op)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ALERTS)
+            .setSmallIcon(R.drawable.ic_terminal)
+            .setContentTitle(getString(R.string.notification_phone_approval_title))
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setAutoCancel(true)
+            .setContentIntent(pending)
+            .addAction(0, getString(R.string.phone_action_review), pending)
+            .addAction(
+                R.drawable.ic_stop,
+                getString(R.string.phone_action_kill_short),
+                servicePendingIntent(ACTION_PHONE_KILL, REQUEST_PHONE_KILL),
+            )
+        notifications.notifySafely(identifier, builder.build())
+    }
+
+    private fun postCircuitBreakerAlert(pkg: String, callerComm: String) {
+        val body = getString(
+            R.string.notification_phone_circuit_breaker_body,
+            PhonePolicy.sanitizeDisplay(callerComm.ifEmpty { "agent" }, 24, false),
+            PhonePolicy.sanitizeDisplay(pkg.ifEmpty { "protected app" }, 48, false),
+        )
+        val builder = NotificationCompat.Builder(this, CHANNEL_ALERTS)
+            .setSmallIcon(R.drawable.ic_stop)
+            .setContentTitle(getString(R.string.notification_phone_circuit_breaker_title))
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_ERROR)
+            .setAutoCancel(true)
+            .setContentIntent(activityPendingIntent())
+        notifications.notifySafely(nextAlertId(), builder.build())
+    }
+
+    private fun clearPhoneRpcNotifications() {
+        val ids = phoneRpcNotificationIds.values.toList()
+        phoneRpcNotificationIds.clear()
+        for (id in ids) {
+            runCatching { notifications.cancel(id) }
         }
     }
 
@@ -841,7 +970,7 @@ class LinuxContainerService : Service() {
             else -> getString(R.string.notification_stopped)
         }
         val detail = keepAwakeDetail(state)
-        return NotificationCompat.Builder(this, CHANNEL_STATUS)
+        val builder = NotificationCompat.Builder(this, CHANNEL_STATUS)
             .setSmallIcon(R.drawable.ic_terminal)
             .setContentTitle(headline)
             .setContentText(detail)
@@ -852,11 +981,20 @@ class LinuxContainerService : Service() {
             .setOnlyAlertOnce(true)
             .setContentIntent(activityPendingIntent())
             .addAction(R.drawable.ic_terminal, getString(R.string.action_open), activityPendingIntent())
-            .addAction(
+        if (state.phoneControl.enabled && state.phoneControl.leases.isNotEmpty()) {
+            builder.addAction(
+                R.drawable.ic_stop,
+                getString(R.string.phone_action_kill_short),
+                servicePendingIntent(ACTION_PHONE_KILL, REQUEST_PHONE_KILL),
+            )
+        } else {
+            builder.addAction(
                 R.drawable.ic_keep_awake,
                 getString(R.string.action_keep_awake),
                 servicePendingIntent(ACTION_TOGGLE_KEEP_AWAKE, REQUEST_KEEP_AWAKE),
             )
+        }
+        return builder
             .addAction(
                 R.drawable.ic_stop,
                 getString(R.string.action_stop),
@@ -1084,6 +1222,7 @@ class LinuxContainerService : Service() {
         const val ACTION_REFRESH: String = "dev.nonbiri.pockd.action.REFRESH"
         const val ACTION_ASK_CHOICE: String = "dev.nonbiri.pockd.action.ASK_CHOICE"
         const val ACTION_ASK_TEXT_REPLY: String = "dev.nonbiri.pockd.action.ASK_TEXT_REPLY"
+        const val ACTION_PHONE_KILL: String = "dev.nonbiri.pockd.action.PHONE_KILL"
         const val EXTRA_ASK_ID: String = "dev.nonbiri.pockd.extra.ASK_ID"
         const val EXTRA_ASK_REPLY: String = "dev.nonbiri.pockd.extra.ASK_REPLY"
         const val EXTRA_NOTIFICATION_ID: String = "dev.nonbiri.pockd.extra.NOTIFICATION_ID"
@@ -1099,6 +1238,8 @@ class LinuxContainerService : Service() {
         private const val REQUEST_OPEN = 10
         private const val REQUEST_KEEP_AWAKE = 11
         private const val REQUEST_STOP = 12
+        private const val REQUEST_PHONE_KILL = 13
+        private const val REQUEST_PHONE_APPROVAL_BASE = 900000
         private const val REQUEST_CHROME_BASE = 500000
         private const val REQUEST_ASK_BASE = 700000
         private const val REQUEST_ASK_SPAN = 100000

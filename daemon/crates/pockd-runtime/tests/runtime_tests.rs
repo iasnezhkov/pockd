@@ -40,7 +40,7 @@ fn embedded_helpers_and_rootfs_install_with_symlink_guards() {
     );
     assert!(HANDOFF_HELPER_BYTES.starts_with(b"#!/usr/bin/env python3\n"));
     assert_eq!(HANDOFF_HELPER_SHA256.len(), 64);
-    assert_eq!(BRIDGE_HELPERS.len(), 6);
+    assert_eq!(BRIDGE_HELPERS.len(), 10);
 
     let root = temp_dir("helpers");
     let mut cfg = RuntimeConfig::default();
@@ -198,6 +198,44 @@ fn resize_rootfs_image_with_stub_tools() {
         FsckStatus::Repaired
     );
     assert_eq!(short_fsck_message("  a\n\tb  c "), "a b c");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phone_stage_write_and_skill_install_enforce_symlink_guards() {
+    let dir = temp_dir("phone-stage");
+    let home = dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let cfg = RuntimeConfig {
+        context_home_path: home.to_str().unwrap().to_string(),
+        ..Default::default()
+    };
+    let rt = ContainerRuntime::new(cfg);
+
+    rt.sync_context("Phone control ready").unwrap();
+    let skill = home.join(".agents/skills/pockd-phone/SKILL.md");
+    assert!(skill.is_file());
+    assert!(fs::read_to_string(&skill).unwrap().contains("pockd-phone"));
+    assert!(fs::symlink_metadata(home.join(".claude/skills/pockd-phone")).is_ok());
+
+    rt.write_phone_stage_file("0123456789abcdef.png", b"png-bytes")
+        .unwrap();
+    let staged = home.join(".cache/pockd/phone/0123456789abcdef.png");
+    assert_eq!(fs::read(&staged).unwrap(), b"png-bytes");
+    assert_eq!(
+        fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let outside = dir.join("escape.png");
+    fs::write(&outside, b"keep").unwrap();
+    let sym = home.join(".cache/pockd/phone/fedcba9876543210.png");
+    symlink(&outside, &sym).unwrap();
+    assert!(rt
+        .write_phone_stage_file("fedcba9876543210.png", b"overwrite")
+        .is_err());
+    assert_eq!(fs::read(&outside).unwrap(), b"keep");
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -31,18 +31,19 @@ concurrency:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: "3.12"
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: "22"
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: "daemon -> target"
       - name: Build fast host daemon for live bridge tests
@@ -65,21 +66,23 @@ jobs:
   build-binaries:
     needs: verify
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: release
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/setup-java@v6
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
         with:
           distribution: temurin
           java-version: "17"
           cache: gradle
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
           targets: aarch64-linux-android
           components: clippy, rustfmt
-      - uses: taiki-e/install-action@nextest
-      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: "daemon -> target"
       - name: Resolve release tag
@@ -116,38 +119,51 @@ jobs:
             exit 1
           fi
           POCKD_DAEMON_VERSION="${TAG#v}" bash daemon/build-daemon.sh
-      - name: Build signed release APK and sign daemon manifest
+      - name: Run Android unit tests and lint without signing secrets
+        run: |
+          set -euo pipefail
+          POCKD_HOST_BIN="$PWD/daemon/build/pockd-host" ./gradlew --console=plain --no-daemon :app:testDebugUnitTest :app:lintDebug
+          test -f app/build/pockd-live-e2e.ok
+      - name: Build signed release APK and bundle handoff CLI
         env:
           TAG: ${{ steps.meta.outputs.tag }}
           POCKD_KEYSTORE_BASE64: ${{ secrets.POCKD_KEYSTORE_BASE64 }}
           POCKD_KEYSTORE_PASSWORD: ${{ secrets.POCKD_KEYSTORE_PASSWORD }}
           POCKD_KEY_ALIAS: ${{ secrets.POCKD_KEY_ALIAS }}
           POCKD_KEY_PASSWORD: ${{ secrets.POCKD_KEY_PASSWORD }}
-          POCKD_DAEMON_ED25519_KEY_B64: ${{ secrets.POCKD_DAEMON_ED25519_KEY_B64 }}
         run: |
           set -euo pipefail
           if [ -z "${POCKD_KEYSTORE_BASE64:-}" ] || [ -z "${POCKD_KEYSTORE_PASSWORD:-}" ] || [ -z "${POCKD_KEY_ALIAS:-}" ] || [ -z "${POCKD_KEY_PASSWORD:-}" ]; then
             echo "ERROR: release signing secrets (POCKD_KEYSTORE_BASE64, POCKD_KEYSTORE_PASSWORD, POCKD_KEY_ALIAS, POCKD_KEY_PASSWORD) are required." >&2
             exit 1
           fi
-          if [ -z "${POCKD_DAEMON_ED25519_KEY_B64:-}" ]; then
-            echo "ERROR: POCKD_DAEMON_ED25519_KEY_B64 secret is required to sign pockd-arm64.sig." >&2
-            exit 1
-          fi
           KEYSTORE_PATH="$RUNNER_TEMP/pockd-release.jks"
-          DAEMON_KEY_PATH="$RUNNER_TEMP/pockd-daemon-ed25519.pem"
           printf '%s' "$POCKD_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
-          printf '%s' "$POCKD_DAEMON_ED25519_KEY_B64" | base64 -d > "$DAEMON_KEY_PATH"
-          chmod 0600 "$KEYSTORE_PATH" "$DAEMON_KEY_PATH"
-          trap 'rm -f "$KEYSTORE_PATH" "$DAEMON_KEY_PATH"' EXIT
-          POCKD_HOST_BIN="$PWD/daemon/build/pockd-host" POCKD_KEYSTORE_PATH="$KEYSTORE_PATH" ./gradlew --console=plain --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleRelease
-          test -f app/build/pockd-live-e2e.ok
+          chmod 0600 "$KEYSTORE_PATH"
+          trap 'rm -f "$KEYSTORE_PATH"' EXIT
+          POCKD_KEYSTORE_PATH="$KEYSTORE_PATH" ./gradlew --console=plain --no-daemon :app:assembleRelease
           mkdir -p dist-bin
           cp app/build/outputs/apk/release/app-release.apk "dist-bin/pockd-${TAG}.apk"
           cp daemon/build/pockd-arm64 dist-bin/pockd-arm64
           python3 tools/build-handoff-pyz.py --output dist-bin/pockd-handoff.pyz
           dist-bin/pockd-handoff.pyz --help >/dev/null
           dist-bin/pockd-handoff.pyz install-skill --print | grep -q "name: pockd-handoff"
+          apksigner="$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort | tail -n 1)"
+          "$apksigner" verify --verbose "dist-bin/pockd-${TAG}.apk"
+      - name: Sign and verify daemon update manifest
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          POCKD_DAEMON_ED25519_KEY_B64: ${{ secrets.POCKD_DAEMON_ED25519_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${POCKD_DAEMON_ED25519_KEY_B64:-}" ]; then
+            echo "ERROR: POCKD_DAEMON_ED25519_KEY_B64 secret is required to sign pockd-arm64.sig." >&2
+            exit 1
+          fi
+          DAEMON_KEY_PATH="$RUNNER_TEMP/pockd-daemon-ed25519.pem"
+          printf '%s' "$POCKD_DAEMON_ED25519_KEY_B64" | base64 -d > "$DAEMON_KEY_PATH"
+          chmod 0600 "$DAEMON_KEY_PATH"
+          trap 'rm -f "$DAEMON_KEY_PATH"' EXIT
           python3 tools/sign-daemon.py sign \
             --key "$DAEMON_KEY_PATH" \
             --binary dist-bin/pockd-arm64 \
@@ -160,9 +176,7 @@ jobs:
             --header daemon/crates/pockd-crypto/src/self_update.rs \
             --expected-version "${TAG#v}" \
             --expected-arch arm64
-          apksigner="$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort | tail -n 1)"
-          "$apksigner" verify --verbose "dist-bin/pockd-${TAG}.apk"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: binaries
           path: dist-bin/*
@@ -170,6 +184,7 @@ jobs:
   build-rootfs:
     needs: verify
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     strategy:
       fail-fast: true
       matrix:
@@ -179,16 +194,16 @@ jobs:
           - distro: alpine
             size_mb: 2048
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: "3.12"
-      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1
         with:
           platforms: arm64
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
       - name: Install ext4 and zstd tooling
         run: |
           set -euo pipefail
@@ -213,7 +228,7 @@ jobs:
           printf '%s\n' "$RAW_BYTES" > "dist-rootfs/rootfs-${DISTRO}-arm64.raw_bytes"
           sha256sum "$RAW_IMG" | awk '{print $1}' > "dist-rootfs/rootfs-${DISTRO}-arm64.raw_sha256"
           zstd -19 --long=27 -T0 --rm "$RAW_IMG" -o "$ZST_IMG"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: rootfs-${{ matrix.distro }}
           path: dist-rootfs/*
@@ -221,13 +236,17 @@ jobs:
   publish:
     needs: [build-binaries, build-rootfs]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
         with:
           path: release-staging
           merge-multiple: true
@@ -353,6 +372,49 @@ jobs:
         run: |
           set -euo pipefail
           node --input-type=module -e "import fs from 'node:fs'; import { validateManifest } from './web-installer/src/manifest.mjs'; const m = validateManifest(JSON.parse(fs.readFileSync('release-out/manifest.json', 'utf8'))); console.log('Validated manifest', m.version);"
+      - name: Sign and verify SHA256SUMS and manifest.json with Ed25519
+        env:
+          POCKD_DAEMON_ED25519_KEY_B64: ${{ secrets.POCKD_DAEMON_ED25519_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${POCKD_DAEMON_ED25519_KEY_B64:-}" ]; then
+            echo "ERROR: POCKD_DAEMON_ED25519_KEY_B64 secret is required to sign SHA256SUMS and manifest.json." >&2
+            exit 1
+          fi
+          DAEMON_KEY_PATH="$RUNNER_TEMP/pockd-daemon-ed25519.pem"
+          printf '%s' "$POCKD_DAEMON_ED25519_KEY_B64" | base64 -d > "$DAEMON_KEY_PATH"
+          chmod 0600 "$DAEMON_KEY_PATH"
+          trap 'rm -f "$DAEMON_KEY_PATH"' EXIT
+          python3 tools/sign-daemon.py sign-file \
+            --key "$DAEMON_KEY_PATH" \
+            --input release-out/SHA256SUMS \
+            --output release-out/SHA256SUMS.sig
+          python3 tools/sign-daemon.py verify-file \
+            --input release-out/SHA256SUMS \
+            --sig release-out/SHA256SUMS.sig \
+            --header daemon/crates/pockd-crypto/src/self_update.rs
+          python3 tools/sign-daemon.py sign-file \
+            --key "$DAEMON_KEY_PATH" \
+            --input release-out/manifest.json \
+            --output release-out/manifest.json.sig
+          python3 tools/sign-daemon.py verify-file \
+            --input release-out/manifest.json \
+            --sig release-out/manifest.json.sig \
+            --header daemon/crates/pockd-crypto/src/self_update.rs
+      - name: Attest release artifact build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: |
+            release-out/pockd-*.apk
+            release-out/pockd-arm64
+            release-out/pockd-arm64.sig
+            release-out/pockd-handoff.pyz
+            release-out/rootfs-debian-arm64.img.zst
+            release-out/rootfs-alpine-arm64.img.zst
+            release-out/SHA256SUMS
+            release-out/SHA256SUMS.sig
+            release-out/manifest.json
+            release-out/manifest.json.sig
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -377,7 +439,9 @@ jobs:
             release-out/rootfs-debian-arm64.img.zst \
             release-out/rootfs-alpine-arm64.img.zst \
             release-out/SHA256SUMS \
-            release-out/manifest.json
+            release-out/SHA256SUMS.sig \
+            release-out/manifest.json \
+            release-out/manifest.json.sig
       - name: Sync release artifacts and catalog to Cloudflare R2 mirror
         if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.publish_r2 == 'true' }}
         env:
@@ -396,7 +460,7 @@ jobs:
             echo "ERROR: publish_r2=true requested, but R2 mirror secrets are missing" >&2
             exit 1
           fi
-          for f in "pockd-${TAG}.apk" pockd-arm64 pockd-arm64.sig pockd-handoff.pyz rootfs-debian-arm64.img.zst rootfs-alpine-arm64.img.zst SHA256SUMS manifest.json; do
+          for f in "pockd-${TAG}.apk" pockd-arm64 pockd-arm64.sig pockd-handoff.pyz rootfs-debian-arm64.img.zst rootfs-alpine-arm64.img.zst SHA256SUMS SHA256SUMS.sig manifest.json manifest.json.sig; do
             aws s3 cp "release-out/${f}" "s3://${R2_BUCKET}/pockd/${TAG}/${f}" \
               --endpoint-url "$R2_ENDPOINT" \
               --cache-control "public, max-age=31536000, immutable"
@@ -440,5 +504,9 @@ jobs:
             aws s3 cp release-out/manifest.json "s3://${R2_BUCKET}/pockd/manifest.json" \
               --endpoint-url "$R2_ENDPOINT" \
               --content-type "application/json" \
+              --cache-control "public, max-age=300"
+            aws s3 cp release-out/manifest.json.sig "s3://${R2_BUCKET}/pockd/manifest.json.sig" \
+              --endpoint-url "$R2_ENDPOINT" \
+              --content-type "application/octet-stream" \
               --cache-control "public, max-age=300"
           fi

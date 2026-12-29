@@ -12,7 +12,9 @@ use pockd_protocol::bridge::{
 use pockd_protocol::json::{json_bool, json_number, json_quote};
 use pockd_protocol::protocol::{epoch_seconds_now, monotonic_ms_now, LineReader, MAX_CONTROL_LINE};
 
-use crate::io_util::{read_line_with_timeout, write_all_socket, LineReadResult};
+use crate::io_util::{
+    read_line_with_timeout, read_unix_peer_identity, write_all_socket, LineReadResult,
+};
 use crate::server::{
     DaemonInner, PendingAskState, BRIDGE_IDLE_TIMEOUT_MS, FOCUS_APP_MIN_INTERVAL_MS,
     MAX_PENDING_ASKS,
@@ -62,6 +64,27 @@ impl DaemonInner {
                 }
                 continue;
             }
+            if req.kind == BridgeCommandKind::PhoneRpc {
+                let rpc = req.phone_rpc.unwrap();
+                let caller = read_unix_peer_identity(fd, &rpc.session);
+                let Some(resp) = self.handle_bridge_phone_rpc(&rpc, &caller, client_id, fd) else {
+                    break;
+                };
+                if !write_all_socket(fd, format!("{resp}\n").as_bytes()) {
+                    break;
+                }
+                continue;
+            }
+            if req.kind == BridgeCommandKind::PhoneRpcPoll {
+                let poll_req = req.phone_rpc_poll.unwrap();
+                let Some(resp) = self.handle_bridge_phone_rpc_poll(&poll_req, client_id, fd) else {
+                    break;
+                };
+                if !write_all_socket(fd, format!("{resp}\n").as_bytes()) {
+                    break;
+                }
+                continue;
+            }
             let resp = self.dispatch_non_blocking_bridge(&req);
             if !write_all_socket(fd, format!("{resp}\n").as_bytes()) {
                 break;
@@ -92,6 +115,8 @@ impl DaemonInner {
             BridgeCommandKind::Ask => buckets.ask.try_consume(now),
             BridgeCommandKind::ShowQr => buckets.show_qr.try_consume(now),
             BridgeCommandKind::FocusApp => true,
+            BridgeCommandKind::PhoneRpc => true,
+            BridgeCommandKind::PhoneRpcPoll => buckets.phone_poll.try_consume(now),
         }
     }
 
@@ -169,6 +194,9 @@ impl DaemonInner {
                 serialize_success(&[("delivered", &delivered.to_string())])
             }
             BridgeCommandKind::Ask => serialize_failure("ask must be sent on the bridge socket"),
+            BridgeCommandKind::PhoneRpc | BridgeCommandKind::PhoneRpcPoll => {
+                serialize_failure("phone_rpc must be sent on the bridge socket")
+            }
         }
     }
 
@@ -396,7 +424,7 @@ impl DaemonInner {
     }
 }
 
-fn is_socket_disconnected(fd: i32) -> bool {
+pub(crate) fn is_socket_disconnected(fd: i32) -> bool {
     let mut pfd = libc::pollfd {
         fd,
         events: libc::POLLIN,
