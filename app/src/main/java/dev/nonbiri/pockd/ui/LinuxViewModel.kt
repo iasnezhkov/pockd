@@ -7,6 +7,8 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import org.json.JSONObject
+import dev.nonbiri.pockd.protocol.PhoneRpcRequestEvent
 import dev.nonbiri.pockd.protocol.TokenStore
 import dev.nonbiri.pockd.protocol.UsbDeviceSummary
 import dev.nonbiri.pockd.service.BatteryFloor
@@ -392,6 +394,74 @@ class LinuxViewModel(private val repository: LinuxRepository) : ViewModel() {
 
     fun closeUsbDialog() {
         repository.setUsbDialogOpen(false)
+    }
+
+    fun refreshPhoneControl() {
+        viewModelScope.launch { repository.refreshPhoneControl() }
+    }
+
+    fun setPhoneControlEnabled(enabled: Boolean, categories: Set<String>? = null) {
+        viewModelScope.launch {
+            repository.setPhoneControlEnabled(enabled, categories).onFailure { error ->
+                repository.publishFeedback(Feedback.FAILED, error.message)
+            }
+        }
+    }
+
+    fun grantPhoneLease(
+        categories: Set<String>,
+        packages: Set<String>,
+        ttlSec: Int = 900,
+        maxCalls: Int = 60,
+        revokeOnScreenLock: Boolean = true,
+        chatScope: JSONObject? = null,
+        locationPrecision: String? = null,
+    ) {
+        viewModelScope.launch {
+            repository.grantPhoneLease(
+                categories = categories,
+                packages = packages,
+                ttlSec = ttlSec,
+                maxCalls = maxCalls,
+                revokeOnScreenLock = revokeOnScreenLock,
+                chatScope = chatScope,
+                locationPrecision = locationPrecision,
+            ).onFailure { error ->
+                repository.publishFeedback(Feedback.FAILED, error.message)
+            }
+        }
+    }
+
+    fun revokePhoneLease(id: String?) {
+        viewModelScope.launch {
+            repository.revokePhoneLease(id).onFailure { error ->
+                repository.publishFeedback(Feedback.FAILED, error.message)
+            }
+        }
+    }
+
+    fun killPhoneControl() {
+        viewModelScope.launch {
+            repository.killPhoneControl().onFailure { error ->
+                repository.publishFeedback(Feedback.FAILED, error.message)
+            }
+        }
+    }
+
+    fun approvePhoneRpc(request: PhoneRpcRequestEvent, attestation: JSONObject? = null) {
+        viewModelScope.launch {
+            repository.approvePhoneRpc(request, isForeground = true, attestation = attestation)
+        }
+    }
+
+    fun setPhoneApprovalVisible(visible: Boolean) {
+        repository.setApprovalActivityVisible(visible)
+    }
+
+    fun denyPhoneRpc(request: PhoneRpcRequestEvent) {
+        viewModelScope.launch {
+            repository.denyPhoneRpc(request, "owner denied request")
+        }
     }
 
     fun grantUsb(device: UsbDeviceSummary) {

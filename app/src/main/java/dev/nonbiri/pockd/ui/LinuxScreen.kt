@@ -168,6 +168,7 @@ import dev.nonbiri.pockd.service.TabActivityState
 import dev.nonbiri.pockd.service.TabColor
 import dev.nonbiri.pockd.service.UsbStateRules
 import dev.nonbiri.pockd.service.WakeLockPolicy
+import dev.nonbiri.pockd.service.phone.PhoneKeystoreAttestation
 import dev.nonbiri.pockd.service.WorkspaceRestoreRules
 import dev.nonbiri.pockd.terminal.QuickKeyStrip
 import dev.nonbiri.pockd.terminal.TabShortcut
@@ -305,6 +306,7 @@ fun LinuxScreen(viewModel: LinuxViewModel) {
     var contextDialogOpen by remember { mutableStateOf(false) }
     var resizeDialogOpen by remember { mutableStateOf(false) }
     var usbDialogOpen by remember { mutableStateOf(false) }
+    var phoneControlDialogOpen by remember { mutableStateOf(false) }
     var sendersDialogOpen by remember { mutableStateOf(false) }
     var terminalMenuOpen by remember { mutableStateOf(false) }
     var terminalMenuAnchorX by remember { mutableIntStateOf(0) }
@@ -461,6 +463,8 @@ fun LinuxScreen(viewModel: LinuxViewModel) {
         contextDialogOpen,
         resizeDialogOpen,
         usbDialogOpen,
+        phoneControlDialogOpen,
+        state.pendingPhoneApprovals.isNotEmpty(),
         sendersDialogOpen,
         terminalMenuOpen,
         state.handoff.scanOpen,
@@ -473,7 +477,8 @@ fun LinuxScreen(viewModel: LinuxViewModel) {
     ) {
         if (!controlsOpen && !kitsOpen && !sessionDialogOpen && customizingTab == null &&
             !contextDialogOpen &&
-            !resizeDialogOpen && !usbDialogOpen && !sendersDialogOpen && !terminalMenuOpen &&
+            !resizeDialogOpen && !usbDialogOpen && !phoneControlDialogOpen &&
+            state.pendingPhoneApprovals.isEmpty() && !sendersDialogOpen && !terminalMenuOpen &&
             !state.handoff.scanOpen && !state.handoff.pasteOpen &&
             state.handoff.preview == null && state.handoff.qr == null &&
             state.handoff.pairing == null &&
@@ -722,6 +727,10 @@ fun LinuxScreen(viewModel: LinuxViewModel) {
                         usbDialogOpen = true
                         viewModel.openUsbDialog()
                     },
+                    onOpenPhoneControl = {
+                        phoneControlDialogOpen = true
+                        viewModel.refreshPhoneControl()
+                    },
                     onOpenSenders = {
                         sendersDialogOpen = true
                         viewModel.refreshHandoffSenders()
@@ -805,6 +814,47 @@ fun LinuxScreen(viewModel: LinuxViewModel) {
             onRefresh = viewModel::refreshUsb,
             onGrant = viewModel::grantUsb,
             onRevoke = viewModel::revokeUsb,
+        )
+    }
+
+    if (phoneControlDialogOpen) {
+        PhoneControlDialog(
+            status = state.phoneControl,
+            auditTail = state.phoneAuditTail,
+            onDismiss = { phoneControlDialogOpen = false },
+            onRefresh = viewModel::refreshPhoneControl,
+            onToggleEnabled = viewModel::setPhoneControlEnabled,
+            onGrantLease = viewModel::grantPhoneLease,
+            onRevokeLease = viewModel::revokePhoneLease,
+            onKillAll = viewModel::killPhoneControl,
+        )
+    }
+
+    val activePhoneApproval = state.pendingPhoneApprovals.firstOrNull()
+    if (activePhoneApproval != null) {
+        var biometricError by remember(activePhoneApproval.id) { mutableStateOf<String?>(null) }
+        DisposableEffect(activePhoneApproval.id) {
+            viewModel.setPhoneApprovalVisible(true)
+            onDispose { viewModel.setPhoneApprovalVisible(false) }
+        }
+        PhoneApprovalDialog(
+            request = activePhoneApproval,
+            biometricError = biometricError,
+            onApprove = {
+                biometricError = null
+                if (activePhoneApproval.requiresBiometric) {
+                    PhoneKeystoreAttestation.authenticateAndSign(
+                        context = context,
+                        request = activePhoneApproval,
+                        onSuccess = { att -> viewModel.approvePhoneRpc(activePhoneApproval, att) },
+                        onError = { err -> biometricError = err },
+                    )
+                } else {
+                    viewModel.approvePhoneRpc(activePhoneApproval)
+                }
+            },
+            onDeny = { viewModel.denyPhoneRpc(activePhoneApproval) },
+            onKillAll = viewModel::killPhoneControl,
         )
     }
 
@@ -1713,6 +1763,9 @@ private fun FeedbackOverlay(
         Feedback.WORKSPACE_CLEARED -> stringResource(R.string.feedback_workspace_cleared)
         Feedback.AGENT_RESUMED -> stringResource(R.string.feedback_agent_resumed, detail.orEmpty())
         Feedback.TAB_RENAMED -> stringResource(R.string.feedback_tab_renamed, detail.orEmpty())
+        Feedback.PHONE_CONTROL_KILLED -> stringResource(R.string.feedback_phone_control_killed)
+        Feedback.PHONE_LEASE_GRANTED -> stringResource(R.string.feedback_phone_lease_granted, detail.orEmpty())
+        Feedback.PHONE_LEASE_REVOKED -> stringResource(R.string.feedback_phone_lease_revoked)
         Feedback.FAILED -> stringResource(R.string.feedback_failed, detail.orEmpty())
     }
     Surface(
@@ -1743,6 +1796,7 @@ private fun ControlsScreen(
     onOpenResize: () -> Unit,
     onOpenKits: () -> Unit,
     onOpenUsb: () -> Unit,
+    onOpenPhoneControl: () -> Unit,
     onOpenSenders: () -> Unit,
     onClose: () -> Unit,
 ) {
@@ -1831,6 +1885,7 @@ private fun ControlsScreen(
                                 onOpenResize = onOpenResize,
                                 onOpenKits = onOpenKits,
                                 onOpenUsb = onOpenUsb,
+                                onOpenPhoneControl = onOpenPhoneControl,
                                 onOpenSenders = onOpenSenders,
                                 onOpenUpdates = { onSelectTab(ControlsTab.SYSTEM) },
                                 onClose = onClose,
@@ -1945,6 +2000,7 @@ private fun ContainerTabContent(
     onOpenResize: () -> Unit,
     onOpenKits: () -> Unit,
     onOpenUsb: () -> Unit,
+    onOpenPhoneControl: () -> Unit,
     onOpenSenders: () -> Unit,
     onOpenUpdates: () -> Unit,
     onClose: () -> Unit,
@@ -2319,6 +2375,14 @@ private fun ContainerTabContent(
                 }
             }
         }
+
+        PhoneControlCard(
+            status = state.phoneControl,
+            running = running,
+            onToggleEnabled = { enabled -> viewModel.setPhoneControlEnabled(enabled, null) },
+            onKillAll = viewModel::killPhoneControl,
+            onManage = onOpenPhoneControl,
+        )
 
         SectionCard(title = stringResource(R.string.label_handoff)) {
             Row(

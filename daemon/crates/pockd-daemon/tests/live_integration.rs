@@ -50,6 +50,10 @@ struct LiveDaemon {
 
 impl LiveDaemon {
     fn start(tag: &str, extra_args: &[&str]) -> Self {
+        Self::start_with_env(tag, extra_args, &[])
+    }
+
+    fn start_with_env(tag: &str, extra_args: &[&str], extra_env: &[(&str, &str)]) -> Self {
         let work_dir = unique_dir(tag);
         let token_file = work_dir.join("pockd.token");
         fs::write(&token_file, format!("{TEST_TOKEN}\n")).unwrap();
@@ -87,6 +91,9 @@ impl LiveDaemon {
             "debian",
         ]);
         cmd.args(extra_args);
+        for &(k, v) in extra_env {
+            cmd.env(k, v);
+        }
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
         let child = cmd.spawn().expect("spawn pockd");
 
@@ -160,6 +167,10 @@ impl Drop for LiveDaemon {
 
 fn send_cmd(s: &mut TcpStream, r: &mut BufReader<TcpStream>, cmd: &str) -> String {
     writeln!(s, "{cmd}").unwrap();
+    next_line(r)
+}
+
+fn next_line<R: BufRead>(r: &mut R) -> String {
     let mut line = String::new();
     r.read_line(&mut line).unwrap();
     line.trim_end_matches(['\r', '\n']).to_string()
@@ -793,4 +804,704 @@ fn live_workspace_snapshot_restore_and_restart_persistence() {
     }
 
     let _ = fs::remove_dir_all(&work);
+}
+
+#[test]
+fn live_phone_control_pep_leases_audit_and_kill_switch() {
+    let d = LiveDaemon::start("phone-pep", &[]);
+    let (mut ctrl, mut cr) = d.connect_mutual();
+
+    {
+        let mut legacy = d.connect();
+        let mut lr = BufReader::new(legacy.try_clone().unwrap());
+        assert_eq!(
+            send_cmd(&mut legacy, &mut lr, &format!("AUTH {TEST_TOKEN}")),
+            "OK"
+        );
+        assert!(send_cmd(&mut legacy, &mut lr, "PHONE_CONTROL status")
+            .starts_with("ERR mutual authentication required"));
+        assert!(send_cmd(
+            &mut legacy,
+            &mut lr,
+            "BRIDGE_RPC_REPLY {\"id\":\"rpc-1\",\"status\":\"approved\"}"
+        )
+        .starts_with("ERR mutual authentication required"));
+        assert!(send_cmd(&mut legacy, &mut lr, "PENDING_REQUESTS")
+            .starts_with("ERR mutual authentication required"));
+        assert!(send_cmd(
+            &mut legacy,
+            &mut lr,
+            "PHONE_STAGE_WRITE 0123456789abcdef png 4"
+        )
+        .starts_with("ERR mutual authentication required"));
+    }
+
+    let st0 = send_cmd(&mut ctrl, &mut cr, "STATUS");
+    assert!(st0.contains("\"phone_control_enabled\":false"));
+
+    let mut b0 = UnixStream::connect(&d.bridge_sock).unwrap();
+    b0.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    b0.write_all(b"{\"cmd\":\"phone_rpc\",\"op\":\"device.state\"}\n")
+        .unwrap();
+    let mut b0r = BufReader::new(b0);
+    let mut disabled_resp = String::new();
+    b0r.read_line(&mut disabled_resp).unwrap();
+    assert!(disabled_resp.contains("\"E_DISABLED\""));
+
+    let en = send_cmd(
+        &mut ctrl,
+        &mut cr,
+        "PHONE_CONTROL enable {\"enabled\":true,\"categories\":[\"telemetry\",\"intents\",\"clipboard\"]}",
+    );
+    assert!(en.starts_with("OK {\"enabled\":true"));
+
+    let mut b_offline = UnixStream::connect(&d.bridge_sock).unwrap();
+    b_offline
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    b_offline
+        .write_all(b"{\"cmd\":\"phone_rpc\",\"op\":\"device.state\"}\n")
+        .unwrap();
+    let mut bor = BufReader::new(b_offline);
+    let mut offline_resp = String::new();
+    bor.read_line(&mut offline_resp).unwrap();
+    assert!(offline_resp.contains("\"E_APP_OFFLINE\""));
+
+    let (mut sub, mut sr) = d.connect_mutual();
+    assert_eq!(send_cmd(&mut sub, &mut sr, "SUBSCRIBE"), "OK");
+
+    let mut b_async = UnixStream::connect(&d.bridge_sock).unwrap();
+    b_async
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    b_async
+        .write_all(b"{\"cmd\":\"phone_rpc\",\"op\":\"device.battery\",\"wait\":false,\"session\":\"work\"}\n")
+        .unwrap();
+    let mut bar = BufReader::new(b_async.try_clone().unwrap());
+    let mut ticket_line = String::new();
+    bar.read_line(&mut ticket_line).unwrap();
+    assert!(ticket_line.contains("\"status\":\"pending_approval\""));
+    let ev_line = next_line(&mut sr);
+    assert!(ev_line.contains("\"event\":\"phone_rpc\""));
+    assert!(ev_line.contains("\"op\":\"device.battery\""));
+    assert!(ev_line.contains("\"caller\":{"));
+    assert!(ev_line.contains("\"session\":\"work\""));
+
+    let pending_line = send_cmd(&mut ctrl, &mut cr, "PENDING_REQUESTS");
+    assert!(pending_line.starts_with("OK {\"requests\":["));
+    assert!(pending_line.contains("\"op\":\"device.battery\""));
+
+    let id_start = ev_line.find("\"id\":\"").unwrap() + 6;
+    let id_end = ev_line[id_start..].find('"').unwrap() + id_start;
+    let rpc_id = &ev_line[id_start..id_end];
+
+    let reply_cmd = format!(
+        "BRIDGE_RPC_REPLY {{\"id\":\"{rpc_id}\",\"status\":\"approved\",\"data\":{{\"percent\":91,\"charging\":true}}}}"
+    );
+    assert_eq!(send_cmd(&mut ctrl, &mut cr, &reply_cmd), "OK");
+    let closed_ev = next_line(&mut sr);
+    assert!(closed_ev.contains("\"event\":\"phone_rpc_closed\""));
+
+    b_async
+        .write_all(
+            format!("{{\"cmd\":\"phone_rpc_poll\",\"id\":\"{rpc_id}\",\"wait_sec\":1}}\n")
+                .as_bytes(),
+        )
+        .unwrap();
+    let mut poll_resp = String::new();
+    bar.read_line(&mut poll_resp).unwrap();
+    assert!(poll_resp.contains("\"ok\":true"));
+    assert!(poll_resp.contains("\"percent\":91"));
+
+    let stage_bytes = b"\x89PNG\r\n\x1a\nstage-test";
+    ctrl.write_all(
+        format!(
+            "PHONE_STAGE_WRITE 0123456789abcdef png {}\n",
+            stage_bytes.len()
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    ctrl.write_all(stage_bytes).unwrap();
+    ctrl.flush().unwrap();
+    let stage_reply = next_line(&mut cr);
+    assert!(stage_reply
+        .starts_with("OK {\"path\":\"/home/pockd/.cache/pockd/phone/0123456789abcdef.png\""));
+    let staged_disk = d
+        .context_home
+        .join(".cache/pockd/phone/0123456789abcdef.png");
+    assert_eq!(fs::read(&staged_disk).unwrap(), stage_bytes);
+    assert_eq!(
+        fs::metadata(&staged_disk).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let granted = send_cmd(
+        &mut ctrl,
+        &mut cr,
+        "PHONE_CONTROL lease_grant {\"categories\":[\"clipboard\"],\"packages\":[],\"ttl_sec\":120,\"max_calls\":5}",
+    );
+    assert!(granted.starts_with("OK {\"id\":\"lease-1\""));
+
+    let bridge_sock = d.bridge_sock.clone();
+    let killer_waiter = std::thread::spawn(move || {
+        let mut s = UnixStream::connect(&bridge_sock).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(b"{\"cmd\":\"phone_rpc\",\"op\":\"clipboard.read\",\"timeout_sec\":30}\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let mut resp = String::new();
+        let _ = r.read_line(&mut resp);
+        resp
+    });
+    let clip_ev = next_line(&mut sr);
+    assert!(clip_ev.contains("\"op\":\"clipboard.read\""));
+    assert!(clip_ev.contains("\"requires_approval\":true"));
+
+    let kill_resp = send_cmd(&mut ctrl, &mut cr, "PHONE_CONTROL kill");
+    assert!(kill_resp.contains("\"revoked_leases\":1"));
+    assert!(kill_resp.contains("\"cancelled_rpcs\":1"));
+    let _ = killer_waiter.join().unwrap();
+
+    assert_eq!(send_cmd(&mut ctrl, &mut cr, "PING"), "PONG");
+
+    let audit = send_cmd(
+        &mut ctrl,
+        &mut cr,
+        "PHONE_CONTROL audit_tail {\"limit\":20}",
+    );
+    assert!(audit.contains("\"chain_valid\":true"));
+    assert!(audit.contains("\"kill_switch\""));
+}
+
+#[test]
+fn live_phone_chat_otp_scrubber_taint_latch_and_scoped_reply() {
+    let d = LiveDaemon::start("phone-chat", &[]);
+    let (mut ctrl, mut cr) = d.connect_mutual();
+    let (mut sub, mut sr) = d.connect_mutual();
+    assert_eq!(send_cmd(&mut sub, &mut sr, "SUBSCRIBE"), "OK");
+
+    let en = send_cmd(
+        &mut ctrl,
+        &mut cr,
+        "PHONE_CONTROL enable {\"enabled\":true,\"categories\":[\"notify\",\"chat\",\"intents\",\"ui\"]}",
+    );
+    assert!(en.starts_with("OK {\"enabled\":true"));
+
+    let grant = send_cmd(
+        &mut ctrl,
+        &mut cr,
+        "PHONE_CONTROL lease_grant {\"categories\":[\"notify\",\"chat\",\"ui\"],\"packages\":[\"org.telegram.messenger\",\"com.whatsapp\",\"com.booking\"],\"ttl_sec\":180,\"max_calls\":30,\"chat_scope\":{\"package\":\"org.telegram.messenger\",\"conversation_id\":\"conv_42\",\"max_messages\":1}}",
+    );
+    assert!(grant.starts_with("OK {\"id\":\"lease-1\""));
+
+    let mut b = UnixStream::connect(&d.bridge_sock).unwrap();
+    b.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut br = BufReader::new(b.try_clone().unwrap());
+
+    b.write_all(
+        b"{\"cmd\":\"phone_rpc\",\"op\":\"chat.reply\",\"params\":{\"package\":\"org.telegram.messenger\",\"conversation_id\":\"conv_42\",\"text\":\"hi\",\"mode\":\"auto\"},\"wait\":false,\"session\":\"clean\"}\n",
+    )
+    .unwrap();
+    let clean_ticket = next_line(&mut br);
+    assert!(clean_ticket.contains("\"requires_approval\":false"));
+    let ev_auto = next_line(&mut sr);
+    assert!(ev_auto.contains("\"auto_reply\":true"));
+    assert!(ev_auto.contains("\"requires_approval\":false"));
+    let id2_start = ev_auto.find("\"id\":\"").unwrap() + 6;
+    let id2_end = ev_auto[id2_start..].find('"').unwrap() + id2_start;
+    let auto_id = ev_auto[id2_start..id2_end].to_string();
+    assert_eq!(
+        send_cmd(
+            &mut ctrl,
+            &mut cr,
+            &format!("BRIDGE_RPC_REPLY {{\"id\":\"{auto_id}\",\"status\":\"approved\",\"data\":{{\"sent\":true}}}}"),
+        ),
+        "OK"
+    );
+    let _ = next_line(&mut sr);
+
+    b.write_all(
+        b"{\"cmd\":\"phone_rpc\",\"op\":\"chat.reply\",\"params\":{\"package\":\"org.telegram.messenger\",\"conversation_id\":\"conv_42\",\"text\":\"second\",\"mode\":\"auto\"},\"session\":\"clean\"}\n",
+    )
+    .unwrap();
+    let exhausted = next_line(&mut br);
+    assert!(exhausted.contains("\"E_NO_SCOPED_CHAT_LEASE\""));
+
+    assert!(send_cmd(
+        &mut ctrl,
+        &mut cr,
+        "PHONE_CONTROL lease_grant {\"categories\":[\"chat\"],\"packages\":[\"org.telegram.messenger\"],\"ttl_sec\":180,\"max_calls\":10,\"chat_scope\":{\"package\":\"org.telegram.messenger\",\"conversation_id\":\"conv_42\",\"max_messages\":5}}",
+    )
+    .starts_with("OK {\"id\":\"lease-2\""));
+
+    b.write_all(
+        b"{\"cmd\":\"phone_rpc\",\"op\":\"ui.tree\",\"params\":{\"package\":\"com.booking\"},\"wait\":false,\"session\":\"reader\"}\n",
+    )
+    .unwrap();
+    assert!(next_line(&mut br).contains("\"status\":\"pending_approval\""));
+    let ev_tree = next_line(&mut sr);
+    let tid_s = ev_tree.find("\"id\":\"").unwrap() + 6;
+    let tid_e = ev_tree[tid_s..].find('"').unwrap() + tid_s;
+    let tree_id = ev_tree[tid_s..tid_e].to_string();
+    assert_eq!(
+        send_cmd(
+            &mut ctrl,
+            &mut cr,
+            &format!(
+                "BRIDGE_RPC_REPLY {{\"id\":\"{tree_id}\",\"status\":\"approved\",\"data\":{{\"package\":\"com.booking\",\"window_generation\":4,\"secure\":null,\"nodes\":[]}}}}"
+            ),
+        ),
+        "OK"
+    );
+    let _ = next_line(&mut sr);
+
+    b.write_all(
+        b"{\"cmd\":\"phone_rpc\",\"op\":\"chat.read\",\"params\":{\"package\":\"com.whatsapp\",\"conversation_id\":\"wa_1\"},\"wait\":false,\"session\":\"reader\"}\n",
+    )
+    .unwrap();
+    let ticket_line = next_line(&mut br);
+    assert!(ticket_line.contains("\"status\":\"pending_approval\""));
+    let ev_read = next_line(&mut sr);
+    assert!(ev_read.contains("\"op\":\"chat.read\""));
+    assert!(ev_read.contains(
+        "\"allowed_packages\":[\"com.booking\",\"com.whatsapp\",\"org.telegram.messenger\"]"
+    ));
+    let id_start = ev_read.find("\"id\":\"").unwrap() + 6;
+    let id_end = ev_read[id_start..].find('"').unwrap() + id_start;
+    let read_id = ev_read[id_start..id_end].to_string();
+
+    let reply_with_otp = format!(
+        "BRIDGE_RPC_REPLY {{\"id\":\"{read_id}\",\"status\":\"approved\",\"data\":{{\"package\":\"com.whatsapp\",\"conversation_id\":\"wa_1\",\"messages\":[{{\"sender\":\"Bank\",\"text\":\"Your verification code is 739104. Keep secret.\"}}]}}}}"
+    );
+    assert_eq!(send_cmd(&mut ctrl, &mut cr, &reply_with_otp), "OK");
+    let _ = next_line(&mut sr);
+
+    b.write_all(
+        format!("{{\"cmd\":\"phone_rpc_poll\",\"id\":\"{read_id}\",\"wait_sec\":1}}\n").as_bytes(),
+    )
+    .unwrap();
+    let poll_read = next_line(&mut br);
+    assert!(poll_read.contains("[REDACTED:OTP]"));
+    assert!(!poll_read.contains("739104"));
+    assert!(poll_read.contains("\"untrusted_source\":true"));
+    assert!(poll_read.contains("\"redactions\":{\"OTP\":1}"));
+
+    b.write_all(
+        b"{\"cmd\":\"phone_rpc\",\"op\":\"chat.reply\",\"params\":{\"package\":\"org.telegram.messenger\",\"conversation_id\":\"conv_42\",\"text\":\"hi\",\"mode\":\"auto\"},\"session\":\"writer\"}\n",
+    )
+    .unwrap();
+    let tainted_auto = next_line(&mut br);
+    assert!(tainted_auto.contains("\"E_CROSS_APP_TAINT\""));
+
+    b.write_all(
+        b"{\"cmd\":\"phone_rpc\",\"op\":\"intent.open\",\"params\":{\"action\":\"view\",\"uri\":\"https://example.com\"},\"wait\":false,\"session\":\"writer\"}\n",
+    )
+    .unwrap();
+    let tainted_intent = next_line(&mut br);
+    assert!(tainted_intent.contains("\"requires_approval\":true"));
+    let ev_intent = next_line(&mut sr);
+    let iid_s = ev_intent.find("\"id\":\"").unwrap() + 6;
+    let iid_e = ev_intent[iid_s..].find('"').unwrap() + iid_s;
+    let intent_id = ev_intent[iid_s..iid_e].to_string();
+    assert_eq!(
+        send_cmd(
+            &mut ctrl,
+            &mut cr,
+            &format!("BRIDGE_RPC_REPLY {{\"id\":\"{intent_id}\",\"status\":\"denied\",\"code\":\"E_OWNER_DENIED\"}}"),
+        ),
+        "OK"
+    );
+    let _ = next_line(&mut sr);
+
+    b.write_all(
+        b"{\"cmd\":\"phone_rpc\",\"op\":\"ui.tap\",\"params\":{\"expected_package\":\"com.booking\",\"window_generation\":4,\"x\":100,\"y\":200},\"wait\":false,\"session\":\"writer\"}\n",
+    )
+    .unwrap();
+    let tainted_tap = next_line(&mut br);
+    assert!(tainted_tap.contains("\"requires_approval\":true"));
+    let ev_tap = next_line(&mut sr);
+    assert!(ev_tap.contains("\"requires_biometric\":true"));
+
+    let audit = send_cmd(
+        &mut ctrl,
+        &mut cr,
+        "PHONE_CONTROL audit_tail {\"limit\":20}",
+    );
+    assert!(audit.contains("\"chain_valid\":true"));
+    assert!(audit.contains("\"redactions\":1"));
+    assert!(audit.contains("\"E_CROSS_APP_TAINT\""));
+}
+
+fn openssl_generate_p256(dir: &Path, name: &str) -> (PathBuf, String) {
+    let priv_path = dir.join(format!("{name}.pem"));
+    let pub_der = dir.join(format!("{name}.pub.der"));
+    let st1 = Command::new("openssl")
+        .args([
+            "ecparam",
+            "-name",
+            "prime256v1",
+            "-genkey",
+            "-noout",
+            "-out",
+            priv_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("run openssl ecparam");
+    assert!(st1.success());
+    let st2 = Command::new("openssl")
+        .args([
+            "pkey",
+            "-in",
+            priv_path.to_str().unwrap(),
+            "-pubout",
+            "-outform",
+            "DER",
+            "-out",
+            pub_der.to_str().unwrap(),
+        ])
+        .status()
+        .expect("run openssl pkey");
+    assert!(st2.success());
+    let b64_out = Command::new("openssl")
+        .args(["base64", "-A", "-in", pub_der.to_str().unwrap()])
+        .output()
+        .expect("run openssl base64");
+    assert!(b64_out.status.success());
+    let pub_b64 = String::from_utf8(b64_out.stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+    (priv_path, pub_b64)
+}
+
+fn openssl_sign_p256(dir: &Path, priv_path: &Path, tag: &str, payload: &[u8]) -> String {
+    let msg_path = dir.join(format!("{tag}.msg"));
+    let sig_path = dir.join(format!("{tag}.sig"));
+    fs::write(&msg_path, payload).unwrap();
+    let st = Command::new("openssl")
+        .args([
+            "dgst",
+            "-sha256",
+            "-sign",
+            priv_path.to_str().unwrap(),
+            "-out",
+            sig_path.to_str().unwrap(),
+            msg_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("run openssl dgst");
+    assert!(st.success());
+    let b64_out = Command::new("openssl")
+        .args(["base64", "-A", "-in", sig_path.to_str().unwrap()])
+        .output()
+        .expect("run openssl base64");
+    assert!(b64_out.status.success());
+    String::from_utf8(b64_out.stdout)
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+#[test]
+fn live_phone_ui_toctou_anti_self_approval_and_biometric_gate() {
+    let d = LiveDaemon::start("phone-ui", &[]);
+    let (mut ctrl, mut cr) = d.connect_mutual();
+    let (mut sub, mut sr) = d.connect_mutual();
+    assert_eq!(send_cmd(&mut sub, &mut sr, "SUBSCRIBE"), "OK");
+
+    assert!(send_cmd(
+        &mut ctrl,
+        &mut cr,
+        "PHONE_CONTROL enable {\"enabled\":true,\"categories\":[\"ui\",\"clipboard\"]}",
+    )
+    .starts_with("OK {\"enabled\":true"));
+
+    assert!(send_cmd(
+        &mut ctrl,
+        &mut cr,
+        "PHONE_CONTROL lease_grant {\"categories\":[\"ui\",\"clipboard\"],\"packages\":[\"com.booking\"],\"ttl_sec\":180,\"max_calls\":30}",
+    )
+    .starts_with("OK {\"id\":\"lease-1\""));
+
+    let mut b = UnixStream::connect(&d.bridge_sock).unwrap();
+    b.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut br = BufReader::new(b.try_clone().unwrap());
+
+    b.write_all(
+        b"{\"cmd\":\"phone_rpc\",\"op\":\"ui.tap\",\"params\":{\"expected_package\":\"com.booking\",\"window_generation\":3,\"x\":100,\"y\":200}}\n",
+    )
+    .unwrap();
+    assert!(next_line(&mut br).contains("\"E_TOCTOU_NO_SNAPSHOT\""));
+
+    b.write_all(
+        b"{\"cmd\":\"phone_rpc\",\"op\":\"ui.tree\",\"params\":{\"package\":\"com.booking\"},\"wait\":false}\n",
+    )
+    .unwrap();
+    assert!(next_line(&mut br).contains("\"status\":\"pending_approval\""));
+    let tree_ev = next_line(&mut sr);
+    let tid_s = tree_ev.find("\"id\":\"").unwrap() + 6;
+    let tid_e = tree_ev[tid_s..].find('"').unwrap() + tid_s;
+    let tree_id = tree_ev[tid_s..tid_e].to_string();
+    assert_eq!(
+        send_cmd(
+            &mut ctrl,
+            &mut cr,
+            &format!(
+                "BRIDGE_RPC_REPLY {{\"id\":\"{tree_id}\",\"status\":\"approved\",\"data\":{{\"package\":\"com.booking\",\"window_generation\":3,\"secure\":null,\"nodes\":[]}}}}"
+            ),
+        ),
+        "OK"
+    );
+    let _ = next_line(&mut sr);
+
+    b.write_all(
+        b"{\"cmd\":\"phone_rpc\",\"op\":\"ui.tap\",\"params\":{\"expected_package\":\"com.booking\",\"window_generation\":3,\"text\":\"Complete Booking\"},\"wait\":false}\n",
+    )
+    .unwrap();
+    let pay_ticket = next_line(&mut br);
+    assert!(pay_ticket.contains("\"requires_approval\":true"));
+    let pay_ev = next_line(&mut sr);
+    assert!(pay_ev.contains("\"requires_biometric\":true"));
+    let pid_s = pay_ev.find("\"id\":\"").unwrap() + 6;
+    let pid_e = pay_ev[pid_s..].find('"').unwrap() + pid_s;
+    let pay_id = pay_ev[pid_s..pid_e].to_string();
+    let ns = pay_ev.find("\"approval_nonce\":\"").unwrap() + 18;
+    let ne = pay_ev[ns..].find('"').unwrap() + ns;
+    let nonce = pay_ev[ns..ne].to_string();
+
+    b.write_all(
+        b"{\"cmd\":\"phone_rpc\",\"op\":\"ui.tap\",\"params\":{\"expected_package\":\"com.booking\",\"window_generation\":3,\"x\":10,\"y\":20}}\n",
+    )
+    .unwrap();
+    assert!(next_line(&mut br).contains("\"E_APPROVAL_ACTIVE\""));
+
+    let missing_att = send_cmd(
+        &mut ctrl,
+        &mut cr,
+        &format!(
+            "BRIDGE_RPC_REPLY {{\"id\":\"{pay_id}\",\"status\":\"approved\",\"data\":{{\"tapped\":true}}}}"
+        ),
+    );
+    assert!(missing_att.starts_with("ERR missing biometric attestation"));
+
+    let unsigned_dc = send_cmd(
+        &mut ctrl,
+        &mut cr,
+        &format!(
+            "BRIDGE_RPC_REPLY {{\"id\":\"{pay_id}\",\"status\":\"approved\",\"data\":{{\"tapped\":true}},\"attestation\":{{\"alg\":\"DEVICE_CREDENTIAL\",\"rpc_id\":\"{pay_id}\",\"op\":\"ui.tap\",\"nonce\":\"{nonce}\",\"validity_sec\":0}}}}"
+        ),
+    );
+    assert!(unsigned_dc.starts_with("ERR biometric attestation must use Keystore-signed ES256"));
+
+    let forged_att = send_cmd(
+        &mut ctrl,
+        &mut cr,
+        &format!(
+            "BRIDGE_RPC_REPLY {{\"id\":\"{pay_id}\",\"status\":\"approved\",\"data\":{{\"tapped\":true}},\"attestation\":{{\"alg\":\"ES256\",\"rpc_id\":\"{pay_id}\",\"op\":\"ui.tap\",\"nonce\":\"{nonce}\",\"validity_sec\":0,\"pubkey_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\",\"sig_b64\":\"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\"}}}}"
+        ),
+    );
+    assert!(forged_att.starts_with("ERR "));
+
+    let (key1_priv, key1_pub_b64) = openssl_generate_p256(&d.work_dir, "att1");
+    let (key2_priv, key2_pub_b64) = openssl_generate_p256(&d.work_dir, "att2");
+    let challenge1 = format!("pockd-phone-approval-v1\n{pay_id}\nui.tap\n{nonce}");
+    let sig1_b64 = openssl_sign_p256(&d.work_dir, &key1_priv, "s1", challenge1.as_bytes());
+    let valid_att = format!(
+        "BRIDGE_RPC_REPLY {{\"id\":\"{pay_id}\",\"status\":\"approved\",\"data\":{{\"tapped\":true}},\"attestation\":{{\"alg\":\"ES256\",\"rpc_id\":\"{pay_id}\",\"op\":\"ui.tap\",\"nonce\":\"{nonce}\",\"validity_sec\":0,\"pubkey_b64\":\"{key1_pub_b64}\",\"sig_b64\":\"{sig1_b64}\"}}}}"
+    );
+    assert_eq!(send_cmd(&mut ctrl, &mut cr, &valid_att), "OK");
+    let _ = next_line(&mut sr);
+
+    b.write_all(
+        b"{\"cmd\":\"phone_rpc\",\"op\":\"ui.tap\",\"params\":{\"expected_package\":\"com.booking\",\"window_generation\":3,\"text\":\"Pay Now\"},\"wait\":false}\n",
+    )
+    .unwrap();
+    assert!(next_line(&mut br).contains("\"requires_approval\":true"));
+    let pay2_ev = next_line(&mut sr);
+    let p2s = pay2_ev.find("\"id\":\"").unwrap() + 6;
+    let p2e = pay2_ev[p2s..].find('"').unwrap() + p2s;
+    let pay2_id = pay2_ev[p2s..p2e].to_string();
+    let n2s = pay2_ev.find("\"approval_nonce\":\"").unwrap() + 18;
+    let n2e = pay2_ev[n2s..].find('"').unwrap() + n2s;
+    let nonce2 = pay2_ev[n2s..n2e].to_string();
+
+    let challenge2 = format!("pockd-phone-approval-v1\n{pay2_id}\nui.tap\n{nonce2}");
+    let sig2_wrong_key = openssl_sign_p256(&d.work_dir, &key2_priv, "s2k2", challenge2.as_bytes());
+    let sub_key_resp = send_cmd(
+        &mut ctrl,
+        &mut cr,
+        &format!(
+            "BRIDGE_RPC_REPLY {{\"id\":\"{pay2_id}\",\"status\":\"approved\",\"data\":{{\"tapped\":true}},\"attestation\":{{\"alg\":\"ES256\",\"rpc_id\":\"{pay2_id}\",\"op\":\"ui.tap\",\"nonce\":\"{nonce2}\",\"validity_sec\":0,\"pubkey_b64\":\"{key2_pub_b64}\",\"sig_b64\":\"{sig2_wrong_key}\"}}}}"
+        ),
+    );
+    assert!(sub_key_resp.contains("pinned keystore key"));
+
+    let sig2_pinned_key = openssl_sign_p256(&d.work_dir, &key1_priv, "s2k1", challenge2.as_bytes());
+    let pinned_ok = send_cmd(
+        &mut ctrl,
+        &mut cr,
+        &format!(
+            "BRIDGE_RPC_REPLY {{\"id\":\"{pay2_id}\",\"status\":\"approved\",\"data\":{{\"tapped\":true}},\"attestation\":{{\"alg\":\"ES256\",\"rpc_id\":\"{pay2_id}\",\"op\":\"ui.tap\",\"nonce\":\"{nonce2}\",\"validity_sec\":0,\"pubkey_b64\":\"{key1_pub_b64}\",\"sig_b64\":\"{sig2_pinned_key}\"}}}}"
+        ),
+    );
+    assert_eq!(pinned_ok, "OK");
+    let _ = next_line(&mut sr);
+}
+
+#[test]
+fn live_host_flag_secure_blocks_ui_and_audit_rotation_preserves_chain() {
+    use pockd_daemon::phone_audit::PhoneAuditLog;
+
+    let fixture_dir = unique_dir("flag-secure-fixture");
+    let fixture_path = fixture_dir.join("dumpsys-window.txt");
+    fs::write(
+        &fixture_path,
+        "  Window #1 Window{111 u0 com.example.vault/Main}:\n    mAttrs={ty=BASE_APPLICATION fl=LAYOUT_IN_SCREEN SECURE}\n    isOnScreen=true\n    isVisible=true\n",
+    )
+    .unwrap();
+
+    let d = LiveDaemon::start_with_env(
+        "flag-secure",
+        &[],
+        &[(
+            "POCKD_TEST_DUMPSYS_WINDOW_FILE",
+            fixture_path.to_str().unwrap(),
+        )],
+    );
+    let (mut ctrl, mut cr) = d.connect_mutual();
+    let (mut sub, mut sr) = d.connect_mutual();
+    assert_eq!(send_cmd(&mut sub, &mut sr, "SUBSCRIBE"), "OK");
+
+    assert!(send_cmd(
+        &mut ctrl,
+        &mut cr,
+        "PHONE_CONTROL enable {\"enabled\":true,\"categories\":[\"ui\"]}",
+    )
+    .starts_with("OK {\"enabled\":true"));
+    assert!(send_cmd(
+        &mut ctrl,
+        &mut cr,
+        "PHONE_CONTROL lease_grant {\"categories\":[\"ui\"],\"packages\":[\"com.booking\"],\"ttl_sec\":120,\"max_calls\":10}",
+    )
+    .starts_with("OK {\"id\":\"lease-1\""));
+
+    let mut b = UnixStream::connect(&d.bridge_sock).unwrap();
+    b.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut br = BufReader::new(b.try_clone().unwrap());
+    b.write_all(
+        b"{\"cmd\":\"phone_rpc\",\"op\":\"ui.tree\",\"params\":{\"package\":\"com.booking\"}}\n",
+    )
+    .unwrap();
+    let blocked = next_line(&mut br);
+    assert!(blocked.contains("\"E_PROTECTED_WINDOW\""));
+    let _ = fs::remove_dir_all(&fixture_dir);
+
+    let audit_dir = unique_dir("audit-rotation");
+    let mut log = PhoneAuditLog::open_with_max_bytes(audit_dir.to_str().unwrap(), 300);
+    let mut prev_hash = String::new();
+    let mut last_seq = 0u64;
+    for i in 1..=8 {
+        let rec = log.append(
+            1000 + i,
+            "rpc_reply",
+            "device.state",
+            0,
+            "approved",
+            "",
+            42,
+            "claude",
+            "",
+            "",
+            false,
+            0,
+        );
+        if !prev_hash.is_empty() {
+            assert_eq!(rec.prev_hash, prev_hash);
+            assert_eq!(rec.seq, last_seq + 1);
+        }
+        prev_hash = rec.hash.clone();
+        last_seq = rec.seq;
+    }
+    assert!(audit_dir.join("phone-audit.jsonl.1").is_file());
+    assert!(audit_dir.join("phone-audit.jsonl").is_file());
+
+    let reopened = PhoneAuditLog::open_with_max_bytes(audit_dir.to_str().unwrap(), 300);
+    assert!(reopened.chain_valid());
+    assert_eq!(reopened.head_hash(), prev_hash);
+    assert_eq!(reopened.tail(1).last().unwrap().seq, last_seq);
+
+    let rot_path = audit_dir.join("phone-audit.jsonl.1");
+    let tampered = fs::read_to_string(&rot_path)
+        .unwrap()
+        .replace("\"approved\"", "\"tampered\"");
+    fs::write(&rot_path, tampered).unwrap();
+    let bad = PhoneAuditLog::open_with_max_bytes(audit_dir.to_str().unwrap(), 300);
+    assert!(!bad.chain_valid());
+    let _ = fs::remove_dir_all(&audit_dir);
+}
+
+#[test]
+fn bridge_run_directory_survives_strict_init_umask_077() {
+    use std::os::unix::process::CommandExt;
+
+    for pre_create_0700 in [false, true] {
+        let work_dir = unique_dir(if pre_create_0700 {
+            "umask-heal"
+        } else {
+            "umask-fresh"
+        });
+        let token_file = work_dir.join("pockd.token");
+        fs::write(&token_file, format!("{TEST_TOKEN}\n")).unwrap();
+        fs::set_permissions(&token_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let state_dir = work_dir.join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let run_dir = state_dir.join("run");
+        if pre_create_0700 {
+            fs::create_dir_all(&run_dir).unwrap();
+            fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let port_file = work_dir.join("pockd.port");
+        let bridge_sock = run_dir.join("bridge.sock");
+
+        let mut cmd = Command::new(daemon_binary());
+        cmd.args([
+            "--host-pty",
+            "--host-shell",
+            "/bin/sh",
+            "--tcp",
+            "0",
+            "--token-file",
+            token_file.to_str().unwrap(),
+            "--port-file",
+            port_file.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--bridge-socket",
+            bridge_sock.to_str().unwrap(),
+            "--distro",
+            "debian",
+        ]);
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::umask(0o077);
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().expect("spawn pockd under umask 077");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !bridge_sock.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let run_mode = fs::metadata(&run_dir).unwrap().permissions().mode() & 0o777;
+        let sock_mode = fs::metadata(&bridge_sock).unwrap().permissions().mode() & 0o777;
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = fs::remove_dir_all(&work_dir);
+
+        assert_eq!(run_mode, 0o755);
+        assert_eq!(sock_mode, 0o660);
+    }
 }

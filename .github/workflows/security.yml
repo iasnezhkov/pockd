@@ -1,0 +1,98 @@
+# SPDX-FileCopyrightText: 2026 pockd Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+name: Security
+
+on:
+  push:
+    branches:
+      - main
+      - "release/*"
+  pull_request:
+  schedule:
+    - cron: "15 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pockd-security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  betterleaks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      BETTERLEAKS_VERSION: 2.0.3
+      BETTERLEAKS_SHA256: 08300905d9c526a19712779ba05084a734ed9fdcc633da72a8ec4a708a6ba2ac
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Scan working tree for secrets with betterleaks
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/betterleaks.tar.gz"
+          curl -fsSL "https://github.com/betterleaks/betterleaks/releases/download/v${BETTERLEAKS_VERSION}/betterleaks_${BETTERLEAKS_VERSION}_linux_x64.tar.gz" -o "$archive"
+          printf '%s  %s\n' "$BETTERLEAKS_SHA256" "$archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/betterleaks-bin"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/betterleaks-bin" betterleaks
+          "$RUNNER_TEMP/betterleaks-bin/betterleaks" fs . --confidence medium --no-banner --redact
+
+  workflow-lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+    env:
+      ACTIONLINT_VERSION: 1.7.12
+      ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Lint GitHub Actions workflows with actionlint
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/actionlint.tar.gz"
+          curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" -o "$archive"
+          printf '%s  %s\n' "$ACTIONLINT_SHA256" "$archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/actionlint-bin"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/actionlint-bin" actionlint
+          "$RUNNER_TEMP/actionlint-bin/actionlint" -shellcheck= .github/workflows/*.yml
+
+      - name: Audit GitHub Actions security with zizmor
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1
+        with:
+          min-severity: medium
+          min-confidence: medium
+          advanced-security: true
+
+  cargo-security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_DENY_VERSION: 0.22.3
+      CARGO_DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+
+      - name: Audit daemon dependencies with cargo-deny
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/cargo-deny.tar.gz"
+          curl -fsSL "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz" -o "$archive"
+          printf '%s  %s\n' "$CARGO_DENY_SHA256" "$archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/cargo-deny-bin"
+          tar -xzf "$archive" --strip-components=1 -C "$RUNNER_TEMP/cargo-deny-bin" "cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl/cargo-deny"
+          "$RUNNER_TEMP/cargo-deny-bin/cargo-deny" --manifest-path ./daemon/Cargo.toml --config daemon/deny.toml check advisories licenses bans sources

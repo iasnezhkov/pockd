@@ -29,6 +29,7 @@ PAIR_ACTION="dev.nonbiri.pockd.action.PAIR_TOKEN"
 PAIR_EXTRA="dev.nonbiri.pockd.extra.TOKEN"
 
 REPO="iasnezhkov/pockd"
+PINNED_RELEASE_PUBKEY_HEX="32231490284849ac39addd75148f6728df1c7ec53c553310a63245cafd49fee8"
 VERSION="latest"
 DISTRO="debian"
 PORT=47351
@@ -777,9 +778,9 @@ curl_https() {
   local output_path="$3"
   local extra_flags=()
   if [ "$send_auth" = "api" ]; then
-    extra_flags=(-fsSL --proto '=https' --tlsv1.2 --retry 3)
+    extra_flags=(-fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3)
   else
-    extra_flags=(-fL --proto '=https' --tlsv1.2 --retry 3)
+    extra_flags=(-fL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3)
   fi
   if [ "$send_auth" = "api" ] && [ -n "${GITHUB_TOKEN:-}" ]; then
     if ! printf '%s' "$GITHUB_TOKEN" | grep -Eq '^[A-Za-z0-9_.-]+$'; then
@@ -840,10 +841,199 @@ PYTHON
   log "verified $asset_name sha256=${digest:0:16}..."
 }
 
+verify_ed25519_detached() {
+  local file_path="$1"
+  local sig_path="$2"
+  local label="$3"
+  if [ "$ALLOW_UNVERIFIED" -eq 1 ]; then
+    log "WARNING: skipping Ed25519 signature verification for $label (--allow-unverified)"
+    return 0
+  fi
+  local rc=0
+  python3 - "$file_path" "$sig_path" "$PINNED_RELEASE_PUBKEY_HEX" <<'PYTHON' || rc=$?
+import base64
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+file_path, sig_path, pub_hex = sys.argv[1], sys.argv[2], sys.argv[3].strip().lower()
+with open(sig_path, "rb") as fh:
+    sig_bytes = fh.read()
+if len(sig_bytes) != 64:
+    sys.stderr.write("invalid detached Ed25519 signature length: %d\n" % len(sig_bytes))
+    sys.exit(1)
+
+spki_prefix = bytes.fromhex("302a300506032b6570032100")
+raw_pub = bytes.fromhex(pub_hex)
+b64 = base64.encodebytes(spki_prefix + raw_pub).decode("ascii")
+pub_pem = ("-----BEGIN PUBLIC KEY-----\n%s-----END PUBLIC KEY-----\n" % b64).encode("ascii")
+
+openssl_bin = shutil.which("openssl")
+if openssl_bin:
+    with tempfile.TemporaryDirectory() as td:
+        pub_path = os.path.join(td, "pub.pem")
+        with open(pub_path, "wb") as fh:
+            fh.write(pub_pem)
+        proc = subprocess.run(
+            [
+                openssl_bin,
+                "pkeyutl",
+                "-verify",
+                "-pubin",
+                "-inkey",
+                pub_path,
+                "-rawin",
+                "-in",
+                file_path,
+                "-sigfile",
+                sig_path,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode == 0:
+            sys.exit(0)
+        err_text = (proc.stderr or proc.stdout or "").lower()
+        if "unknown option" not in err_text and "unsupported" not in err_text:
+            sys.stderr.write("Ed25519 verification failed: %s\n" % (proc.stderr or proc.stdout).strip())
+            sys.exit(1)
+
+try:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    from cryptography.exceptions import InvalidSignature
+except ImportError:
+    sys.exit(2)
+
+with open(file_path, "rb") as fh:
+    data = fh.read()
+try:
+    Ed25519PublicKey.from_public_bytes(raw_pub).verify(sig_bytes, data)
+except InvalidSignature:
+    sys.stderr.write("Ed25519 signature verification failed\n")
+    sys.exit(1)
+PYTHON
+  if [ "$rc" -eq 0 ]; then
+    log "verified Ed25519 signature for $label"
+    return 0
+  elif [ "$rc" -eq 2 ]; then
+    log "WARNING: host lacks openssl/cryptography Ed25519 verifier; skipping Ed25519 check for $label (SHA-256 still enforced)"
+    return 0
+  else
+    fail "Ed25519 signature verification failed for $label"
+  fi
+}
+
+verify_daemon_sig_manifest() {
+  local binary_path="$1"
+  local sig_manifest_path="$2"
+  local label="$3"
+  if [ "$ALLOW_UNVERIFIED" -eq 1 ]; then
+    log "WARNING: skipping daemon Ed25519 manifest check for $label (--allow-unverified)"
+    return 0
+  fi
+  local rc=0
+  python3 - "$binary_path" "$sig_manifest_path" "$PINNED_RELEASE_PUBKEY_HEX" <<'PYTHON' || rc=$?
+import base64
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+bin_path, sig_path, pub_hex = sys.argv[1], sys.argv[2], sys.argv[3].strip().lower()
+with open(sig_path, "rb") as fh:
+    raw = fh.read()
+text = raw.decode("ascii")
+if not text.endswith("\n"):
+    sys.stderr.write("daemon signature manifest missing trailing newline\n")
+    sys.exit(1)
+lines = text.split("\n")[:-1]
+if len(lines) != 6 or lines[0] != "pockd-daemon-update-v1":
+    sys.stderr.write("daemon signature manifest format invalid\n")
+    sys.exit(1)
+fields = {}
+for line, key in zip(lines[1:], ("version", "arch", "size", "sha256", "sig")):
+    prefix = key + "="
+    if not line.startswith(prefix):
+        sys.stderr.write("daemon signature manifest missing %s=\n" % key)
+        sys.exit(1)
+    fields[key] = line[len(prefix):]
+if fields["arch"] != "arm64" or not re.fullmatch(r"[0-9a-f]{64}", fields["sha256"]) or not re.fullmatch(r"[0-9a-f]{128}", fields["sig"]):
+    sys.stderr.write("daemon signature manifest fields invalid\n")
+    sys.exit(1)
+hasher = hashlib.sha256()
+size = 0
+with open(bin_path, "rb") as fh:
+    for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+        hasher.update(chunk)
+        size += len(chunk)
+if str(size) != fields["size"] or hasher.hexdigest().lower() != fields["sha256"]:
+    sys.stderr.write("daemon binary does not match signed manifest size/sha256\n")
+    sys.exit(1)
+payload = ("\n".join(lines[:5]) + "\n").encode("ascii")
+sig_bytes = bytes.fromhex(fields["sig"])
+raw_pub = bytes.fromhex(pub_hex)
+spki_prefix = bytes.fromhex("302a300506032b6570032100")
+b64 = base64.encodebytes(spki_prefix + raw_pub).decode("ascii")
+pub_pem = ("-----BEGIN PUBLIC KEY-----\n%s-----END PUBLIC KEY-----\n" % b64).encode("ascii")
+
+openssl_bin = shutil.which("openssl")
+if openssl_bin:
+    with tempfile.TemporaryDirectory() as td:
+        pub_p = os.path.join(td, "pub.pem")
+        msg_p = os.path.join(td, "payload")
+        sig_p = os.path.join(td, "sig.bin")
+        with open(pub_p, "wb") as fh:
+            fh.write(pub_pem)
+        with open(msg_p, "wb") as fh:
+            fh.write(payload)
+        with open(sig_p, "wb") as fh:
+            fh.write(sig_bytes)
+        proc = subprocess.run(
+            [openssl_bin, "pkeyutl", "-verify", "-pubin", "-inkey", pub_p, "-rawin", "-in", msg_p, "-sigfile", sig_p],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode == 0:
+            sys.exit(0)
+        err_text = (proc.stderr or proc.stdout or "").lower()
+        if "unknown option" not in err_text and "unsupported" not in err_text:
+            sys.stderr.write("daemon Ed25519 verification failed: %s\n" % (proc.stderr or proc.stdout).strip())
+            sys.exit(1)
+
+try:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    from cryptography.exceptions import InvalidSignature
+except ImportError:
+    sys.exit(2)
+
+try:
+    Ed25519PublicKey.from_public_bytes(raw_pub).verify(sig_bytes, payload)
+except InvalidSignature:
+    sys.stderr.write("daemon Ed25519 signature verification failed\n")
+    sys.exit(1)
+PYTHON
+  if [ "$rc" -eq 0 ]; then
+    log "verified Ed25519 daemon signature for $label"
+    return 0
+  elif [ "$rc" -eq 2 ]; then
+    log "WARNING: host lacks openssl/cryptography Ed25519 verifier; skipping Ed25519 check for $label (SHA-256 still enforced)"
+    return 0
+  else
+    fail "daemon Ed25519 signature verification failed for $label"
+  fi
+}
+
 download_release_assets() {
   ensure_work_dir
   local meta_file="$WORK_DIR/release.json"
   local sums_file="$WORK_DIR/SHA256SUMS"
+  local sums_sig_file="$WORK_DIR/SHA256SUMS.sig"
+  local daemon_sig_file="$WORK_DIR/pockd-arm64.sig"
 
   log "fetching release metadata from $RELEASE_API_URL"
   curl_https "api" "$RELEASE_API_URL" "$meta_file" ||
@@ -904,7 +1094,12 @@ if not rootfs_url:
 
 sums_name, sums_url = pick(lambda n: n in ("sha256sums", "sha256sums.txt"))
 if not sums_url:
-    sums_name, sums_url = pick(lambda n: "sha256" in n and not n.endswith((".apk", ".img", ".zst", ".gz", ".xz")))
+    sums_name, sums_url = pick(lambda n: "sha256" in n and not n.endswith((".apk", ".img", ".zst", ".gz", ".xz", ".sig")))
+
+sums_sig_name, sums_sig_url = pick(lambda n: n == "sha256sums.sig")
+daemon_sig_name, daemon_sig_url = pick(
+    lambda n: n.endswith(".sig") and "arm64" in n and ("pockd" in n or "linuxd" in n)
+)
 
 for label, val in [
     ("TAG", tag),
@@ -912,17 +1107,21 @@ for label, val in [
     ("APK_URL", apk_url),
     ("DAEMON_NAME", daemon_name),
     ("DAEMON_URL", daemon_url),
+    ("DAEMON_SIG_NAME", daemon_sig_name),
+    ("DAEMON_SIG_URL", daemon_sig_url),
     ("ROOTFS_NAME", rootfs_name),
     ("ROOTFS_URL", rootfs_url),
     ("SUMS_NAME", sums_name),
     ("SUMS_URL", sums_url),
+    ("SUMS_SIG_NAME", sums_sig_name),
+    ("SUMS_SIG_URL", sums_sig_url),
 ]:
     sys.stdout.write("%s\t%s\n" % (label, val))
 PYTHON
   )"
 
-  local tag="" apk_name="" apk_url="" daemon_name="" daemon_url=""
-  local rootfs_name="" rootfs_url="" sums_name="" sums_url=""
+  local tag="" apk_name="" apk_url="" daemon_name="" daemon_url="" daemon_sig_name="" daemon_sig_url=""
+  local rootfs_name="" rootfs_url="" sums_name="" sums_url="" sums_sig_name="" sums_sig_url=""
   while IFS=$'\t' read -r key val; do
     case "$key" in
       TAG) tag="$val" ;;
@@ -930,10 +1129,14 @@ PYTHON
       APK_URL) apk_url="$val" ;;
       DAEMON_NAME) daemon_name="$val" ;;
       DAEMON_URL) daemon_url="$val" ;;
+      DAEMON_SIG_NAME) daemon_sig_name="$val" ;;
+      DAEMON_SIG_URL) daemon_sig_url="$val" ;;
       ROOTFS_NAME) rootfs_name="$val" ;;
       ROOTFS_URL) rootfs_url="$val" ;;
       SUMS_NAME) sums_name="$val" ;;
       SUMS_URL) sums_url="$val" ;;
+      SUMS_SIG_NAME) sums_sig_name="$val" ;;
+      SUMS_SIG_URL) sums_sig_url="$val" ;;
     esac
   done <<< "$resolved"
 
@@ -951,6 +1154,15 @@ PYTHON
     fail "release $tag in $REPO has no SHA256SUMS asset (pass --allow-unverified to override)"
   fi
 
+  if [ -f "$sums_file" ] && [ -n "$sums_sig_url" ]; then
+    log "downloading checksum signature $sums_sig_name"
+    if curl_https "asset" "$sums_sig_url" "$sums_sig_file"; then
+      verify_ed25519_detached "$sums_file" "$sums_sig_file" "$sums_name"
+    elif [ "$ALLOW_UNVERIFIED" -eq 0 ]; then
+      fail "failed to download $sums_sig_name (pass --allow-unverified to override)"
+    fi
+  fi
+
   if [ "$SKIP_APP" -eq 0 ] && [ -z "$APK" ]; then
     [ -n "$apk_url" ] || fail "release $tag in $REPO has no APK asset"
     APK="$WORK_DIR/$apk_name"
@@ -965,6 +1177,15 @@ PYTHON
     log "downloading $daemon_name"
     curl_https "asset" "$daemon_url" "$DAEMON_BINARY"
     verify_sha256_required "$DAEMON_BINARY" "$daemon_name" "$sums_file" || fail "checksum verification failed for $daemon_name"
+    if [ -n "$daemon_sig_url" ]; then
+      log "downloading daemon signature $daemon_sig_name"
+      if curl_https "asset" "$daemon_sig_url" "$daemon_sig_file"; then
+        verify_sha256_required "$daemon_sig_file" "$daemon_sig_name" "$sums_file" || fail "checksum verification failed for $daemon_sig_name"
+        verify_daemon_sig_manifest "$DAEMON_BINARY" "$daemon_sig_file" "$daemon_name"
+      elif [ "$ALLOW_UNVERIFIED" -eq 0 ]; then
+        fail "failed to download $daemon_sig_name (pass --allow-unverified to override)"
+      fi
+    fi
     chmod 0755 "$DAEMON_BINARY"
   fi
 
@@ -1148,11 +1369,11 @@ if [ "$NEED_START" -eq 1 ]; then
   START_CMD="$START_CMD --distro $DISTRO $ROOTFS_ARGS"
   if run_root "$DEVICE_DAEMON --help 2>&1 | grep -q -- --log-file" >/dev/null 2>&1; then
     START_CMD="$START_CMD --log-file $DEVICE_LOG --log-max-bytes $DEVICE_LOG_MAX_BYTES"
-    START_REDIRECT=">>$DEVICE_LOG 2>&1"
+    START_REDIRECT=">/dev/null 2>&1"
     log "the daemon owns $DEVICE_LOG with bounded rotation at $DEVICE_LOG_MAX_BYTES bytes"
   else
-    START_REDIRECT=">>$DEVICE_LOG 2>&1"
-    log "legacy daemon without --log-file; $DEVICE_LOG is unbounded"
+    START_REDIRECT=">/dev/null 2>&1"
+    log "legacy daemon without --log-file; stdout/stderr redirected to /dev/null"
   fi
   log "starting pockd on 127.0.0.1:$PORT"
   if run_root "command -v setsid >/dev/null 2>&1" >/dev/null 2>&1; then

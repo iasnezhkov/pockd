@@ -2,20 +2,25 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
+  PINNED_RELEASE_PUBKEY_HEX,
   classifyLocalFiles,
   detectCompression,
   fetchManifest,
+  parseDaemonUpdateSigManifest,
   parseSha256Sums,
   peekZstdContentSize,
   resolveArtifactPlan,
   validateManifest,
   validateReleaseCatalog,
+  verifyDaemonSignatureManifest,
+  verifyDetachedFileSignature,
 } from '../src/manifest.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -80,6 +85,11 @@ test('manifest.example.json validates cleanly and rejects unsafe URLs, bad SHA-2
   const protoRelUrl = structuredClone(raw);
   protoRelUrl.assets.apk.url = '//evil.example/pockd.apk';
   assert.throws(() => validateManifest(protoRelUrl), /protocol-relative/i);
+
+  const untrustedOrigin = structuredClone(raw);
+  untrustedOrigin.assets.apk.url = 'https://evil.example/pockd-v0.1.0.apk';
+  assert.throws(() => validateManifest(untrustedOrigin), (err) => err.code === 'UNTRUSTED_ORIGIN');
+  assert.equal(validateManifest(untrustedOrigin, { allowCustomOrigin: true }).assets.apk.url, 'https://evil.example/pockd-v0.1.0.apk');
 
   const dotVer = structuredClone(raw);
   dotVer.version = '..';
@@ -185,4 +195,71 @@ test('local file classifier, SHA256SUMS parser, and artifact plan prioritize loc
   assert.equal(plan.daemon.expectedSha256, shaB);
   assert.equal(plan.rootfs.expectedSha256, shaC);
   assert.equal(plan.rootfs.compression, 'gzip');
+});
+
+test('pinned Ed25519 key matches Rust daemon and WebCrypto verifies daemon_sig and detached file signatures', async () => {
+  const selfUpdateRs = await fs.readFile(
+    path.resolve(ROOT, '..', 'daemon', 'crates', 'pockd-crypto', 'src', 'self_update.rs'),
+    'utf8',
+  );
+  assert.ok(selfUpdateRs.includes(PINNED_RELEASE_PUBKEY_HEX));
+
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519');
+  const spkiDer = publicKey.export({ format: 'der', type: 'spki' });
+  const pubHex = spkiDer.subarray(spkiDer.length - 32).toString('hex');
+
+  const daemonBytes = Buffer.from('\x7fELF-signed-daemon');
+  const shaHex = crypto.createHash('sha256').update(daemonBytes).digest('hex');
+  const payloadText = [
+    'pockd-daemon-update-v1',
+    'version=0.5.0',
+    'arch=arm64',
+    `size=${daemonBytes.length}`,
+    `sha256=${shaHex}`,
+    '',
+  ].join('\n');
+  const sigBytes = crypto.sign(null, Buffer.from(payloadText, 'ascii'), privateKey);
+  const sigManifest = `${payloadText}sig=${sigBytes.toString('hex')}\n`;
+
+  const parsed = parseDaemonUpdateSigManifest(sigManifest);
+  assert.equal(parsed.version, '0.5.0');
+  assert.equal(parsed.sha256, shaHex);
+
+  const verified = await verifyDaemonSignatureManifest(sigManifest, {
+    expectedSha256: shaHex,
+    expectedSize: daemonBytes.length,
+    expectedArch: 'arm64',
+    pubkeyHex: pubHex,
+  });
+  assert.equal(verified.version, '0.5.0');
+
+  await assert.rejects(
+    verifyDaemonSignatureManifest(sigManifest, {
+      expectedSha256: shaHex,
+      expectedSize: daemonBytes.length,
+      expectedArch: 'arm64',
+      pubkeyHex: PINNED_RELEASE_PUBKEY_HEX,
+    }),
+    (err) => err.code === 'DAEMON_SIGNATURE_INVALID',
+  );
+
+  await assert.rejects(
+    verifyDaemonSignatureManifest(sigManifest, {
+      expectedSha256: '0'.repeat(64),
+      expectedSize: daemonBytes.length,
+      expectedArch: 'arm64',
+      pubkeyHex: pubHex,
+    }),
+    (err) => err.code === 'DAEMON_SIGNATURE_INVALID',
+  );
+
+  const sumsBytes = Buffer.from(`${shaHex}  pockd-arm64\n`, 'utf8');
+  const detachedSig = crypto.sign(null, sumsBytes, privateKey);
+  assert.equal(await verifyDetachedFileSignature(sumsBytes, detachedSig, { pubkeyHex: pubHex }), true);
+  const badDetached = Buffer.from(detachedSig);
+  badDetached[0] ^= 0xff;
+  await assert.rejects(
+    verifyDetachedFileSignature(sumsBytes, badDetached, { pubkeyHex: pubHex }),
+    (err) => err.code === 'SIGNATURE_INVALID',
+  );
 });

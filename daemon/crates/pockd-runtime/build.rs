@@ -10,11 +10,15 @@ use sha2::{Digest, Sha256};
 
 const BRIDGE_HELPERS: &[(&str, u32)] = &[
     ("pockd_bridge.py", 0o644),
+    ("pockd_phone.py", 0o644),
+    ("pockd_phone_mcp.py", 0o644),
+    ("pockd_phone_helpers.py", 0o644),
     ("open-url", 0o755),
     ("notify-android", 0o755),
     ("ask-android", 0o755),
     ("keep-awake", 0o755),
     ("xdg-open", 0o755),
+    ("pockd-phone", 0o755),
 ];
 
 const HANDOFF_SOURCES: &[&str] = &[
@@ -99,6 +103,25 @@ fn main() {
     );
     let handoff_sha = sha256_hex(&handoff_bytes);
 
+    let phone_skill_path = repo_root
+        .join("skills")
+        .join("pockd-phone")
+        .join("SKILL.md");
+    println!("cargo:rerun-if-changed={}", phone_skill_path.display());
+    let phone_skill_bytes =
+        fs::read(&phone_skill_path).expect("cannot read skills/pockd-phone/SKILL.md");
+    assert!(
+        !phone_skill_bytes.is_empty(),
+        "pockd-phone SKILL.md is empty"
+    );
+    assert!(
+        !phone_skill_bytes.contains(&b'\r'),
+        "pockd-phone SKILL.md must use unix line endings"
+    );
+    let phone_skill_sha = sha256_hex(&phone_skill_bytes);
+    fs::write(out_dir.join("pockd-phone-skill.md"), &phone_skill_bytes)
+        .expect("cannot stage pockd-phone SKILL.md");
+
     let mut generated = String::new();
     generated.push_str("pub const KIT_HELPER_VERSION: i32 = ");
     generated.push_str(&kit_version.to_string());
@@ -109,6 +132,11 @@ fn main() {
     generated.push_str(&handoff_sha);
     generated.push_str("\";\n");
     generated.push_str("pub const HANDOFF_HELPER_BYTES: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/pockd-handoff.pyz\"));\n\n");
+
+    generated.push_str("pub const PHONE_SKILL_SHA256: &str = \"");
+    generated.push_str(&phone_skill_sha);
+    generated.push_str("\";\n");
+    generated.push_str("pub const PHONE_SKILL_BYTES: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/pockd-phone-skill.md\"));\n\n");
 
     generated.push_str("#[derive(Debug, Clone, Copy)]\n");
     generated.push_str("pub struct BridgeHelperSpec {\n");

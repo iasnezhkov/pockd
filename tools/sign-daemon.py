@@ -113,6 +113,46 @@ def parse_manifest(raw: bytes) -> tuple[bytes, dict[str, str], bytes]:
     return payload, fields, bytes.fromhex(fields["sig"])
 
 
+def resolve_verify_pubkey_hex(args: argparse.Namespace) -> str:
+    if args.pubkey_hex:
+        pub_hex = args.pubkey_hex.strip().lower()
+    elif args.header:
+        pub_hex = pubkey_hex_from_header(args.header)
+    elif args.key:
+        pub_hex = raw_pubkey_from_private_pem(args.key).hex()
+    else:
+        raise ValueError("provide one of --pubkey-hex, --header, or --key")
+    if not HEX64_RE.fullmatch(pub_hex):
+        raise ValueError("invalid 64-hex Ed25519 public key")
+    return pub_hex
+
+
+def write_bytes_atomic(output_path: str, data: bytes) -> None:
+    out_dir = os.path.dirname(os.path.abspath(output_path))
+    os.makedirs(out_dir, exist_ok=True)
+    tmp_out = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=out_dir,
+            prefix=".sign-daemon.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_out = fh.name
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_out, output_path)
+        tmp_out = None
+    finally:
+        if tmp_out and os.path.exists(tmp_out):
+            try:
+                os.unlink(tmp_out)
+            except OSError:
+                pass
+
+
 def cmd_sign(args: argparse.Namespace) -> int:
     sha256_hex, size = sha256_and_size(args.binary)
     payload = build_payload(args.version, args.arch, size, sha256_hex)
@@ -141,29 +181,7 @@ def cmd_sign(args: argparse.Namespace) -> int:
     if len(sig_bytes) != 64:
         raise ValueError(f"expected 64-byte Ed25519 signature, got {len(sig_bytes)}")
     manifest = payload + f"sig={sig_bytes.hex()}\n".encode("ascii")
-    out_dir = os.path.dirname(os.path.abspath(args.output))
-    os.makedirs(out_dir, exist_ok=True)
-    tmp_out = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=out_dir,
-            prefix=".sign-daemon.",
-            suffix=".tmp",
-            delete=False,
-        ) as fh:
-            tmp_out = fh.name
-            fh.write(manifest)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_out, args.output)
-        tmp_out = None
-    finally:
-        if tmp_out and os.path.exists(tmp_out):
-            try:
-                os.unlink(tmp_out)
-            except OSError:
-                pass
+    write_bytes_atomic(args.output, manifest)
     print(f"signed {args.binary} -> {args.output} ({size} bytes, sha256={sha256_hex[:12]}...)")
     return 0
 
@@ -183,16 +201,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         )
     if args.expected_arch and fields["arch"] != args.expected_arch:
         raise ValueError(f"arch mismatch: manifest={fields['arch']} expected={args.expected_arch}")
-    if args.pubkey_hex:
-        pub_hex = args.pubkey_hex.strip().lower()
-    elif args.header:
-        pub_hex = pubkey_hex_from_header(args.header)
-    elif args.key:
-        pub_hex = raw_pubkey_from_private_pem(args.key).hex()
-    else:
-        raise ValueError("provide one of --pubkey-hex, --header, or --key")
-    if not HEX64_RE.fullmatch(pub_hex):
-        raise ValueError("invalid 64-hex Ed25519 public key")
+    pub_hex = resolve_verify_pubkey_hex(args)
     pub_pem = pubkey_pem_from_raw(bytes.fromhex(pub_hex))
     with tempfile.TemporaryDirectory() as td:
         pub_path = os.path.join(td, "pub.pem")
@@ -222,6 +231,69 @@ def cmd_verify(args: argparse.Namespace) -> int:
             capture_output=True,
         )
     print(f"verified {args.binary} ({fields['version']} {fields['arch']}, {size} bytes)")
+    return 0
+
+
+def cmd_sign_file(args: argparse.Namespace) -> int:
+    with tempfile.TemporaryDirectory() as td:
+        sig_path = os.path.join(td, "sig.bin")
+        subprocess.run(
+            [
+                "openssl",
+                "pkeyutl",
+                "-sign",
+                "-inkey",
+                args.key,
+                "-rawin",
+                "-in",
+                args.input,
+                "-out",
+                sig_path,
+            ],
+            check=True,
+        )
+        with open(sig_path, "rb") as fh:
+            sig_bytes = fh.read()
+    if len(sig_bytes) != 64:
+        raise ValueError(f"expected 64-byte Ed25519 signature, got {len(sig_bytes)}")
+    write_bytes_atomic(args.output, sig_bytes)
+    sha256_hex, size = sha256_and_size(args.input)
+    print(f"signed file {args.input} -> {args.output} ({size} bytes, sha256={sha256_hex[:12]}...)")
+    return 0
+
+
+def cmd_verify_file(args: argparse.Namespace) -> int:
+    with open(args.sig, "rb") as fh:
+        sig_bytes = fh.read()
+    if len(sig_bytes) != 64:
+        raise ValueError(f"detached signature must be 64 bytes, got {len(sig_bytes)}")
+    pub_hex = resolve_verify_pubkey_hex(args)
+    pub_pem = pubkey_pem_from_raw(bytes.fromhex(pub_hex))
+    with tempfile.TemporaryDirectory() as td:
+        pub_path = os.path.join(td, "pub.pem")
+        sig_path = os.path.join(td, "sig.bin")
+        with open(pub_path, "wb") as fh:
+            fh.write(pub_pem)
+        with open(sig_path, "wb") as fh:
+            fh.write(sig_bytes)
+        subprocess.run(
+            [
+                "openssl",
+                "pkeyutl",
+                "-verify",
+                "-pubin",
+                "-inkey",
+                pub_path,
+                "-rawin",
+                "-in",
+                args.input,
+                "-sigfile",
+                sig_path,
+            ],
+            check=True,
+            capture_output=True,
+        )
+    print(f"verified file {args.input} against {args.sig}")
     return 0
 
 
@@ -258,6 +330,24 @@ def main() -> int:
     p_verify.add_argument("--expected-version", help="Expected version string.")
     p_verify.add_argument("--expected-arch", choices=VALID_ARCHES, help="Expected arch string.")
     p_verify.set_defaults(func=cmd_verify)
+
+    p_sign_file = sub.add_parser("sign-file", help="Create a raw 64-byte detached Ed25519 signature for any file.")
+    p_sign_file.add_argument("--key", required=True, help="Path to Ed25519 private key PEM.")
+    p_sign_file.add_argument("--input", required=True, help="Path to input file to sign.")
+    p_sign_file.add_argument("--output", required=True, help="Destination detached .sig path.")
+    p_sign_file.set_defaults(func=cmd_sign_file)
+
+    p_verify_file = sub.add_parser("verify-file", help="Verify a detached 64-byte Ed25519 signature for any file.")
+    p_verify_file.add_argument("--input", required=True, help="Path to signed file.")
+    p_verify_file.add_argument("--sig", required=True, help="Path to detached .sig file.")
+    file_key_group = p_verify_file.add_mutually_exclusive_group(required=True)
+    file_key_group.add_argument("--pubkey-hex", help="Expected 64-hex raw Ed25519 public key.")
+    file_key_group.add_argument(
+        "--header",
+        help="Path to daemon/crates/pockd-crypto/src/self_update.rs to read pinned key from.",
+    )
+    file_key_group.add_argument("--key", help="Path to Ed25519 private key PEM to derive public key.")
+    p_verify_file.set_defaults(func=cmd_verify_file)
 
     p_pub = sub.add_parser("pubkey-hex", help="Print 64-hex raw Ed25519 public key from PEM.")
     p_pub.add_argument("--key", required=True, help="Path to Ed25519 private key PEM.")

@@ -138,7 +138,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "pockd-crypto"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ed25519-dalek",
  "getrandom",
@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "pockd-daemon"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "getrandom",
  "libc",
@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "pockd-protocol"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "libc",
  "sha2",
@@ -171,7 +171,7 @@ dependencies = [
 
 [[package]]
 name = "pockd-runtime"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "libc",
  "pockd-crypto",

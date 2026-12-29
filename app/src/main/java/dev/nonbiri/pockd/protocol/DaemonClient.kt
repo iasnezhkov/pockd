@@ -418,6 +418,101 @@ class DaemonClient(
         exchange(null, ProtocolFrames.bridgeReplyLine(id, reply)) { expectOk(it) }
     }
 
+    fun bridgeRpcReply(
+        id: String,
+        status: String,
+        code: String = "",
+        error: String = "",
+        data: JSONObject? = null,
+        attestation: JSONObject? = null,
+    ): Result<Unit> = runCatching {
+        exchange(
+            null,
+            PhoneControlProtocol.bridgeRpcReplyLine(id, status, code, error, data, attestation),
+        ) { expectOk(it) }
+    }
+
+    fun pendingRequests(): Result<List<PhoneRpcRequestEvent>> = runCatching {
+        exchange(null, PhoneControlProtocol.pendingRequestsLine()) {
+            PhoneControlProtocol.parsePendingRequests(it)
+        }
+    }
+
+    fun phoneStageWrite(
+        id: String,
+        kind: PhoneStageKind,
+        body: ByteArray,
+    ): Result<PhoneStageWriteResult> = runCatching {
+        val header = PhoneControlProtocol.phoneStageWriteLine(id, kind, body.size)
+        connectAuthenticated(null, HANDOFF_TIMEOUT_MS).use { connection ->
+            connection.send(header)
+            connection.writeRaw(body)
+            PhoneControlProtocol.parsePhoneStageWriteResult(connection.readLine())
+        }
+    }
+
+    fun phoneControlStatus(): Result<PhoneControlStatus> = runCatching {
+        exchange(null, PhoneControlProtocol.phoneControlStatusLine()) {
+            PhoneControlProtocol.parsePhoneControlStatus(it)
+        }
+    }
+
+    fun phoneControlEnable(
+        enabled: Boolean,
+        categories: Set<String>? = null,
+    ): Result<PhoneControlStatus> = runCatching {
+        exchange(null, PhoneControlProtocol.phoneControlEnableLine(enabled, categories)) {
+            PhoneControlProtocol.parsePhoneControlStatus(it)
+        }
+    }
+
+    fun phoneControlGrantLease(
+        categories: Set<String>,
+        packages: Set<String>,
+        ttlSec: Int = 900,
+        maxCalls: Int = 60,
+        revokeOnScreenLock: Boolean = true,
+        chatScope: JSONObject? = null,
+        locationPrecision: String? = null,
+    ): Result<PhoneLeaseSummary> = runCatching {
+        exchange(
+            null,
+            PhoneControlProtocol.phoneControlGrantLeaseLine(
+                categories = categories,
+                packages = packages,
+                ttlSec = ttlSec,
+                maxCalls = maxCalls,
+                revokeOnScreenLock = revokeOnScreenLock,
+                chatScope = chatScope,
+                locationPrecision = locationPrecision,
+            ),
+        ) { PhoneControlProtocol.parseLease(ProtocolFrames.jsonFromOkReply(it)) }
+    }
+
+    fun phoneControlRevokeLease(id: String?): Result<Unit> = runCatching {
+        exchange(null, PhoneControlProtocol.phoneControlRevokeLeaseLine(id)) { expectOk(it) }
+    }
+
+    fun phoneControlKill(): Result<PhoneKillResult> = runCatching {
+        exchange(null, PhoneControlProtocol.phoneControlKillLine()) {
+            PhoneControlProtocol.parseKillResult(it)
+        }
+    }
+
+    fun phoneControlScreenLock(): Result<Unit> = runCatching {
+        exchange(null, PhoneControlProtocol.phoneControlScreenLockLine()) { expectOk(it) }
+    }
+
+    fun phoneControlApprovalState(active: Boolean): Result<Unit> = runCatching {
+        exchange(null, PhoneControlProtocol.phoneControlApprovalStateLine(active)) { expectOk(it) }
+    }
+
+    fun phoneControlAuditTail(limit: Int = 50): Result<PhoneAuditTail> = runCatching {
+        exchange(null, PhoneControlProtocol.phoneControlAuditTailLine(limit)) {
+            PhoneControlProtocol.parseAuditTail(it)
+        }
+    }
+
     fun openSubscription(readTimeout: Int = POLL_TIMEOUT_MS): DaemonSubscription {
         val connection = connectAuthenticated(null, readTimeout)
         try {

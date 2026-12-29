@@ -887,3 +887,137 @@ test('static hygiene: strict CSP HTML, zero innerHTML, zero am start across all 
     assert.equal(/\bam start\b/.test(content), false, `${name} must never invoke am start`);
   }
 });
+
+test('remote daemon install enforces WebCrypto Ed25519 daemon_sig verification before promotion', async () => {
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519');
+  const spkiDer = publicKey.export({ format: 'der', type: 'spki' });
+  const pubHex = spkiDer.subarray(spkiDer.length - 32).toString('hex');
+
+  const daemonBytes = Buffer.from('\x7fELF-remote-arm64-daemon');
+  const daemonSha = sha256Hex(daemonBytes);
+  const payload = [
+    'pockd-daemon-update-v1',
+    'version=0.5.0',
+    'arch=arm64',
+    `size=${daemonBytes.length}`,
+    `sha256=${daemonSha}`,
+    '',
+  ].join('\n');
+  const sigHex = crypto.sign(null, Buffer.from(payload, 'ascii'), privateKey).toString('hex');
+  const validSigBytes = Buffer.from(`${payload}sig=${sigHex}\n`, 'ascii');
+  const badSigBytes = Buffer.from(`${payload}sig=${'0'.repeat(128)}\n`, 'ascii');
+
+  const daemonUrl = 'https://dl.nonbiri.dev/pockd/v0.5.0/pockd-arm64';
+  const sigUrl = 'https://dl.nonbiri.dev/pockd/v0.5.0/pockd-arm64.sig';
+
+  function makeResponse(buf) {
+    return {
+      ok: true,
+      status: 200,
+      body: new ReadableStream({
+        start(controller) {
+          controller.enqueue(new Uint8Array(buf));
+          controller.close();
+        },
+      }),
+      async arrayBuffer() {
+        return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+      },
+    };
+  }
+
+  const missingSigAdb = createMockAdbDevice({ uid: '0' });
+  await assert.rejects(
+    runInstallation({
+      adb: missingSigAdb,
+      distro: 'debian',
+      rootfsMode: 'host-pty',
+      skipApp: true,
+      startupDelayMs: 0,
+      verifyRetryDelayMs: 0,
+      artifacts: {
+        daemon: {
+          kind: 'remote',
+          url: daemonUrl,
+          filename: 'pockd-arm64',
+          rawBytes: daemonBytes.length,
+          expectedSha256: daemonSha,
+          compression: 'none',
+        },
+      },
+    }),
+    (err) => err.code === 'MISSING_DAEMON_SIG',
+  );
+  assert.equal(missingSigAdb.state.syncLog.length, 0);
+
+  const badSigAdb = createMockAdbDevice({ uid: '0' });
+  await assert.rejects(
+    runInstallation({
+      adb: badSigAdb,
+      distro: 'debian',
+      rootfsMode: 'host-pty',
+      skipApp: true,
+      startupDelayMs: 0,
+      verifyRetryDelayMs: 0,
+      releasePubkeyHex: pubHex,
+      fetchImpl: async (url) => {
+        if (url === daemonUrl) return makeResponse(daemonBytes);
+        if (url === sigUrl) return makeResponse(badSigBytes);
+        return { ok: false, status: 404 };
+      },
+      artifacts: {
+        daemon: {
+          kind: 'remote',
+          url: daemonUrl,
+          filename: 'pockd-arm64',
+          rawBytes: daemonBytes.length,
+          expectedSha256: daemonSha,
+          compression: 'none',
+          daemonSig: {
+            url: sigUrl,
+            filename: 'pockd-arm64.sig',
+            sha256: sha256Hex(badSigBytes),
+            rawBytes: badSigBytes.length,
+          },
+        },
+      },
+    }),
+    (err) => err.code === 'DAEMON_SIGNATURE_INVALID',
+  );
+  assert.equal(badSigAdb.state.files.has(DEVICE_PATHS.DAEMON), false);
+  assert.equal(badSigAdb.state.files.has(DEVICE_PATHS.ROOT_STAGE_DAEMON), false);
+
+  const okAdb = createMockAdbDevice({ uid: '0' });
+  const res = await runInstallation({
+    adb: okAdb,
+    distro: 'debian',
+    rootfsMode: 'host-pty',
+    skipApp: true,
+    startupDelayMs: 0,
+    verifyRetryDelayMs: 0,
+    releasePubkeyHex: pubHex,
+    fetchImpl: async (url) => {
+      if (url === daemonUrl) return makeResponse(daemonBytes);
+      if (url === sigUrl) return makeResponse(validSigBytes);
+      return { ok: false, status: 404 };
+    },
+    artifacts: {
+      daemon: {
+        kind: 'remote',
+        url: daemonUrl,
+        filename: 'pockd-arm64',
+        rawBytes: daemonBytes.length,
+        expectedSha256: daemonSha,
+        compression: 'none',
+        daemonSig: {
+          url: sigUrl,
+          filename: 'pockd-arm64.sig',
+          sha256: sha256Hex(validSigBytes),
+          rawBytes: validSigBytes.length,
+        },
+      },
+    },
+  });
+  assert.equal(res.status.state, 'host-pty');
+  assert.equal(okAdb.state.files.get(DEVICE_PATHS.DAEMON).equals(daemonBytes), true);
+});

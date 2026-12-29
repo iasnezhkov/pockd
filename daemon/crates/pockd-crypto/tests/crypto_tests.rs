@@ -223,3 +223,103 @@ fn semver_manifest_and_staging_helpers() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ecdsa_p256_sha256_verification_and_biometric_attestation_pinning() {
+    use pockd_crypto::ecdsa_p256::{
+        decode_base64_strict, is_valid_p256_spki_der, verify_biometric_attestation,
+        verify_p256_spki_der_sha256,
+    };
+    use pockd_protocol::json::parse_json;
+
+    let k1_pub_b64 = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOKlxRhk+M78uJ901oEKShCr5ya2c5TXVGcQjPNVg4QRIutaPfZ9GusWhDEA0+YIFxj1bwhORx1gQMnTQPu35pA==";
+    let k1_sig_b64 = "MEQCIE5C0jdGchT3uPTCcszAD+JwUmlqCIt7HO8vQ+vbRzJAAiAC0o5t9XZDSu5An3KSc3myZ9zeCMvS/SYYghYzxCSUgQ==";
+    let k2_pub_b64 = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEd2hOAEVfPTq78enc08SPuLFMYoMuBvFaY2Rf9BUQcE+lvQvWNOC2Y3qnnwrSJQHeRPwTf7Jy6hARcP4gZnIGgA==";
+    let k2_sig_b64 = "MEYCIQC4BKQNYKaHY2bxX9XxLAcaMWB+T6ulGVccHUpC3HR9QAIhAKEsnA0cvLqlnxDyOdzlwM6B5QROfyI4bkNzCte1iqyX";
+
+    let k1_pub = decode_base64_strict(k1_pub_b64).unwrap();
+    let k1_sig = decode_base64_strict(k1_sig_b64).unwrap();
+    let k2_pub = decode_base64_strict(k2_pub_b64).unwrap();
+    let k2_sig = decode_base64_strict(k2_sig_b64).unwrap();
+
+    assert!(is_valid_p256_spki_der(&k1_pub));
+    assert!(is_valid_p256_spki_der(&k2_pub));
+
+    let msg1 = b"pockd-phone-approval-v1\nrpc-test-1\nui.tap\nnonce-1";
+    let msg2 = b"pockd-phone-approval-v1\nrpc-test-2\nui.tap\nnonce-2";
+    assert!(verify_p256_spki_der_sha256(&k1_pub, msg1, &k1_sig));
+    assert!(verify_p256_spki_der_sha256(&k2_pub, msg2, &k2_sig));
+    assert!(!verify_p256_spki_der_sha256(&k1_pub, msg2, &k1_sig));
+    assert!(!verify_p256_spki_der_sha256(&k2_pub, msg1, &k1_sig));
+
+    let mut bad_sig = k1_sig.clone();
+    bad_sig[10] ^= 0x01;
+    assert!(!verify_p256_spki_der_sha256(&k1_pub, msg1, &bad_sig));
+
+    let mut trailing_sig = k1_sig.clone();
+    trailing_sig.push(0x00);
+    assert!(!verify_p256_spki_der_sha256(&k1_pub, msg1, &trailing_sig));
+
+    let mut off_curve = k1_pub.clone();
+    off_curve[90] ^= 0x01;
+    assert!(!is_valid_p256_spki_der(&off_curve));
+    assert!(!verify_p256_spki_der_sha256(&off_curve, msg1, &k1_sig));
+
+    let att1 = parse_json(&format!(
+        "{{\"alg\":\"ES256\",\"rpc_id\":\"rpc-test-1\",\"op\":\"ui.tap\",\"nonce\":\"nonce-1\",\"validity_sec\":0,\"pubkey_b64\":\"{k1_pub_b64}\",\"sig_b64\":\"{k1_sig_b64}\"}}"
+    ))
+    .unwrap();
+    let pinned =
+        verify_biometric_attestation(Some(&att1), "rpc-test-1", "ui.tap", "nonce-1", None).unwrap();
+    assert_eq!(pinned, k1_pub);
+    assert!(verify_biometric_attestation(
+        Some(&att1),
+        "rpc-test-1",
+        "ui.tap",
+        "nonce-1",
+        Some(&pinned)
+    )
+    .is_ok());
+    assert!(verify_biometric_attestation(
+        Some(&att1),
+        "rpc-other",
+        "ui.tap",
+        "nonce-1",
+        Some(&pinned)
+    )
+    .is_err());
+    assert!(verify_biometric_attestation(
+        Some(&att1),
+        "rpc-test-1",
+        "chat.reply",
+        "nonce-1",
+        Some(&pinned)
+    )
+    .is_err());
+
+    let att2 = parse_json(&format!(
+        "{{\"alg\":\"ES256\",\"rpc_id\":\"rpc-test-2\",\"op\":\"ui.tap\",\"nonce\":\"nonce-2\",\"validity_sec\":0,\"pubkey_b64\":\"{k2_pub_b64}\",\"sig_b64\":\"{k2_sig_b64}\"}}"
+    ))
+    .unwrap();
+    assert!(verify_biometric_attestation(
+        Some(&att2),
+        "rpc-test-2",
+        "ui.tap",
+        "nonce-2",
+        Some(&pinned)
+    )
+    .is_err());
+
+    let unsigned_dc = parse_json(
+        "{\"alg\":\"DEVICE_CREDENTIAL\",\"rpc_id\":\"rpc-test-1\",\"op\":\"ui.tap\",\"nonce\":\"nonce-1\",\"validity_sec\":0}",
+    )
+    .unwrap();
+    assert!(verify_biometric_attestation(
+        Some(&unsigned_dc),
+        "rpc-test-1",
+        "ui.tap",
+        "nonce-1",
+        None
+    )
+    .is_err());
+}

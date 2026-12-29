@@ -7,6 +7,7 @@ import dev.nonbiri.pockd.protocol.ProtocolFrames
 
 enum class AgentCapability {
     HANDOFF,
+    PHONE_CONTROL,
 }
 
 object AgentContext {
@@ -46,6 +47,17 @@ Practical conventions:
 - `pockd-handoff send --diff --session latest --show`: serves a one-shot encrypted Wi-Fi bundle and displays its QR/copyable pointer in pockd.
 - `pockd-handoff push <pointer> --diff`: uploads an encrypted bundle to a laptop running `pockd-handoff recv`.
 """.trimIndent()
+
+    fun phoneControlFragment(enabledCategories: Set<String>): String {
+        val cats = enabledCategories.sorted().joinToString(", ")
+        return buildString {
+            appendLine("# Android Phone Control")
+            appendLine()
+            appendLine("- `pockd-phone`: policy-enforced CLI for host Android control (enabled categories: $cats).")
+            appendLine("- Run `pockd-phone status` or `pockd-phone ops` first, and consult `~/.agents/skills/pockd-phone/SKILL.md` for workflows.")
+            append("- Protected Tier-4 apps (banks, wallets, password managers, 2FA, Settings, pockd) are strictly forbidden.")
+        }
+    }
 
     private const val MARKER_BEGIN = "<!-- pockd-context:start -->"
     private const val MARKER_END = "<!-- pockd-context:end -->"
@@ -87,12 +99,16 @@ Practical conventions:
         includeSystem: Boolean,
         userPrompt: String,
         capabilities: Set<AgentCapability> = emptySet(),
+        phoneControlCategories: Set<String> = emptySet(),
     ): String {
         val parts = mutableListOf<String>()
         if (includeSystem) {
             parts.add(DEFAULT_SYSTEM_PROMPT)
             if (capabilities.contains(AgentCapability.HANDOFF)) {
                 parts.add(HANDOFF_FRAGMENT)
+            }
+            if (capabilities.contains(AgentCapability.PHONE_CONTROL) && phoneControlCategories.isNotEmpty()) {
+                parts.add(phoneControlFragment(phoneControlCategories))
             }
         }
         val cleanUser = sanitizeUserPrompt(userPrompt)

@@ -140,6 +140,10 @@ impl EventBus {
         self.subscribers.lock().unwrap().remove(&id);
     }
 
+    pub fn subscriber_count(&self) -> usize {
+        self.subscribers.lock().unwrap().len()
+    }
+
     pub fn publish(&self, event: &str) -> usize {
         let subs: Vec<Arc<Subscriber>> =
             self.subscribers.lock().unwrap().values().cloned().collect();

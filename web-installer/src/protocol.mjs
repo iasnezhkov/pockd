@@ -547,7 +547,7 @@ export function buildDaemonStartCommand({
     `--distro ${validDistro}`,
     rootfsArgs,
   ];
-  const redirect = `>>${DEVICE_PATHS.LOG} 2>&1`;
+  const redirect = '>/dev/null 2>&1';
   if (hasLogFile) {
     const validBytes = assertLogMaxBytes(logMaxBytes);
     parts.push(`--log-file ${DEVICE_PATHS.LOG}`);

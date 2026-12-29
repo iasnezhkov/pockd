@@ -91,7 +91,20 @@ pub fn ensure_directory(path: &str, mode: libc::mode_t) -> bool {
             return false;
         };
         let rc = unsafe { libc::mkdir(cpath.as_ptr(), mode) };
-        if rc != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
+        if rc == 0 {
+            let dfd = unsafe {
+                libc::open(
+                    cpath.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if dfd >= 0 {
+                unsafe {
+                    libc::fchmod(dfd, mode);
+                    libc::close(dfd);
+                }
+            }
+        } else if std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
             return false;
         }
     }

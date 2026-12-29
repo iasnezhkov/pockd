@@ -1004,7 +1004,11 @@ class RootfsPlanTests(unittest.TestCase):
                 "/usr/local/bin/keep-awake",
                 "/usr/local/bin/pockd-kit",
                 "/usr/local/bin/pockd-handoff",
+                "/usr/local/bin/pockd-phone",
                 "/usr/local/bin/pockd_bridge.py",
+                "/usr/local/bin/pockd_phone.py",
+                "/usr/local/bin/pockd_phone_mcp.py",
+                "/usr/local/bin/pockd_phone_helpers.py",
                 "/usr/local/bin/pockd_handoff.py",
                 "/usr/local/bin/pockd_qr.py",
                 "/usr/local/bin/pockd_secrets.py",
@@ -1741,7 +1745,7 @@ class KitCatalogTests(unittest.TestCase):
         installed = {
             target: mode for _, target, mode in rootfs_mod.INSTALLED_FILES
         }
-        self.assertEqual(len(entries), 6)
+        self.assertEqual(len(entries), 10)
         for name, octal_mode in entries:
             self.assertTrue(
                 os.path.isfile(os.path.join(BIN_DIR, name)),

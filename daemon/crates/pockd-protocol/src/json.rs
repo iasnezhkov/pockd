@@ -34,6 +34,22 @@ impl JsonValue {
         }
     }
 
+    pub fn as_i64(&self) -> Option<i64> {
+        let v = self.as_number()?;
+        if !v.is_finite() || v.fract() != 0.0 || v < i64::MIN as f64 || v > i64::MAX as f64 {
+            return None;
+        }
+        Some(v as i64)
+    }
+
+    pub fn as_u64(&self) -> Option<u64> {
+        let v = self.as_number()?;
+        if !v.is_finite() || v.fract() != 0.0 || !(0.0..=9_007_199_254_740_991.0).contains(&v) {
+            return None;
+        }
+        Some(v as u64)
+    }
+
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(s) => Some(s.as_str()),
@@ -132,6 +148,56 @@ pub fn json_bool(value: bool) -> &'static str {
 
 pub fn json_number(value: i64) -> String {
     value.to_string()
+}
+
+pub fn serialize_json_value(value: &JsonValue) -> String {
+    let mut out = String::new();
+    append_json_value(&mut out, value);
+    out
+}
+
+fn append_json_value(out: &mut String, value: &JsonValue) {
+    match value {
+        JsonValue::Null => out.push_str("null"),
+        JsonValue::Bool(b) => out.push_str(json_bool(*b)),
+        JsonValue::Number(n) => {
+            if n.is_finite() {
+                if n.fract() == 0.0
+                    && *n >= -9_007_199_254_740_991.0
+                    && *n <= 9_007_199_254_740_991.0
+                {
+                    out.push_str(&(*n as i64).to_string());
+                } else {
+                    out.push_str(&n.to_string());
+                }
+            } else {
+                out.push_str("null");
+            }
+        }
+        JsonValue::String(s) => out.push_str(&json_quote(s)),
+        JsonValue::Array(items) => {
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                append_json_value(out, item);
+            }
+            out.push(']');
+        }
+        JsonValue::Object(members) => {
+            out.push('{');
+            for (idx, (k, v)) in members.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&json_quote(k));
+                out.push(':');
+                append_json_value(out, v);
+            }
+            out.push('}');
+        }
+    }
 }
 
 pub fn parse_json(input: &str) -> Result<JsonValue, String> {

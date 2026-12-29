@@ -2,9 +2,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
 const VERSION_RE = /^[A-Za-z0-9._+-]+$/;
+const SEMVER_RE = /^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+){0,7})?$/;
 const SHA256_RE = /^[0-9a-f]{64}$/i;
+const SIG_HEX_RE = /^[0-9a-f]{128}$/;
 const FILENAME_RE = /^[A-Za-z0-9._+-]+$/;
 const ALLOWED_COMPRESSIONS = Object.freeze(new Set(['none', 'gzip', 'zstd']));
+const DAEMON_SIG_HEADER = 'pockd-daemon-update-v1';
+
+export const PINNED_RELEASE_PUBKEY_HEX =
+  '32231490284849ac39addd75148f6728df1c7ec53c553310a63245cafd49fee8';
+
+export const OFFICIAL_RELEASE_URL_PREFIXES = Object.freeze([
+  'https://dl.nonbiri.dev/pockd/',
+  'https://github.com/iasnezhkov/pockd/releases/download/',
+]);
 
 export class ManifestError extends Error {
   constructor(message, code = 'MANIFEST_ERROR') {
@@ -37,7 +48,11 @@ export function isGithubReleaseDownloadUrl(urlStr) {
   }
 }
 
-export function validateAssetUrl(rawUrl, baseUrl = '') {
+export function isOfficialReleaseUrl(urlStr) {
+  return OFFICIAL_RELEASE_URL_PREFIXES.some((prefix) => String(urlStr).startsWith(prefix));
+}
+
+export function validateAssetUrl(rawUrl, baseUrl = '', { allowCustomOrigin = false } = {}) {
   if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) {
     throw new ManifestError('Asset URL must be a non-empty string', 'INVALID_URL');
   }
@@ -66,10 +81,157 @@ export function validateAssetUrl(rawUrl, baseUrl = '') {
       'UNSAFE_URL',
     );
   }
+  const resolvedStr = resolved.toString();
+  if (resolved.protocol === 'https:' && !allowCustomOrigin && !isOfficialReleaseUrl(resolvedStr)) {
+    throw new ManifestError(
+      `Disallowed untrusted release URL "${resolvedStr}" (expected official pockd release mirror)`,
+      'UNTRUSTED_ORIGIN',
+    );
+  }
   return {
-    url: resolved.toString(),
-    corsWarning: isGithubReleaseDownloadUrl(resolved.toString()),
+    url: resolvedStr,
+    corsWarning: isGithubReleaseDownloadUrl(resolvedStr),
   };
+}
+
+function hexToBytes(hex, expectedBytes, label) {
+  const clean = String(hex ?? '').trim().toLowerCase();
+  if (clean.length !== expectedBytes * 2 || !/^[0-9a-f]+$/.test(clean)) {
+    throw new ManifestError(`Invalid ${label} hex`, 'INVALID_SIGNATURE');
+  }
+  const out = new Uint8Array(expectedBytes);
+  for (let i = 0; i < expectedBytes; i += 1) {
+    out[i] = Number.parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+export function parseDaemonUpdateSigManifest(rawText) {
+  const text = String(rawText ?? '');
+  if (!text.endsWith('\n')) {
+    throw new ManifestError('Daemon signature manifest must end with newline', 'DAEMON_SIGNATURE_INVALID');
+  }
+  const lines = text.split('\n').slice(0, -1);
+  if (lines.length !== 6 || lines[0] !== DAEMON_SIG_HEADER) {
+    throw new ManifestError('Daemon signature manifest must have exact 6-line v1 format', 'DAEMON_SIGNATURE_INVALID');
+  }
+  const keys = ['version', 'arch', 'size', 'sha256', 'sig'];
+  const fields = {};
+  for (let i = 0; i < keys.length; i += 1) {
+    const prefix = `${keys[i]}=`;
+    if (!lines[i + 1].startsWith(prefix)) {
+      throw new ManifestError(`Expected ${prefix} line in daemon signature manifest`, 'DAEMON_SIGNATURE_INVALID');
+    }
+    fields[keys[i]] = lines[i + 1].slice(prefix.length);
+  }
+  if (!SEMVER_RE.test(fields.version)) {
+    throw new ManifestError('Invalid version in daemon signature manifest', 'DAEMON_SIGNATURE_INVALID');
+  }
+  if (fields.arch !== 'arm64' && fields.arch !== 'host') {
+    throw new ManifestError('Invalid arch in daemon signature manifest', 'DAEMON_SIGNATURE_INVALID');
+  }
+  if (!/^[0-9]+$/.test(fields.size) || Number(fields.size) <= 0 || !Number.isSafeInteger(Number(fields.size))) {
+    throw new ManifestError('Invalid size in daemon signature manifest', 'DAEMON_SIGNATURE_INVALID');
+  }
+  if (!/^[0-9a-f]{64}$/.test(fields.sha256)) {
+    throw new ManifestError('Invalid sha256 in daemon signature manifest', 'DAEMON_SIGNATURE_INVALID');
+  }
+  if (!SIG_HEX_RE.test(fields.sig)) {
+    throw new ManifestError('Invalid sig in daemon signature manifest', 'DAEMON_SIGNATURE_INVALID');
+  }
+  const payloadText = `${lines.slice(0, 5).join('\n')}\n`;
+  return {
+    version: fields.version,
+    arch: fields.arch,
+    size: Number(fields.size),
+    sha256: fields.sha256,
+    sigHex: fields.sig,
+    sigBytes: hexToBytes(fields.sig, 64, 'Ed25519 signature'),
+    payloadBytes: new TextEncoder().encode(payloadText),
+  };
+}
+
+export async function verifyEd25519Signature(
+  messageBytes,
+  sigBytes,
+  { pubkeyHex = PINNED_RELEASE_PUBKEY_HEX, cryptoObj = globalThis.crypto } = {},
+) {
+  if (!cryptoObj?.subtle) {
+    throw new ManifestError('WebCrypto SubtleCrypto is unavailable for Ed25519 verification', 'NO_WEBCRYPTO');
+  }
+  const pubKeyBytes = hexToBytes(pubkeyHex, 32, 'Ed25519 public key');
+  const sig = sigBytes instanceof Uint8Array ? sigBytes : new Uint8Array(sigBytes);
+  if (sig.byteLength !== 64) {
+    return false;
+  }
+  const msg = messageBytes instanceof Uint8Array ? messageBytes : new Uint8Array(messageBytes);
+  let key;
+  try {
+    key = await cryptoObj.subtle.importKey('raw', pubKeyBytes, { name: 'Ed25519' }, false, ['verify']);
+  } catch (err) {
+    throw new ManifestError(
+      `Browser/runtime WebCrypto does not support Ed25519 verification: ${err?.message || err}`,
+      'ED25519_UNSUPPORTED',
+    );
+  }
+  return Boolean(await cryptoObj.subtle.verify('Ed25519', key, sig, msg));
+}
+
+export async function verifyDaemonSignatureManifest(
+  sigText,
+  {
+    expectedSha256,
+    expectedSize = null,
+    expectedArch = 'arm64',
+    pubkeyHex = PINNED_RELEASE_PUBKEY_HEX,
+    cryptoObj = globalThis.crypto,
+  } = {},
+) {
+  const parsed = parseDaemonUpdateSigManifest(sigText);
+  if (expectedArch && parsed.arch !== expectedArch) {
+    throw new ManifestError(
+      `Daemon signature arch mismatch: expected ${expectedArch}, got ${parsed.arch}`,
+      'DAEMON_SIGNATURE_INVALID',
+    );
+  }
+  if (expectedSha256 && parsed.sha256 !== String(expectedSha256).trim().toLowerCase()) {
+    throw new ManifestError(
+      'Daemon signature sha256 does not match the staged binary',
+      'DAEMON_SIGNATURE_INVALID',
+    );
+  }
+  if (expectedSize !== null && expectedSize !== undefined && parsed.size !== Number(expectedSize)) {
+    throw new ManifestError(
+      `Daemon signature size mismatch: expected ${expectedSize}, got ${parsed.size}`,
+      'DAEMON_SIGNATURE_INVALID',
+    );
+  }
+  const ok = await verifyEd25519Signature(parsed.payloadBytes, parsed.sigBytes, {
+    pubkeyHex,
+    cryptoObj,
+  });
+  if (!ok) {
+    throw new ManifestError(
+      'Daemon Ed25519 signature verification failed against the pinned release key',
+      'DAEMON_SIGNATURE_INVALID',
+    );
+  }
+  return parsed;
+}
+
+export async function verifyDetachedFileSignature(
+  fileBytes,
+  sigBytes,
+  { pubkeyHex = PINNED_RELEASE_PUBKEY_HEX, cryptoObj = globalThis.crypto } = {},
+) {
+  const ok = await verifyEd25519Signature(fileBytes, sigBytes, { pubkeyHex, cryptoObj });
+  if (!ok) {
+    throw new ManifestError(
+      'Detached Ed25519 signature verification failed against the pinned release key',
+      'SIGNATURE_INVALID',
+    );
+  }
+  return true;
 }
 
 function validatePositiveInt(value, fieldName) {
@@ -79,7 +241,11 @@ function validatePositiveInt(value, fieldName) {
   return value;
 }
 
-function validateAssetEntry(key, entry, { baseUrl = '', allowCompression = false } = {}) {
+function validateAssetEntry(
+  key,
+  entry,
+  { baseUrl = '', allowCompression = false, allowCustomOrigin = false } = {},
+) {
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
     throw new ManifestError(`Manifest asset "${key}" must be an object`, 'INVALID_ASSET');
   }
@@ -87,7 +253,7 @@ function validateAssetEntry(key, entry, { baseUrl = '', allowCompression = false
   if (!filename || filename === '.' || filename === '..' || !FILENAME_RE.test(filename)) {
     throw new ManifestError(`Manifest asset "${key}" has invalid filename "${filename}"`, 'INVALID_FILENAME');
   }
-  const { url, corsWarning } = validateAssetUrl(entry.url, baseUrl);
+  const { url, corsWarning } = validateAssetUrl(entry.url, baseUrl, { allowCustomOrigin });
   const shaRaw = String(entry.sha256 ?? '').trim();
   if (!SHA256_RE.test(shaRaw)) {
     throw new ManifestError(`Manifest asset "${key}" has invalid SHA-256 "${shaRaw}"`, 'INVALID_SHA256');
@@ -132,7 +298,7 @@ function validateAssetEntry(key, entry, { baseUrl = '', allowCompression = false
   };
 }
 
-export function validateManifest(raw, { baseUrl = '' } = {}) {
+export function validateManifest(raw, { baseUrl = '', allowCustomOrigin = false } = {}) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new ManifestError('Release manifest must be a JSON object', 'INVALID_MANIFEST');
   }
@@ -144,20 +310,20 @@ export function validateManifest(raw, { baseUrl = '' } = {}) {
   if (!assetsRaw || typeof assetsRaw !== 'object' || Array.isArray(assetsRaw)) {
     throw new ManifestError('Manifest is missing an "assets" object', 'MISSING_ASSETS');
   }
-  const apk = validateAssetEntry('apk', assetsRaw.apk, { baseUrl, allowCompression: false });
+  const apk = validateAssetEntry('apk', assetsRaw.apk, { baseUrl, allowCompression: false, allowCustomOrigin });
   if (!apk.filename.toLowerCase().endsWith('.apk')) {
     throw new ManifestError(`Manifest APK filename "${apk.filename}" must end with .apk`, 'INVALID_FILENAME');
   }
-  const daemon = validateAssetEntry('daemon', assetsRaw.daemon, { baseUrl, allowCompression: false });
+  const daemon = validateAssetEntry('daemon', assetsRaw.daemon, { baseUrl, allowCompression: false, allowCustomOrigin });
   const daemonSig = assetsRaw.daemon_sig
-    ? validateAssetEntry('daemon_sig', assetsRaw.daemon_sig, { baseUrl, allowCompression: false })
+    ? validateAssetEntry('daemon_sig', assetsRaw.daemon_sig, { baseUrl, allowCompression: false, allowCustomOrigin })
     : null;
 
   const rootfsDebian = assetsRaw.rootfs_debian
-    ? validateAssetEntry('rootfs_debian', assetsRaw.rootfs_debian, { baseUrl, allowCompression: true })
+    ? validateAssetEntry('rootfs_debian', assetsRaw.rootfs_debian, { baseUrl, allowCompression: true, allowCustomOrigin })
     : null;
   const rootfsAlpine = assetsRaw.rootfs_alpine
-    ? validateAssetEntry('rootfs_alpine', assetsRaw.rootfs_alpine, { baseUrl, allowCompression: true })
+    ? validateAssetEntry('rootfs_alpine', assetsRaw.rootfs_alpine, { baseUrl, allowCompression: true, allowCustomOrigin })
     : null;
 
   const warnings = [];
@@ -185,11 +351,14 @@ export function validateManifest(raw, { baseUrl = '' } = {}) {
   };
 }
 
-export async function fetchManifest(manifestUrl, { fetchImpl = globalThis.fetch, signal = undefined } = {}) {
+export async function fetchManifest(
+  manifestUrl,
+  { fetchImpl = globalThis.fetch, signal = undefined, allowCustomOrigin = false } = {},
+) {
   if (typeof fetchImpl !== 'function') {
     throw new ManifestError('Fetch API is unavailable in this environment', 'NO_FETCH');
   }
-  const { url } = validateAssetUrl(manifestUrl);
+  const { url } = validateAssetUrl(manifestUrl, '', { allowCustomOrigin });
   let response;
   try {
     response = await fetchImpl(url, {
@@ -219,10 +388,10 @@ export async function fetchManifest(manifestUrl, { fetchImpl = globalThis.fetch,
   } catch (err) {
     throw new ManifestError(`Manifest at ${url} is not valid JSON: ${err.message}`, 'INVALID_JSON');
   }
-  return validateManifest(parsed, { baseUrl: url });
+  return validateManifest(parsed, { baseUrl: url, allowCustomOrigin });
 }
 
-export function validateReleaseCatalog(raw, { baseUrl = '' } = {}) {
+export function validateReleaseCatalog(raw, { baseUrl = '', allowCustomOrigin = false } = {}) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new ManifestError('Release catalog must be a JSON object', 'INVALID_CATALOG');
   }
@@ -240,7 +409,7 @@ export function validateReleaseCatalog(raw, { baseUrl = '' } = {}) {
     if (!rawUrl) {
       continue;
     }
-    const { url } = validateAssetUrl(rawUrl, baseUrl);
+    const { url } = validateAssetUrl(rawUrl, baseUrl, { allowCustomOrigin });
     releases.push({
       version,
       prerelease: Boolean(item.prerelease),
@@ -256,11 +425,14 @@ export function validateReleaseCatalog(raw, { baseUrl = '' } = {}) {
   };
 }
 
-export async function fetchReleaseCatalog(catalogUrl, { fetchImpl = globalThis.fetch, signal = undefined } = {}) {
+export async function fetchReleaseCatalog(
+  catalogUrl,
+  { fetchImpl = globalThis.fetch, signal = undefined, allowCustomOrigin = false } = {},
+) {
   if (typeof fetchImpl !== 'function') {
     throw new ManifestError('Fetch API is unavailable in this environment', 'NO_FETCH');
   }
-  const { url } = validateAssetUrl(catalogUrl);
+  const { url } = validateAssetUrl(catalogUrl, '', { allowCustomOrigin });
   const response = await fetchImpl(url, {
     mode: 'cors',
     credentials: 'omit',
@@ -271,7 +443,7 @@ export async function fetchReleaseCatalog(catalogUrl, { fetchImpl = globalThis.f
     throw new ManifestError(`Release catalog request failed with HTTP ${response.status} (${url}).`, 'HTTP_ERROR');
   }
   const parsed = await response.json();
-  return validateReleaseCatalog(parsed, { baseUrl: url });
+  return validateReleaseCatalog(parsed, { baseUrl: url, allowCustomOrigin });
 }
 
 export function parseSha256Sums(text) {
@@ -432,6 +604,7 @@ export function resolveArtifactPlan({
         rawBytes: entry.rawBytes,
         expectedSha256: entry.sha256,
         compression: 'none',
+        daemonSig: manifest.assets.daemon_sig || null,
       };
     }
   }

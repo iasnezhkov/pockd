@@ -3,6 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use pockd_protocol::phone::{sanitize_display_text, CallerIdentity};
 use pockd_protocol::protocol::{monotonic_ms_now, LineReader};
 
 pub fn set_close_on_exec(fd: i32) {
@@ -316,6 +317,134 @@ pub fn check_peer_uid(fd: i32, allowed_uid: i64) -> bool {
     {
         let _ = fd;
         false
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn read_proc_comm(pid: i32) -> String {
+    if pid <= 0 {
+        return "unknown".to_string();
+    }
+    let path = format!("/proc/{pid}/comm");
+    let raw = std::fs::read_to_string(path).unwrap_or_default();
+    let clean = sanitize_display_text(raw.trim(), 32, false);
+    if clean.is_empty() {
+        format!("pid-{pid}")
+    } else {
+        clean
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn read_parent_pid(pid: i32) -> Option<i32> {
+    if pid <= 0 {
+        return None;
+    }
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rparen = stat.rfind(')')?;
+    let after = stat.get(rparen + 2..)?;
+    let mut fields = after.split_whitespace();
+    let _state = fields.next()?;
+    let ppid = fields.next()?.parse::<i32>().ok()?;
+    if ppid > 1 {
+        Some(ppid)
+    } else {
+        None
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn resolve_caller_comm(pid: i32) -> String {
+    let direct = read_proc_comm(pid);
+    if direct.starts_with("python") || direct == "pockd-phone" {
+        if let Some(ppid) = read_parent_pid(pid) {
+            let parent = read_proc_comm(ppid);
+            if !parent.is_empty() && parent != "init" && parent != "pockd-init" {
+                return sanitize_display_text(&format!("{parent}/{direct}"), 48, false);
+            }
+        }
+    }
+    direct
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_caller_comm(pid: i32) -> String {
+    extern "C" {
+        fn proc_name(pid: libc::c_int, buffer: *mut libc::c_void, buffersize: u32) -> libc::c_int;
+    }
+    if pid <= 0 {
+        return "unknown".to_string();
+    }
+    let mut buf = [0u8; 64];
+    let n = unsafe { proc_name(pid, buf.as_mut_ptr() as *mut libc::c_void, buf.len() as u32) };
+    if n > 0 {
+        let len = (n as usize).min(buf.len());
+        let raw = String::from_utf8_lossy(&buf[..len]);
+        let clean = sanitize_display_text(raw.trim_end_matches('\0').trim(), 32, false);
+        if !clean.is_empty() {
+            return clean;
+        }
+    }
+    format!("pid-{pid}")
+}
+
+pub fn read_unix_peer_identity(fd: i32, session: &str) -> CallerIdentity {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        if unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred) as *mut libc::c_void,
+                &mut len,
+            )
+        } == 0
+        {
+            return CallerIdentity {
+                pid: cred.pid,
+                uid: cred.uid,
+                gid: cred.gid,
+                comm: resolve_caller_comm(cred.pid),
+                session: session.to_string(),
+            };
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        const SOL_LOCAL: libc::c_int = 0;
+        const LOCAL_PEERPID: libc::c_int = 0x002;
+        let mut euid: libc::uid_t = 0;
+        let mut egid: libc::gid_t = 0;
+        let mut peer_pid: libc::pid_t = 0;
+        let mut pid_len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        let _ = unsafe { libc::getpeereid(fd, &mut euid, &mut egid) };
+        let _ = unsafe {
+            libc::getsockopt(
+                fd,
+                SOL_LOCAL,
+                LOCAL_PEERPID,
+                (&mut peer_pid as *mut libc::pid_t) as *mut libc::c_void,
+                &mut pid_len,
+            )
+        };
+        return CallerIdentity {
+            pid: peer_pid,
+            uid: euid,
+            gid: egid,
+            comm: resolve_caller_comm(peer_pid),
+            session: session.to_string(),
+        };
+    }
+    #[allow(unreachable_code)]
+    CallerIdentity {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+        comm: "unknown".to_string(),
+        session: session.to_string(),
     }
 }
 
