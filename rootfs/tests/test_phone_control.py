@@ -458,6 +458,70 @@ class PhoneCliTests(unittest.TestCase):
         payload = json.loads(written.split("\r\n\r\n", 1)[1])
         self.assertEqual(payload["error"]["code"], -32600)
 
+    def test_wait_for_retries_transient_transition_and_aborts_on_hard_denial(self):
+        calls = {"tree": 0}
+
+        def handler(req):
+            op = req.get("op")
+            if op == "ui.tree":
+                calls["tree"] += 1
+                if calls["tree"] == 1:
+                    return {
+                        "ok": False,
+                        "status": "denied",
+                        "code": "E_PACKAGE_NOT_ALLOWED",
+                        "error": "active app com.android.launcher3 is not in allow-list",
+                    }
+                if calls["tree"] == 2:
+                    return {
+                        "ok": False,
+                        "status": "denied",
+                        "code": "E_PROTECTED_WINDOW",
+                        "error": "transitioning window",
+                    }
+                return {
+                    "ok": True,
+                    "status": "approved",
+                    "data": {
+                        "package": "com.android.calculator2",
+                        "window_generation": 4,
+                        "nodes": [{"id": "n1", "text": "9", "desc": "", "clickable": True}],
+                    },
+                }
+            if op == "app.open":
+                return {"ok": True, "status": "pending_approval", "id": "rpc-1"}
+            if op == "intent.open":
+                return {"ok": True, "status": "approved", "data": {"opened": True}}
+            return {"ok": False, "status": "denied", "code": "E_DISABLED", "error": "disabled"}
+
+        srv = FakeBridgeServer(handler)
+        self.addCleanup(srv.close)
+
+        ns = phone.make_batch_context(socket_override=srv.sock_path, timeout=5)
+        res = ns["wait_for"]("9", timeout_sec=3.0, interval=0.1)
+        self.assertTrue(res["ok"])
+        self.assertEqual(calls["tree"], 3)
+        self.assertEqual(res["data"]["matched"]["text"], "9")
+
+        async_open = ns["open_app"]("org.telegram.messenger", wait=False)
+        self.assertEqual(async_open["status"], "pending_approval")
+        intent_res = ns["open_intent"]("geo:0,0?q=coffee", action="geo")
+        self.assertTrue(intent_res["ok"])
+
+        hard_calls = {"tree": 0}
+
+        def hard_handler(_req):
+            hard_calls["tree"] += 1
+            return {"ok": False, "status": "denied", "code": "E_DISABLED", "error": "disabled"}
+
+        srv_hard = FakeBridgeServer(hard_handler)
+        self.addCleanup(srv_hard.close)
+        ns_hard = phone.make_batch_context(socket_override=srv_hard.sock_path, timeout=5)
+        hard_res = ns_hard["wait_for"]("9", timeout_sec=3.0, interval=0.1)
+        self.assertFalse(hard_res["ok"])
+        self.assertEqual(hard_res["code"], "E_DISABLED")
+        self.assertEqual(hard_calls["tree"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,6 +15,14 @@ import pockd_bridge as bridge
 EXIT_PENDING = 8
 
 DEFAULT_TIMEOUT_SEC = 60
+TRANSIENT_WAIT_CODES = frozenset(
+    {
+        "E_PACKAGE_NOT_ALLOWED",
+        "E_PROTECTED_WINDOW",
+        "E_NO_ACTIVE_WINDOW",
+        "E_TOCTOU_WINDOW_CHANGED",
+    }
+)
 MAX_TIMEOUT_SEC = 300
 MIN_TIMEOUT_SEC = 1
 MAX_POLL_WAIT_SEC = 60
@@ -427,11 +435,24 @@ def make_batch_context(socket_override=None, timeout=DEFAULT_TIMEOUT_SEC):
                 state["window_generation"] = int(data["window_generation"])
         return resp
 
+    def _open_intent(uri, action="view", subject=None, body=None, package=None, wait=True):
+        params = {"action": action, "uri": uri}
+        if subject is not None:
+            params["subject"] = subject
+        if body is not None:
+            params["body"] = body
+        if package is not None:
+            params["package"] = package
+        return send("intent.open", socket_override=socket_override, timeout=timeout, wait=wait, **params)
+
     def _wait_for(query, timeout_sec=15.0, interval=0.8, package=None):
         deadline = time.monotonic() + max(0.5, float(timeout_sec))
         while True:
             resp = _screen(package=package)
             if not resp.get("ok"):
+                if resp.get("code") in TRANSIENT_WAIT_CODES and time.monotonic() < deadline:
+                    time.sleep(max(0.1, float(interval)))
+                    continue
                 return resp
             matches = _find_text(query, resp.get("data"))
             if matches:
@@ -450,7 +471,8 @@ def make_batch_context(socket_override=None, timeout=DEFAULT_TIMEOUT_SEC):
         "chat_list": lambda package=None, limit=20: chat_list(package=package, limit=limit, socket_override=socket_override, timeout=timeout),
         "chat_read": lambda package, conv, limit=20: chat_read(package, conv, limit=limit, socket_override=socket_override, timeout=timeout),
         "chat_reply": lambda package, conv, text, auto=False: chat_reply(package, conv, text, auto=auto, socket_override=socket_override, timeout=timeout),
-        "open_app": lambda package: open_app(package, socket_override=socket_override, timeout=timeout),
+        "open_app": lambda package, wait=True: open_app(package, socket_override=socket_override, timeout=timeout, wait=wait),
+        "open_intent": _open_intent,
         "screen": _screen,
         "find_text": _find_text,
         "tap": _tap,
