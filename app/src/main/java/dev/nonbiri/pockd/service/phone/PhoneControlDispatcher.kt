@@ -306,7 +306,8 @@ class PhoneControlDispatcher(
             intent.setPackage(browserPkg)
         }
         return runCatching {
-            appContext.startActivity(intent)
+            val launchCtx: Context = PockdAccessibilityService.activeInstance() ?: appContext
+            launchCtx.startActivity(intent)
             PhoneRpcOutcome.approved(
                 JSONObject()
                     .put("action", action)
@@ -627,7 +628,8 @@ class PhoneControlDispatcher(
             ?: return PhoneRpcOutcome.unavailable("E_APP_NOT_INSTALLED", "app $pkg has no launch activity")
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return runCatching {
-            appContext.startActivity(launch)
+            val launchCtx: Context = PockdAccessibilityService.activeInstance() ?: appContext
+            launchCtx.startActivity(launch)
             PhoneRpcOutcome.approved(
                 JSONObject()
                     .put("opened", true)
